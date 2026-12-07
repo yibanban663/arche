@@ -38,6 +38,7 @@
   body.prod #navWrap:hover, body.prod #navHot:hover ~ #navWrap { transform: none; box-shadow: 0 2px 10px rgba(0,0,0,.35); }
   body.prod #navHot { position: fixed; top:0; left:0; right:0; height: 9px; z-index:89; }
   body.prod #mirrorScroll { width: 100vw !important; height: 100vh !important; }
+  #mirrorFrame { width: 100%; height: 100%; border: 0; display: block; background: transparent; }
   /* v0.35.1 三闪修复：镜像容器内联 #fff 在 prod 全屏下是一块白板——在 html 注入
      底色与内容上屏之间盖出第二记白闪（全帧率实测 629ms 帧）。透明透出注入底色 */
   body.prod #mirrorScroll { background: transparent !important; }
@@ -108,8 +109,8 @@
       <div class="cursor" id="cur"></div>
     </div>
     <div class="canvas-box" id="mirrorBox" style="display:none">
-      <div id="mirrorScroll" style="width:1280px;height:800px;overflow:auto;background:#fff;transform:translateZ(0)">
-        <div id="mirrorHost"></div>
+      <div id="mirrorScroll" style="width:1280px;height:800px;overflow:hidden;background:#fff">
+        <iframe id="mirrorFrame" title="mirror" sandbox="allow-same-origin" referrerpolicy="no-referrer"></iframe>
       </div>
     </div>
     <div class="stage-hint" id="stageHint">
@@ -135,6 +136,7 @@
       <div class="quality" style="margin-top:12px">
         <button data-m="dom" class="active">DOM 镜像</button>
         <button data-m="frame">像素直出兜底</button>
+        <button data-m="dl">DL 指令流</button>
       </div>
       <div class="conn-info" style="margin-top:10px">
         受保护源站标题：<code id="oTitle">-</code><br>
@@ -181,13 +183,24 @@
   const statusEl = document.getElementById('status');
   const curEl = document.getElementById('cur');
   let ws = null, connected = false, lastErr = '', mode = 'dom';
-  // v0.36 会话复用：resume 令牌持久化到 sessionStorage——刷新页面重连时认领
-  // 同一会话槽（此前只在内存，F5 即新建会话，8 次刷新耗尽上限）
-  let resumeToken = (() => { try { return sessionStorage.getItem('xyResume') || null; } catch (e) { return null; } })();
+  // v0.36 会话复用：resume 令牌持久化——刷新页面重连时认领同一会话槽（此前只在内存，
+  // F5 即新建会话，8 次刷新耗尽上限）
+  // v0.106 令牌改存 localStorage：同一浏览器的所有标签页共用一个会话。此前存 sessionStorage，
+  // 只在本标签页有效——新开标签页、重开浏览器都是全新会话，得重新登录。localStorage 不可用
+  // 时退回 sessionStorage
+  let resumeLS = true;
+  const resumeGet = () => {
+    try { const v = localStorage.getItem('xyResume'); if (v) return v; } catch (e) { resumeLS = false; }
+    try { return sessionStorage.getItem('xyResume') || null; } catch (e) { return null; }
+  };
+  let resumeToken = resumeGet();
+  let takenOver = false; // v0.106 会话已被同一浏览器的其他标签页接管
   let retryTimer = null, retryDelay = 500, retryAllowed = true;
   const setResume = (t) => {
     resumeToken = t || null;
-    try { if (t) sessionStorage.setItem('xyResume', t); else sessionStorage.removeItem('xyResume'); } catch (e) {}
+    if (resumeLS) { try { if (t) localStorage.setItem('xyResume', t); else localStorage.removeItem('xyResume'); } catch (e) { resumeLS = false; } }
+    try { sessionStorage.removeItem('xyResume'); } catch (e) {} // 旧版存留，清掉
+    if (!resumeLS) { try { if (t) sessionStorage.setItem('xyResume', t); else sessionStorage.removeItem('xyResume'); } catch (e) {} }
   };
 
   let frames = 0, bytes = 0;
@@ -196,6 +209,7 @@
 
   function setStatus(txt, on) { statusEl.textContent = txt; statusEl.className = 'status' + (on ? ' on' : ''); }
   let noticeTimer = null, everOnline = false;
+  let softNote = ''; // v0.150 只提示、不断输入的那条忙碌提示（共看分叉）：在线期间它盖在提示条上，撤下（busy 不带文字）或断线时让位
   function availability(online, text) {
     connected = online;
     document.getElementById('mirrorScroll').inert = !online;
@@ -203,10 +217,11 @@
     if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = null; }
     if (online) everOnline = true;
     // v0.51 无感：prod 首连延迟 1.5s 才显示提示——秒连场景客户全程不见
-    // "正在连接/恢复会话"字样；断线（曾在线）仍立即提示，客户需要知道
-    const show = () => { m('connectionNotice').hidden = online; m('connectionText').textContent = text || ''; };
-    if (!online && document.body.classList.contains('prod') && !everOnline) {
-      // 首连先藏（HTML 初始无 hidden 属性），1.5s 未连上才显示
+    // "正在连接/恢复会话"字样
+    const show = () => { m('connectionNotice').hidden = online && !softNote; m('connectionText').textContent = online ? softNote : (text || ''); };
+    if (!online && document.body.classList.contains('prod')) {
+      // v0.106 断线重连同样先藏 1.5s：网络抖动、电脑唤醒这类一两秒内自愈的断线不再闪出
+      // "连接已断开"（1.5s 内恢复则全程无感）；超过 1.5s 仍提示（HTML 初始无 hidden 属性）
       m('connectionNotice').hidden = true;
       noticeTimer = setTimeout(show, 1500);
     } else {
@@ -229,20 +244,323 @@
 
   function setMode(mo) {
     mode = mo;
-    const isDom = mo === 'dom' || mo === 'frame';
+    const isDom = mo === 'dom' || mo === 'frame' || mo === 'dl';
     frameMode = mo === 'frame';
     if (window.__xyDebug) console.log('setMode', mo);
     m('mMode').textContent = mo;
     m('spec').textContent = mo === 'dom' ? 'DOM 镜像（本地渲染 + 服务端补丁）'
+      : mo === 'dl' ? 'DL 指令流（服务端采集布局结果 → 本地 Canvas 重放）'
       : '像素直出（服务端整页渲染，本地零重排）';
     document.getElementById('box').style.display = isDom ? 'none' : '';
     document.getElementById('cur').style.display = 'none';
     document.getElementById('mirrorBox').style.display = isDom ? '' : 'none';
     document.getElementById('stageHint').innerHTML = mo === 'dom'
       ? '你现在看到的是 <b>DOM 镜像</b>：页面结构由服务端编码下发、<b>渲染在你本地</b>——本地滚动、CSS 悬停与动画无需等待服务端；内容变化由服务端推送小补丁（事件驱动，业务 DOM 静止时不发结构补丁，统计和心跳仍发送）。试试：滚动页面、悬停按钮、在输入框打字。'
+      : mo === 'dl'
+      ? 'DL 指令流：矢量指令在本地 Canvas 重放（F12 里只有画布）。试试点击输入框打字（支持中文输入法）、滚动页面。'
       : '操作说明：鼠标直接在画面上移动 / 点击 / 滚动；点击画面后即可用键盘输入。';
     document.querySelectorAll('.quality button[data-m]').forEach(b => b.classList.toggle('active', b.dataset.m === mo));
+    const dlc = document.getElementById('dlCanvas');
+    if (dlc) dlc.style.display = mo === 'dl' ? '' : 'none';
+    if (mo !== 'dl') dlCleanup(); // v6 离开 DL 视图：清投机回显、拆走隐藏 IME input
   }
+
+
+  // ---------- DL 模式：指令流 → Canvas 重放（feat/dl-mode v1；v5 滚动平移 + IME + 本地回显；v6 视口自适应 + 缓存/IME 清理） ----------
+  let dlStore = new Map(), dlOrder = [], dlImages = new Map(), dlBase = '#fff';
+  let dlSx = 0, dlSy = 0;               // v5 滚动平移偏移（dlscroll 帧驱动，重放时进 setTransform）
+  let dlVW = 1280, dlVH = 720;          // v6 视口自适应：full/patch 帧可带 w/h 覆写逻辑视口
+  let dlLastClick = { x: 0, y: 0 };     // v5 最近一次点击的逻辑坐标（dlVW×dlVH，回显锚点）
+  let dlKeyTarget = null;               // v5 隐藏 input：canvas 无法唤起输入法，由它承接 IME 合成
+  let compositionStr = '';              // v5 合成中文本地投机回显（compositionupdate 写入）
+  let dlLocalEcho = '';                 // v5 单字符投机回显（服务端 dl 帧到达即清）
+  // v7.1: 两端字体统一——服务端 Linux 渲染实际落在 Noto Sans SC，客户端注入引擎同款字体
+  (function dlInjectNoto() {
+    const st = document.createElement('style'); st.id = 'dlNotoStyle';
+    st.textContent = '@font-face{font-family:"Noto Sans SC";font-weight:400;font-display:swap;src:url("/f/noto-regular") format("woff2")}'
+      + '@font-face{font-family:"Noto Sans SC";font-weight:700;font-display:swap;src:url("/f/noto-bold") format("woff2")}';
+    document.head.appendChild(st);
+    try { document.fonts.ready.then(() => { if (typeof dlReplay === 'function') dlReplay(); }); } catch (e) {}
+  })();
+  let dlFontFams = new Set();
+  function dlRegisterFonts(fonts) {
+    let css = '';
+    for (const f of fonts) {
+      if (!f || !f.fam || !f.u || dlFontFams.has(f.fam + '|' + f.w)) continue;
+      dlFontFams.add(f.fam + '|' + f.w);
+      const wt = (parseInt(f.w, 10) >= 600) ? '700' : '400';
+      css += '@font-face{font-family:"' + String(f.fam).replace(/"/g, '') + '";font-weight:' + wt + ';font-display:swap;src:url("' + f.u + '");}';
+    }
+    if (!css) return;
+    let st = document.getElementById('dlFontStyle');
+    if (!st) { st = document.createElement('style'); st.id = 'dlFontStyle'; document.head.appendChild(st); }
+    st.textContent += css;
+    dlReplay(); // 字体注册后重放（swap 到位前先系统字体，加载完再正形）
+    try { document.fonts.ready.then(() => dlReplay()); } catch (e) {}
+  }
+  function dlCanvas() {
+    let c = document.getElementById('dlCanvas');
+    if (!c) {
+      c = document.createElement('canvas');
+      c.id = 'dlCanvas';
+      c.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;z-index:5;background:#fff;';
+      c.tabIndex = 0; // v5 可聚焦：承接键盘事件
+      document.getElementById('mirrorBox').appendChild(c);
+    }
+    if (!c.__xyDlWired) { c.__xyDlWired = true; dlWire(c); } // 绑定一次：本函数会被反复调用
+    return c;
+  }
+  // v5：屏幕坐标 → 逻辑坐标（画布 CSS 尺寸随容器伸缩；v6 基准 dlVW×dlVH 取代硬编码）
+  function dlLogicXY(c, e) {
+    const r = c.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * (dlVW / r.width), y: (e.clientY - r.top) * (dlVH / r.height) };
+  }
+  // v5 键盘转发：与像素模式 cv 一致（SPECIAL + 单字符）。document 捕获层 keyForward
+  // 已转发过的键带 __xyKeyFwd 标记，这里只兜底防双发；合成中（229/isComposing）不转发。
+  function dlKeyDown(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Backspace' && dlLocalEcho) { dlLocalEcho = dlLocalEcho.slice(0, -1); dlReplay(); } // 回显同步退格
+    if (e.__xyKeyFwd) return;
+    if (SPECIAL.has(e.key)) { e.preventDefault(); send({ type: 'key', action: 'down', key: e.key }); return; }
+    if (e.key.length === 1) {
+      e.preventDefault(); send({ type: 'key', action: 'down', text: e.key });
+      dlLocalEcho += e.key; dlReplay(); // 一字符投机回显，patch 到达即清
+    }
+  }
+  function dlKeyUp(e) {
+    if (e.__xyKeyFwd) return;
+    if (SPECIAL.has(e.key)) { send({ type: 'key', action: 'up', key: e.key }); return; }
+    if (e.key.length === 1) send({ type: 'key', action: 'up', text: e.key });
+  }
+  // v5 隐藏 input 承接 IME：mousedown 时创建并聚焦；合成串本地回显 + 位置转发服务端
+  function dlEnsureIme() {
+    // v6：dlCleanup 会 remove 旧 input 并置空 dlKeyTarget——dlKeyTarget 可能悬空
+    //（!isConnected）或已不存在，以 DOM 为准，必要时重建
+    let inp = (dlKeyTarget && dlKeyTarget.isConnected) ? dlKeyTarget : document.getElementById('dlImeInput');
+    if (!inp) {
+      inp = document.createElement('input');
+      inp.id = 'dlImeInput';
+      inp.type = 'text';
+      inp.autocomplete = 'off';
+      inp.style.cssText = 'position:fixed;opacity:0;left:-9999px;top:0;width:8px;height:8px;';
+      inp.addEventListener('compositionupdate', (e) => {
+        const text = e.data || '';
+        compositionStr = text;
+        send({ type: 'composition', x: dlLastClick.x, y: dlLastClick.y, text, s: text.length, e: text.length });
+        dlReplay();
+      });
+      inp.addEventListener('compositionend', (e) => {
+        send({ type: 'composition-commit', x: dlLastClick.x, y: dlLastClick.y, text: e.data || '' });
+        compositionStr = '';
+        inp.value = ''; // 清空待下一轮输入，保留焦点可连续打字
+        inp.focus({ preventScroll: true });
+        dlReplay();
+      });
+      // 焦点实际落在这个 input 上（它会顶掉 canvas 焦点），键盘转发同样要挂这里
+      inp.addEventListener('keydown', dlKeyDown);
+      inp.addEventListener('keyup', dlKeyUp);
+      document.body.appendChild(inp);
+      dlKeyTarget = inp;
+    }
+    dlKeyTarget = inp;
+    inp.focus({ preventScroll: true });
+  }
+  // v6 退出/隐藏 DL 视图时清投机回显并拆走 IME 宿主，防残留合成串与离屏 input
+  function dlCleanup() {
+    compositionStr = '';
+    dlLocalEcho = '';
+    const im = document.getElementById('dlImeInput');
+    if (im) { im.blur(); im.remove(); }
+    if (dlKeyTarget) dlKeyTarget = null;
+  }
+  function dlWire(c) {
+    c.addEventListener('mousedown', (e) => {
+      e.preventDefault(); // v6 防画布拖选文本/原生手势（焦点由下方 c.focus 手动承接）
+      dlLastClick = dlLogicXY(c, e);
+      c.focus({ preventScroll: true });
+      dlEnsureIme(); // 立即转入隐藏 input：后续按键/IME 都有真实宿主
+      send({ type: 'mouse', action: 'down', x: dlLastClick.x, y: dlLastClick.y, button: 'left' });
+    });
+    c.addEventListener('mouseup', (e) => {
+      const p = dlLogicXY(c, e);
+      send({ type: 'mouse', action: 'up', x: p.x, y: p.y, button: 'left' });
+    });
+    c.addEventListener('keydown', dlKeyDown);
+    c.addEventListener('keyup', dlKeyUp);
+    c.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const p = dlLogicXY(c, e);
+      send({ type: 'mouse', action: 'wheel', x: p.x, y: p.y, dx: e.deltaX, dy: e.deltaY });
+    }, { passive: false });
+    c.addEventListener('contextmenu', (e) => e.preventDefault()); // v6 画布右键不出浏览器菜单
+  }
+  function dlImg(src) {
+    let e = dlImages.get(src);
+    if (!e) {
+      const img = new Image();
+      e = { img, ok: false, bad: false };
+      img.onload = () => { e.ok = true; dlReplay(); };
+      img.onerror = () => { e.bad = true; };
+      img.src = src;
+      dlImages.set(src, e);
+    }
+    return e;
+  }
+  function dlRR(ctx, o, fill) {
+    const r = Math.max(0, o.r || 0);
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(o.x, o.y, o.w, o.h, r);
+    else {
+      ctx.moveTo(o.x + r, o.y);
+      ctx.arcTo(o.x + o.w, o.y, o.x + o.w, o.y + o.h, r);
+      ctx.arcTo(o.x + o.w, o.y + o.h, o.x, o.y + o.h, r);
+      ctx.arcTo(o.x, o.y + o.h, o.x, o.y, r);
+      ctx.arcTo(o.x, o.y, o.x + o.w, o.y, r);
+      ctx.closePath();
+    }
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (o.s && o.lw) { ctx.strokeStyle = o.s; ctx.lineWidth = o.lw; ctx.stroke(); }
+  }
+  function dlReplay() {
+    const cv = dlCanvas();
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    if (cv.width !== dlVW * dpr || cv.height !== dlVH * dpr) { cv.width = dlVW * dpr; cv.height = dlVH * dpr; }
+    const ctx = cv.getContext('2d');
+    // v5 滚动平移：translate 由滚动偏移承担（dlscroll 帧）；背景同样受 transform，
+    // fillRect(dlSx, dlSy, dlVW, dlVH) 恰好覆盖当前视口区域。
+    ctx.setTransform(dpr, 0, 0, dpr, -dlSx * dpr, -dlSy * dpr);
+    ctx.fillStyle = dlBase || '#fff';
+    ctx.fillRect(dlSx, dlSy, dlVW, dlVH);
+    const list = dlOrder.map((id) => dlStore.get(id)).filter(Boolean).sort((a, b) => a.z - b.z);
+    for (const it of list) for (const o of it.ops) {
+      if (o.a === 'sh') {
+        if (o.inset) continue;
+        ctx.save();
+        ctx.shadowOffsetX = o.dx; ctx.shadowOffsetY = o.dy; ctx.shadowBlur = o.b; ctx.shadowColor = o.c;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(o.x, o.y, o.w, o.h);
+        ctx.restore();
+      } else if (o.a === 'rr') { dlRR(ctx, o, o.f && o.f !== 'rgba(0, 0, 0, 0)' ? o.f : null); }
+      else if (o.a === 'rrg') {
+        const rad = ((o.ang || 180) - 90) * Math.PI / 180;
+        const cx = o.x + o.w / 2, cy = o.y + o.h / 2;
+        const L = (Math.abs(Math.cos(rad)) * o.w + Math.abs(Math.sin(rad)) * o.h) / 2;
+        try {
+          const g = ctx.createLinearGradient(cx - Math.cos(rad) * L, cy - Math.sin(rad) * L, cx + Math.cos(rad) * L, cy + Math.sin(rad) * L);
+          g.addColorStop(0, o.c1); g.addColorStop(1, o.c2);
+          dlRR(ctx, o, g);
+        } catch (e) {}
+      } else if (o.a === 'tx') {
+        ctx.font = (o.w || 400) + ' ' + (o.s || 14) + 'px "Noto Sans SC", "' + (o.f || 'sans-serif') + '", "Microsoft YaHei", sans-serif';
+        if (o.ls) { try { ctx.letterSpacing = o.ls + 'px'; } catch (e) {} }
+        ctx.fillStyle = o.c || '#333'; ctx.textBaseline = 'alphabetic';
+        ctx.textAlign = o.align === 'center' ? 'center' : (o.align === 'right' ? 'right' : 'left');
+        ctx.fillText(o.t, o.x, o.y);
+        ctx.textAlign = 'left';
+        if (o.ls) { try { ctx.letterSpacing = '0px'; } catch (e) {} }
+      } else if (o.a === 'im') {
+        const e = dlImg(o.src);
+        if (e.ok) {
+          ctx.save();
+          const r = Math.max(0, o.r || 0);
+          if (r) { ctx.beginPath(); if (ctx.roundRect) ctx.roundRect(o.x, o.y, o.w, o.h, r); else ctx.rect(o.x, o.y, o.w, o.h); ctx.clip(); }
+          const iw = e.img.naturalWidth || 1, ih = e.img.naturalHeight || 1;
+          const scale = (o.fit === 'contain') ? Math.min(o.w / iw, o.h / ih) : Math.max(o.w / iw, o.h / ih);
+          const dw = iw * scale, dh = ih * scale;
+          ctx.drawImage(e.img, o.x + (o.w - dw) / 2, o.y + (o.h - dh) / 2, dw, dh);
+          ctx.restore();
+        } else if (!e.bad) {
+          ctx.strokeStyle = '#d8dee6'; ctx.lineWidth = 1;
+          ctx.strokeRect(o.x + 0.5, o.y + 0.5, o.w - 1, o.h - 1);
+        }
+      } else if (o.a === 'svg') {
+        const e = dlImg('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(o.html));
+        if (e.ok) { try { ctx.drawImage(e.img, o.x, o.y, o.w, o.h); } catch (er) {} }
+      }
+    }
+    // v5 本地投机回显覆盖层：合成中文（compositionStr）优先，其次单字符缓冲
+    //（dlLocalEcho）。画在视口坐标系（重置 transform，不随滚动平移）——锚点是
+    // 用户点击的屏幕位置；白色半透明底衬 + 14px 黑字。
+    const dlEcho = compositionStr || dlLocalEcho;
+    if (dlEcho) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.font = '14px sans-serif';
+      ctx.textBaseline = 'alphabetic';
+      const tw = ctx.measureText(dlEcho).width;
+      const ex = Math.max(2, Math.min(dlLastClick.x, dlVW - 2 - tw));
+      const ey = Math.max(18, Math.min(dlLastClick.y - 4, dlVH - 2));
+      ctx.fillStyle = 'rgba(255,255,255,0.82)';
+      ctx.fillRect(ex - 2, ey - 14, tw + 4, 20);
+      ctx.fillStyle = '#000';
+      ctx.fillText(dlEcho, ex, ey);
+    }
+  }
+  let arCv = null, arCK = null, arCKLoading = false, arPic = null, arDirty = false;
+  function arInit() {
+    if (arCv || arCKLoading) return;
+    arCKLoading = true;
+    arCv = document.createElement('canvas');
+    arCv.id = 'xyAroute';
+    arCv.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;z-index:60;pointer-events:none;background:#fff';
+    const dl = document.getElementById('dlCanvas');
+    const host = (dl && dl.parentElement) || document.body;
+    if (dl) host.insertBefore(arCv, dl.nextSibling); else document.body.appendChild(arCv);
+    const sc = document.createElement('script');
+    sc.src = '/f/ck.js';
+    sc.onload = () => {
+      CanvasKitInit({ locateFile: f => '/f/ck.wasm' }).then(ck => {
+        arCK = ck;
+        const surface = arCK.MakeCanvasSurface(arCv);
+        const scv = surface ? surface.getCanvas() : null;
+        const draw = () => {
+          if (arPic && arDirty && scv) {
+            scv.clear(arCK.WHITE);
+            scv.drawPicture(arPic);
+            surface.flush();
+            arDirty = false;
+          }
+          requestAnimationFrame(draw);
+        };
+        requestAnimationFrame(draw);
+      });
+    };
+    document.head.appendChild(sc);
+  }
+  function arSkpFrame(j) {
+    arInit();
+    if (arCv) { const dl = document.getElementById('dlCanvas'); if (dl && (arCv.width !== dl.width || arCv.height !== dl.height)) { arCv.width = dl.width; arCv.height = dl.height; } }
+    if (!arCK) return;
+    try {
+      const bin = Uint8Array.from(atob(j.b64), c => c.charCodeAt(0));
+      const pic = arCK.MakePicture(bin);
+      window.__arDbg = { n: (window.__arDbg ? window.__arDbg.n : 0) + 1, len: bin.length, ok: !!pic };
+      if (pic) { arPic = pic; arDirty = true; }
+    } catch (e) {}
+  }
+  function arHide() { if (arCv) arCv.style.display = 'none'; }
+  function arShow() { if (arCv) arCv.style.display = 'block'; }
+  function dlFrame(j) {
+    if (j.kind === 'off') { dlCleanup(); const c = document.getElementById('dlCanvas'); if (c) c.style.display = 'none'; return; }
+    const cv = dlCanvas();
+    cv.style.display = '';
+    if (j.w) dlVW = j.w;
+    if (j.h) dlVH = j.h;
+    // v6：full 只清 store/order 与滚动偏移，dlImages（SVG/图片 dataURL 缓存）跨 full
+    // 保留——滚动/对账触发的 full 重发不再全图闪烁+重新解码取图。
+    if (j.kind === 'full') { dlStore = new Map(); dlOrder = []; dlSx = 0; dlSy = 0; dlLocalEcho = ''; }
+    if (j.fonts && j.fonts.length) dlRegisterFonts(j.fonts);
+    if (j.base) dlBase = j.base;
+    // v5：item 可能携带 hit:{k,x,y,w,h}（服务端命中测试元数据）——随 item 整体入
+    // store 即可；重放只消费 ops，hit 字段天然被忽略。
+    for (const it of j.items || []) { if (!dlStore.has(it.id)) dlOrder.push(it.id); dlStore.set(it.id, it); }
+    for (const id of j.removed || []) { dlStore.delete(id); dlOrder = dlOrder.filter((x) => x !== id); }
+    if (j.kind === 'patch') dlLocalEcho = ''; // v5：服务端权威渲染到达，清单字符投机回显
+    dlReplay();
+    try { m('mIdle').textContent = 'streaming'; } catch (e) {}
+  }
+  // v5 滚动平移：服务端 dlscroll 帧只带偏移不重发指令，本地平移重放即可（零带宽滚动）
+  function dlScroll(sx, sy) { dlSx = sx || 0; dlSy = sy || 0; dlReplay(); }
 
   // ---------- DOM 镜像：本地 Shadow DOM 渲染 + 补丁应用 + 事件回传 ----------
   let mirrorRoot = null, mirrorBody = null, mirrorWired = false;
@@ -368,6 +686,8 @@
   // v0.53 F5 零空窗：快照状态提升到模块域——首帧缓存渲染要在 connect 前置位
   // lastSnapKey，后续同内容快照命中去重跳过重建（否则入口动画重放=刷新闪一下）
   let snapshotReady = false, syncReady = false, snapshotSerial = 0, lastSnapKey = null;
+  let mirrorEpoch = 0; // v0.89 补丁时栅：快照换代，旧代在途补丁作废（resume 风暴防重复内容）
+  let lastSnapPath = null; // v0.93: 最近一次快照的路径（morph 仅在同路径生效）
   let lastSnapData = null, lastSnapSaveAt = 0;
   let syncWatchdog = null; // v0.53：'session' 后同步看门狗（静默卡死兜底）
   let lastFpResync = 0; // 结构指纹重同步限频
@@ -498,7 +818,113 @@
     for (const i of String(ref).split('/')) { n = n.children[+i]; if (!n) return null; }
     return n;
   }
-    // v0.27 统一 HTML 片段解析：<template>.content 属惰性文档片段——其中的声明式
+    // v0.161 懒加载：镜像在无脚本的沙箱 iframe 里（sandbox 只给 allow-same-origin），浏览器按“脚本禁用”处理，
+  // <img loading="lazy"> 的懒加载不生效——整页的图一进来就全取（外部站点实测：阿里云 261 张、汽车之家 534 张全取，
+  // 直连只取视口附近的几十张；本机 Chrome 156 实验：顶层文档 60 张取 39 张，这样的 iframe 里取 60 张）。
+  // 访客一打开就下整页的图，占带宽、内存和首屏的下载队列；隔离页面那边只有视口附近的图有尺寸，两边页高也对不上。
+  // 现在：进镜像前把地址收进 data-xy-lsrc / data-xy-lsrcset（<picture> 的 <source> 同理），装进镜像后由建在本页面上的
+  // 观察器按离视口的远近放回。观察器建在本页面而不是镜像文档里：不依赖镜像文档的脚本状态；根是本页面视口。
+  // 沙箱不动——它是不让镜像里的脚本运行的一道硬边界。
+  // v0.162 提前量：观察器的 rootMargin 对 iframe 里的元素不起作用（本机 Chrome 156 实验：观察器建在外层页面或镜像文档里
+  // 都一样，只有已经进了视口的才算相交；图片直接放在顶层文档里才生效）。原生懒加载会提前取视口外 1250 像素内的图
+  // （阿里云首页实测：首屏下方这一段有 10 张，汽车之家 7 张），所以这一段由下面按矩形自己判：先按矩形筛出提前量之内的，
+  // 再按祖先的裁剪去掉轮播里藏着的那一类。镜像里一滚动、改窗口大小、有新内容进来时各查一遍，每帧至多一次。
+  const LAZY_MARGIN = 1250; // 像素。与浏览器原生懒加载在快速网络上的提前量一致
+  const LAZY_OK = typeof IntersectionObserver === 'function'; // 没有观察器的旧浏览器：不收地址，照旧全取
+  let lazyIo = null, lazyMo = null, lazyRaf = 0, lazyDoc = null;
+  const lazyHosts = new Set(); // 影子树里查过收着地址的图片的宿主（整页查询进不了影子树，只查这些）
+  const lazyPark = (el) => {
+    if (!LAZY_OK) return;
+    try {
+      if (el.tagName === 'IMG' && /^\s*lazy\s*$/i.test(el.getAttribute('loading') || '')) {
+        if (el.hasAttribute('srcset')) { el.setAttribute('data-xy-lsrcset', el.getAttribute('srcset')); el.removeAttribute('srcset'); }
+        if (el.hasAttribute('src')) { el.setAttribute('data-xy-lsrc', el.getAttribute('src')); el.removeAttribute('src'); }
+      } else if (el.tagName === 'SOURCE' && el.hasAttribute('srcset') && el.parentElement && el.parentElement.tagName === 'PICTURE' && el.parentElement.querySelector('img[loading="lazy" i]')) {
+        el.setAttribute('data-xy-lsrcset', el.getAttribute('srcset')); el.removeAttribute('srcset');
+      }
+    } catch (e) {}
+  };
+  const lazyRestore = (img) => {
+    try {
+      const pic = img.parentElement && img.parentElement.tagName === 'PICTURE' ? img.parentElement : null;
+      if (pic) for (const s of pic.querySelectorAll('source[data-xy-lsrcset]')) { s.setAttribute('srcset', s.getAttribute('data-xy-lsrcset')); s.removeAttribute('data-xy-lsrcset'); }
+      if (img.hasAttribute('data-xy-lsrcset')) { img.setAttribute('srcset', img.getAttribute('data-xy-lsrcset')); img.removeAttribute('data-xy-lsrcset'); }
+      if (img.hasAttribute('data-xy-lsrc')) { img.setAttribute('src', img.getAttribute('data-xy-lsrc')); img.removeAttribute('data-xy-lsrc'); }
+    } catch (e) {}
+  };
+  const lazyObserve = (img) => { if (lazyIo) { try { lazyIo.observe(img); } catch (e) {} lazySchedule(); } };
+  // 一段刚进镜像的内容：里面收着地址的图片交给观察器；影子树里的也要走到（声明式影子根在解析时就挂上了）
+  const lazyScan = (node) => {
+    if (!lazyIo || !node || (node.nodeType !== 1 && node.nodeType !== 11)) return;
+    try {
+      if (node.nodeType === 1 && node.matches('img[data-xy-lsrc]')) lazyObserve(node);
+      node.querySelectorAll('img[data-xy-lsrc]').forEach(lazyObserve);
+      node.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) { lazyHosts.add(el); lazyScan(el.shadowRoot); } });
+    } catch (e) {}
+  };
+  // 提前量之内的那一段：矩形先筛，再按祖先的滚动裁剪算可见部分（没有盒子的——隐藏着的——原生也不取）
+  const lazyClipped = (img, r, w) => {
+    let l = r.left, t = r.top, rt = r.right, b = r.bottom;
+    for (let a = img.parentElement; a && a !== mirrorBody; a = a.parentElement) {
+      const cs = w.getComputedStyle(a);
+      const cx = cs.overflowX !== 'visible', cy = cs.overflowY !== 'visible';
+      if (!cx && !cy) continue;
+      const ar = a.getBoundingClientRect();
+      if (cx) { l = Math.max(l, ar.left); rt = Math.min(rt, ar.right); }
+      if (cy) { t = Math.max(t, ar.top); b = Math.min(b, ar.bottom); }
+    }
+    return rt - l >= 1 && b - t >= 1;
+  };
+  const lazyNear = () => {
+    lazyRaf = 0;
+    const doc = mirrorBody && mirrorBody.ownerDocument, w = doc && doc.defaultView;
+    if (!lazyIo || !doc || !w) return;
+    const vw = w.innerWidth, vh = w.innerHeight, M = LAZY_MARGIN;
+    const imgs = [];
+    try {
+      for (const im of doc.querySelectorAll('img[data-xy-lsrc]')) imgs.push(im);
+      for (const h of lazyHosts) {
+        if (!h.isConnected) { lazyHosts.delete(h); continue; }
+        if (h.shadowRoot) for (const im of h.shadowRoot.querySelectorAll('img[data-xy-lsrc]')) imgs.push(im);
+      }
+    } catch (e) { return; }
+    for (const img of imgs) {
+      if (!img.isConnected || !img.getClientRects().length) continue;
+      const r = img.getBoundingClientRect();
+      if (r.right < -M || r.left > vw + M || r.bottom < -M || r.top > vh + M) continue;
+      if (!lazyClipped(img, r.width >= 1 && r.height >= 1 ? r : { left: r.left, top: r.top, right: r.left + 1, bottom: r.top + 1 }, w)) continue;
+      lazyIo.unobserve(img);
+      lazyRestore(img);
+    }
+  };
+  const lazySchedule = () => { if (lazyIo && !lazyRaf) { try { lazyRaf = requestAnimationFrame(lazyNear); } catch (e) {} } };
+  const lazyAttach = () => {
+    if (!LAZY_OK || !mirrorBody) return;
+    if (!lazyIo) {
+      try {
+        lazyIo = new IntersectionObserver((entries) => { for (const en of entries) if (en.isIntersecting && en.target.hasAttribute('data-xy-lsrc')) { lazyIo.unobserve(en.target); lazyRestore(en.target); } }, { rootMargin: LAZY_MARGIN + 'px' });
+      } catch (e) { lazyIo = null; return; }
+    }
+    lazyScan(mirrorBody);
+    if (lazyMo) lazyMo.disconnect();
+    try {
+      // 之后镜像里的任何增删（补丁、定点修复、重拍的合并）都照此处理新进来的内容
+      lazyMo = new MutationObserver((recs) => { for (const r of recs) for (const n of r.addedNodes) lazyScan(n); });
+      lazyMo.observe(mirrorBody, { childList: true, subtree: true });
+    } catch (e) {}
+    // 滚动（捕获阶段：镜像里哪个元素在滚都收得到）与改窗口大小时再查提前量那一段；镜像文档换了就挪过去
+    const doc = mirrorBody.ownerDocument;
+    if (doc && doc !== lazyDoc) {
+      try {
+        if (lazyDoc) { lazyDoc.removeEventListener('scroll', lazySchedule, true); if (lazyDoc.defaultView) lazyDoc.defaultView.removeEventListener('resize', lazySchedule); }
+        doc.addEventListener('scroll', lazySchedule, { capture: true, passive: true });
+        doc.defaultView.addEventListener('resize', lazySchedule);
+        lazyDoc = doc;
+      } catch (e) {}
+    }
+    lazySchedule();
+  };
+  // v0.27 统一 HTML 片段解析：<template>.content 属惰性文档片段——其中的声明式
   // shadow 模板（closed 组件补丁）在节点插入文档时不会被处理（快照路径经
   // mirrorRoot.setHTMLUnsafe 可处理，实测补丁路径闭盒丢失）。div.setHTMLUnsafe
   // 在解析期即挂影子根，随节点移动保留
@@ -506,6 +932,24 @@
   // 连同嵌套 template 内容（声明式 shadow 载体）全部剥离。服务端 sanitizeClone
   // 是第一道（实测 9 载体零穿透），本层保证未来任何序列化路径漏扫时镜像源
   // 仍不执行（审计的架构性批评：setHTMLUnsafe 语义=信任输入）
+  // v0.164 服务端为“HTML 字符串装不下的层级”换的临时标签（<a> 里再套 <a>、<p> 里装着块级元素、<li> 里套 <li> 等，
+  // 见 page-helpers 的 xyNestRename）在解析完之后换回来：用 DOM 接口建元素、把子节点搬进去，嵌套的结构原样保留。
+  // 只在字符串里确实有临时标签时才走一遍；影子树里的也要走到
+  const xyUnnest = (root, html) => {
+    if (!root || String(html == null ? '' : html).indexOf('xy-nest-') < 0) return;
+    const walk = (r) => {
+      for (const el of Array.from(r.querySelectorAll('*'))) {
+        const m = /^xy-nest-([a-z0-9]+)$/i.exec(el.localName || '');
+        if (!m) { if (el.shadowRoot) walk(el.shadowRoot); continue; }
+        const real = el.ownerDocument.createElement(m[1].toLowerCase());
+        for (const at of Array.from(el.attributes)) real.setAttribute(at.name, at.value);
+        while (el.firstChild) real.appendChild(el.firstChild);
+        el.replaceWith(real);
+        if (real.shadowRoot) walk(real.shadowRoot);
+      }
+    };
+    try { walk(root.nodeType === 1 || root.nodeType === 11 ? root : root.body || root); } catch (e) {}
+  };
   const scrubHtml = (str) => {
     try {
       const pre = document.createElement('template');
@@ -516,6 +960,7 @@
             if (/^on/i.test(a.name) || a.name === 'formaction') el.removeAttribute(a.name); // srcdoc 不剥：引擎同源 iframe 载体（内容服务端已净化）
           }
           if (el.tagName === 'TEMPLATE' && el.content) scrub(el.content);
+          lazyPark(el); // v0.161 页面标了懒加载的图片：地址先收起来，装进镜像后按位置放回
         }
       };
       scrub(pre.content);
@@ -526,19 +971,86 @@
     const d = document.createElement('div');
     const clean = scrubHtml(str);
     if (typeof d.setHTMLUnsafe === 'function') d.setHTMLUnsafe(clean); else d.innerHTML = clean;
+    xyUnnest(d, clean); // v0.164
     const nodes = [...d.childNodes];
     for (const n of nodes) d.removeChild(n);
     return nodes;
+  };
+  // v0.102 补丁片段按目标元素的上下文解析。此前 inner/append/outer/kidIns 一律在 <div> 里解析：
+  // 按 HTML 解析规则 tr/td/th/tbody/thead/tfoot/caption/colgroup/col 在 div 上下文会被丢弃，只剩
+  // 单元格里的内容——表格主体的行一走增量补丁（筛选/排序/刷新后重建行）镜像里的表格就散架
+  //（项目列表搜索实测：tbody 变成 108 个 span/button 直系子节点、0 行，直到下次全量快照）；
+  // SVG 片段同理丢命名空间。局部名只在表格/下拉/SVG/MathML 语境里才合法的，用对应的包裹元素解析
+  const CTX_BY_TAG = { table: 'table', caption: 'table>caption', colgroup: 'table>colgroup', col: 'table>colgroup>col', thead: 'table>thead', tbody: 'table>tbody', tfoot: 'table>tfoot', tr: 'table>tbody>tr', td: 'table>tbody>tr>td', th: 'table>tbody>tr>th', select: 'select', optgroup: 'select>optgroup', option: 'select>option' };
+  const patchCtx = (el) => {
+    try {
+      if (!el || el.nodeType !== 1) return '';
+      const ns = el.namespaceURI || '';
+      if (ns === 'http://www.w3.org/2000/svg') return 'svg';
+      if (ns === 'http://www.w3.org/1998/Math/MathML') return 'math';
+      return CTX_BY_TAG[String(el.localName || '').toLowerCase()] || '';
+    } catch (e) { return ''; }
+  };
+  // 返回"宿主"元素：它的子节点即解析结果（无上下文要求时就是原来的 div）
+  const parseCtxHost = (str, el) => {
+    const clean = scrubHtml(str);
+    const ctx = patchCtx(el);
+    if (!ctx) {
+      const d = document.createElement('div');
+      if (typeof d.setHTMLUnsafe === 'function') d.setHTMLUnsafe(clean); else d.innerHTML = clean;
+      xyUnnest(d, clean); // v0.164
+      return d;
+    }
+    const opens = ctx.split('>');
+    const t = document.createElement('template');
+    t.innerHTML = opens.map((x) => '<' + x + '>').join('') + clean + opens.slice().reverse().map((x) => '</' + x + '>').join('');
+    xyUnnest(t.content, clean); // v0.164
+    let host = t.content;
+    for (const x of opens) {
+      let c = host ? host.firstElementChild : null;
+      while (c && String(c.localName).toLowerCase() !== x) c = c.nextElementSibling;
+      if (!c) throw new Error('ctx parse');
+      host = c;
+    }
+    return host;
+  };
+  const parseCtxNodes = (str, el) => [...parseCtxHost(str, el).childNodes];
+  // v0.126 让一个沿用元素（及其子树）的 CSS 动画从头重放：源站重挂载了内容相同的节点时，客户端沿用的是旧元素，
+  // 入场动画不会像源站那样再跑一遍。做法：对带 CSS 动画的节点短暂置 animation:none → 强制一次样式计算 → 还原
+  // 内联值。只动 animation 简写（内联值原样存回），WAAPI/过渡不受影响；返回重启的节点数。
+  // includeRoot=false 用于容器型 re 补丁：源站只重挂载了子节点，容器自身的动画不该重放
+  const restartCssAnims = (root, includeRoot = true) => {
+    if (!root || root.nodeType !== 1 || !root.isConnected) return 0;
+    const win = root.ownerDocument && root.ownerDocument.defaultView;
+    if (!win) return 0;
+    const targets = [];
+    if (includeRoot) { const anR = win.getComputedStyle(root).animationName; if (anR && anR !== 'none') targets.push(root); }
+    // 扫描预算：文档序前 600 个后代（重挂载的动画通常在靠近根的几层）；每秒重绘同样内容的大面板不至于让客户端做全树计算
+    const desc = root.querySelectorAll('*');
+    const lim = Math.min(desc.length, 600);
+    for (let i = 0; i < lim; i++) {
+      const an = win.getComputedStyle(desc[i]).animationName;
+      if (an && an !== 'none') targets.push(desc[i]);
+    }
+    if (!targets.length) return 0;
+    const saved = targets.map((n) => [n.style.getPropertyValue('animation'), n.style.getPropertyPriority('animation')]);
+    for (const n of targets) n.style.setProperty('animation', 'none', 'important');
+    void root.offsetWidth; // 强制样式计算，让“无动画”状态先生效
+    targets.forEach((n, i) => { if (saved[i][0]) n.style.setProperty('animation', saved[i][0], saved[i][1]); else n.style.removeProperty('animation'); });
+    return targets.length;
   };
 
 // v0.60：文档滚动器样式外提。源站 html/body 上的滚动条定制（scrollbar-width/
 // scrollbar-color/overscroll-behavior）经选择器映射后落在 .xy-body 上——但 DOM
 // 模式下 .xy-body 自动高度、不是滚动容器，规则整体失效；真正的滚动器是 shadow
-// 外的 #mirrorScroll。不外提时用户浏览器里源站细滚动条/定制配色 vs 虚影默认宽
+// 外的 #mirrorScroll。不外提时用户浏览器里源站细滚动条/定制配色 vs 外壳默认宽
 // 滚动条（实测受保护站 bundle：body{overflow-y:auto;overscroll-behavior:contain;
 // scrollbar-width:thin}，shadow 内规则够不到外层滚动器）。从 .xy-body 计算样式
 // 取值写到 #mirrorScroll，对任何站点通用；'auto' 也照写（与源站计算值恒等）。
 function syncDocScrollerStyle() {
+  // 镜像已是 iframe 内的真实文档，滚动条、color-scheme、overscroll 由源站
+  // html/body 规则直接作用在这个文档上。再抄到外层 #mirrorScroll 会变成第二套滚动器。
+  return;
   try {
     const ms = document.getElementById('mirrorScroll');
     if (!ms || !mirrorBody) return;
@@ -546,7 +1058,7 @@ function syncDocScrollerStyle() {
     if (cs.scrollbarWidth) ms.style.setProperty('scrollbar-width', cs.scrollbarWidth, 'important');
     if (cs.scrollbarColor) ms.style.setProperty('scrollbar-color', cs.scrollbarColor, 'important');
     // v0.61：color-scheme 决定滚动条明暗底色（实测灵袭 bundle :root{color-scheme:light}
-    // + [data-theme=dark] 暗色变体）。不外提时暗色主题下源站=暗色滚动条、虚影=亮色。
+    // + [data-theme=dark] 暗色变体）。不外提时暗色主题下源站=暗色滚动条、外壳=亮色。
     // shadow 内表单控件不受影响（origin 规则已在 shadow 内生效并覆盖继承值）。
     if (cs.colorScheme) ms.style.setProperty('color-scheme', cs.colorScheme, 'important');
     const ob = cs.overscrollBehavior || cs.overscrollBehaviorY;
@@ -590,7 +1102,7 @@ function hoistImportFonts(css) {
   return new Promise((res) => {
     let cssText = '';
     let pending = 0, done = false;
-    const finish = () => { if (!done) { done = true; try { if (cssText && mirrorRoot) { let st = mirrorRoot.getElementById('xy-import-fonts'); if (!st) { st = document.createElement('style'); st.id = 'xy-import-fonts'; mirrorRoot.appendChild(st); } if (st.textContent !== cssText) st.textContent = cssText; } } catch (e) {} res(); } };
+    const finish = () => { if (!done) { done = true; try { const rootDoc = (mirrorRoot && mirrorRoot.head) ? mirrorRoot : null; if (cssText && rootDoc) { let st = rootDoc.getElementById('xy-import-fonts'); if (!st) { st = rootDoc.createElement('style'); st.id = 'xy-import-fonts'; rootDoc.head.appendChild(st); } if (st.textContent !== cssText) st.textContent = cssText; } } catch (e) {} res(); } };
     try {
       const urls = [];
       const re = /@import\s+url\((['"]?)([^'")]+)\1\)\s*;/g;
@@ -697,19 +1209,179 @@ async function replayGlOps(st, ops, reset) {
   } finally { st.busy = false; }
 }
 
-function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
-    const host = document.getElementById('mirrorHost');
-    if (!host.shadowRoot) mirrorRoot = host.attachShadow({ mode: 'open' });
-    else mirrorRoot = host.shadowRoot;
-    // 选择器映射：:root/html/body（含复合选择器 html[data-theme]、html.foo 等）→ .xy-body
-    // （Shadow DOM 内 :root/html 匹配不到镜像根；复合形式不映射则按属性切换的主题全部失配，
-    // 实测受保护站点 data-theme 亮色变量整组失效、输入框白底变暗——踩过）
-    // 纵深：css 为 null/undefined（任何缓存回退漏网路径）按空样式表处理，
-    // 不得抛错中断整树重建（同上：导航回流冻结根因的兜底防线）
-    const css2 = (css || '')
-      .replace(/:root(?=[\[{.,:\s)])/g, '.xy-body')
-      .replace(/(^|[\s,{}>+~])html(?=[\[{.,:\s)])/g, '$1.xy-body')
-      .replace(/(^|[\s,{}>+~])body(?=[\[{.,:\s)])/g, '$1.xy-body');
+function ensureMirrorDoc() {
+  const frame = document.getElementById('mirrorFrame');
+  if (!frame) return null;
+  let doc = frame.contentDocument;
+  // v0.98: about:blank 没有 DOCTYPE → 怪异模式(BackCompat)。怪异模式下表格不继承
+  // line-height/字号：项目列表行高 62px（源站 68px）、整表矮 13%，报告中心表头和
+  // 日期被折行。实测把同一份镜像内容放进带 DOCTYPE 的文档，行高/表头/整表高度
+  // 立刻与源站逐像素一致。仅在镜像文档还是空白时换成标准模式空文档；已建好的
+  // 镜像绝不动。
+  try {
+    if (doc && doc.compatMode === 'BackCompat' && doc.head && doc.body && !doc.head.children.length && !doc.body.children.length) {
+      doc.open(); doc.write('<!DOCTYPE html><html><head></head><body></body></html>'); doc.close();
+      doc = frame.contentDocument;
+    }
+  } catch (eD) {}
+  if (!doc || !doc.documentElement || !doc.head || !doc.body) return null;
+  mirrorRoot = doc;
+  return doc;
+}
+// v0.137 页面滚动器：镜像文档在内嵌 iframe 里时，页面滚动发生在文档自己的滚动器上，外层 #mirrorScroll 的
+// scrollTop 恒为 0。此前服务端发起的页面滚动（锚点链接、scrollIntoView、回到顶部、键盘翻页、快照重建后的
+// 位置恢复）都写在外层容器上，镜像纹丝不动；按下鼠标时上报的页面位置也恒为 0，服务端页面被拽回顶部、
+// 随后的点击落到视口外。读、写、上报一律走这里
+function pageScroller() {
+  try {
+    if (mirrorRoot && mirrorRoot !== document && mirrorRoot.defaultView && mirrorRoot.defaultView !== window) return mirrorRoot.scrollingElement || mirrorRoot.documentElement || null;
+  } catch (e) {}
+  return document.getElementById('mirrorScroll');
+}
+// v0.137 服务端页面位置写回镜像：即时（镜像文档开了平滑滚动也不走动画）；位置不同才写；写回引出的滚动事件
+// 不再上报（__xySync 80ms 窗口 + v0.138 按位置判定 __xySyncPos），避免回传回环
+function pageScrollTo(x, y) {
+  const sc = pageScroller();
+  if (!sc) return;
+  if (Math.abs(sc.scrollLeft - x) > 1 || Math.abs(sc.scrollTop - y) > 1) {
+    sc.__xySync = true; sc.__xySyncPos = { x, y };
+    try { sc.scrollTo({ left: x, top: y, behavior: 'instant' }); } catch (e) { sc.scrollLeft = x; sc.scrollTop = y; }
+    setTimeout(() => { sc.__xySync = false; }, 80);
+  } else { sc.__xySyncPos = { x, y }; }
+}
+// v0.138 上面 buildMirror 里 #mirrorBox 的 display 切换（v0.120）有个副作用：iframe 被摘出布局树再挂回来之后，
+// 主线程记着的页面滚动位置停在切换那一刻的值；文档之后滚动过（滚轮/锚点/脚本），下一次带布局变更的排版（任何
+// 结构/文本补丁）会把它跳回去——实测滚到 2400 后一条文本补丁 → 跳回 0；切换前已在 2400 的跳回 2400。一次性的，
+// 只影响页面滚动（内部滚动容器不受影响）。内嵌 iframe 下页面滚动此前一直同步不到位，所以没暴露；页面滚动修通后
+// 等于“每条补丁都可能把页面拽走”。消除办法（纯浏览器最小复现实测）：切换后让主线程先走一遍“自己写一次页面滚动
+// 位置（±1px，同一任务内归位，不上屏）→ 提交两帧 → 一次真实的布局变更”，两边重新对上。没有可见位移。
+let thawSyncTimer = 0;
+function thawMirrorPageScroll() {
+  try {
+    const doc = ensureMirrorDoc();
+    const sc = doc && doc.defaultView ? pageScroller() : null;
+    const body = doc && doc.body;
+    if (!sc || !body || sc === document.getElementById('mirrorScroll')) return;
+    void body.offsetHeight; // 刚重新显示：先排一次版，此刻可滚范围才有效
+    const x = sc.scrollLeft, y = sc.scrollTop;
+    const max = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+    if (max > 0) {
+      try {
+        sc.__xySync = true;
+        sc.scrollTo({ left: x, top: y < max ? y + 1 : y - 1, behavior: 'instant' });
+        sc.scrollTo({ left: x, top: y, behavior: 'instant' });
+      } catch (e) {}
+      sc.__xySyncPos = { x, y };
+      requestAnimationFrame(() => { clearTimeout(thawSyncTimer); thawSyncTimer = setTimeout(() => { sc.__xySync = false; }, 80); });
+    }
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      try {
+        if (!body.isConnected) return;
+        const t = doc.createTextNode('.');
+        body.appendChild(t); void body.offsetHeight; t.remove(); void body.offsetHeight;
+        if (Math.abs(sc.scrollTop - y) > 1) pageScrollTo(x, y);
+      } catch (e) {}
+    }));
+  } catch (e) {}
+}
+// v0.117：返回"应在新标签页打开"的链接地址（本站路径），否则 null
+function newTabHref(t, e) {
+  try {
+    const a = t && t.closest && t.closest('a[href]');
+    if (!a) return null;
+    const tg = (a.getAttribute('target') || '').trim().toLowerCase();
+    const newWin = (tg && tg !== '_self' && tg !== '_parent' && tg !== '_top') || !!(e && (e.ctrlKey || e.metaKey));
+    if (!newWin) return null;
+    const u = new URL(a.getAttribute('href'), location.href);
+    if (u.origin !== location.origin || !/^https?:$/.test(u.protocol)) return null;
+    if (u.pathname === '/m' || u.pathname.startsWith('/m/')) return null; // 代理资产 / 跨源链接
+    return u.pathname + u.search + u.hash;
+  } catch (e) { return null; }
+}
+// v0.117：给一个镜像文档挂"新窗口链接"拦截（主镜像文档与同源子 iframe 都要挂；按 window 幂等）。
+// 挂在文档的 window 上：传播路径先于文档级的指针转发管线，stopImmediatePropagation 才拦得住它。
+function wireNewTabLinks(doc, targetOf) {
+  try {
+    const win = doc && doc.defaultView;
+    if (!win || win.__xyNewTabWired) return;
+    // v0.117c：不传 targetOf 时用 composedPath()[0] 取真实目标（与主镜像文档的 realTarget 同义）
+    if (typeof targetOf !== 'function') targetOf = (e) => { const p = (typeof e.composedPath === 'function') ? e.composedPath() : null; return (p && p.length) ? p[0] : e.target; };
+    win.__xyNewTabWired = true;
+    const isNw = (e) => { const t = targetOf(e); return !!(e.isTrusted && t && t.closest && newTabHref(t, e)); };
+    for (const evn of ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup']) win.addEventListener(evn, (e) => { if (isNw(e)) e.stopImmediatePropagation(); }, true);
+    win.addEventListener('click', (e) => {
+      const t = targetOf(e);
+      const u = e.isTrusted && t && t.closest ? newTabHref(t, e) : null;
+      if (!u) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      try { window.open(u, '_blank', 'noopener'); } catch (eO) {}
+    }, true);
+  } catch (e) {}
+}
+function applyMirrorRoot(doc, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr) {
+  const html = doc.documentElement;
+  const probe = document.createElement('div');
+  probe.innerHTML = '<div ' + (docAttrs || '') + '></div>';
+  const src = probe.firstElementChild;
+  if (src) {
+    for (const at of [...html.attributes]) if (at.name !== 'class') html.removeAttribute(at.name);
+    for (const at of [...src.attributes]) html.setAttribute(at.name, at.value);
+  }
+  html.className = docClass || '';
+  // v0.115：<html> 的内联 style（docStyle）——undefined 表示这次没带，保持不动
+  if (docStyle !== undefined) { try { if (docStyle) html.setAttribute('style', docStyle); else html.removeAttribute('style'); } catch (e) {} }
+  // v0.129：<body> 的 class/属性/内联 style 写回镜像 <body>（此前被并入 <html>）。三个参数都 undefined = 旧格式，保持不动
+  if (bodyClass !== undefined || bodyAttrs !== undefined || bodyStyleAttr !== undefined) {
+    const body = doc.body;
+    if (body) {
+      try {
+        if (typeof bodyClass === 'string') body.className = bodyClass;
+        if (typeof bodyAttrs === 'string' && bodyAttrs.trim()) {
+          const bp = document.createElement('div');
+          bp.innerHTML = '<div ' + bodyAttrs + '></div>';
+          const bsrc = bp.firstElementChild;
+          if (bsrc) { for (const at of [...body.attributes]) if (at.name !== 'class' && at.name !== 'style' && at.name !== 'data-xy-id') body.removeAttribute(at.name); for (const at of [...bsrc.attributes]) body.setAttribute(at.name, at.value); }
+        }
+        if (typeof bodyStyleAttr === 'string') body.setAttribute('style', bodyStyleAttr);
+      } catch (eB) {}
+    }
+  }
+  wireNewTabLinks(doc); // v0.117c：镜像根文档每次建/换都确保挂上新窗口链接接线（window 对象可能已更换）
+}
+// v0.130 body 可继承计算样式（源站 body 快照时刻的 font/color/letter-spacing…）改为最低优先级规则，不再钉成内联 style。
+// 快照常早于站点 CSS（CDN 慢）落地，采集到的是浏览器默认值（Times New Roman/黑色/16px）；钉成内联会永久压过后来到达的
+// body{} 规则——cloud.tencent.com 实测镜像字体/字号与源站不同、保真度 0/20 重同步。放在 head 最前面的 <style> 里，
+// 源站自己的 body 规则（同特异性、文档序在后）自然覆盖它；源站没设的属性才用这份兜底（镜像根已是真实 body，v0.20 的
+// "裸元素继承外壳字体"问题本身也只在没有 body{} 规则时才会出现）
+function installBodyFallbackStyle(doc, bodyStyle) {
+  try {
+    if (!doc || !doc.head) return;
+    for (const st of [...doc.head.querySelectorAll('style[data-xy-body-style]')]) st.remove();
+    const txt = String(bodyStyle || '').trim();
+    if (!txt) return;
+    const st = doc.createElement('style');
+    st.setAttribute('data-xy-body-style', '1');
+    st.textContent = 'body{' + txt + '}';
+    doc.head.insertBefore(st, doc.head.firstChild);
+  } catch (e) {}
+}
+function installMirrorStyles(doc, css) {
+  const CSS_SEG = '\n\u002f' + '*' + '__xy_css_segment_v76__' + '*' + '\u002f\n';
+  const segs = String(css || '').split(CSS_SEG);
+  for (const st of [...doc.head.querySelectorAll('style[data-xy-page]')]) st.remove();
+  for (const s of segs) {
+    const st = doc.createElement('style');
+    st.setAttribute('data-xy-page', '1');
+    st.textContent = s;
+    doc.head.appendChild(st);
+  }
+}
+function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docStyle, bodyClass, bodyAttrs, bodyStyleAttr) {
+    const doc = ensureMirrorDoc();
+    if (!doc) return;
+    // 镜像是无脚本 iframe 里的真实文档。html/:root/body、position:fixed、100vh
+    // 按源站样式生效，不再塞进 position:relative 的 .xy-body。
+    const css2 = css || '';
     // 像素瓦片模式：镜像内零文字明文 → 客户端无需任何字体下发（省 16MB），
     // 所有可见文字/图表 = 服务端按本机 DPR 渲染的原始像素瓦片，1:1 显示
     // html/body 的类与属性（主题载体）挂到镜像根上
@@ -738,13 +1410,12 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
     // 序列都会被剥除：v0.76 的分段 split 字面量自上线起就被剥成永不匹配的
     // 空壳（直通模式 13 段连成一条样式表，@import 不在段首全被 CSS 解析器
     // 丢弃，裸样式保真 0 16 → 重同步循环——Vikunja 直通回归失败的根因）
-    const CSS_SEG = '\n\u002f' + '*' + '__xy_css_segment_v76__' + '*' + '\u002f\n';
-    const segs = String(css2).split(CSS_SEG);    const cssTags = segs.length > 1 ? segs.map((s) => '<style>' + s + '</style>').join('') : ('<style>' + css2 + '</style>');
-    const mirrorHtml = cssTags + '<div class="xy-body ' + (docClass || '') + '" ' + (docAttrs || '') + ' style="min-height:100%;box-sizing:border-box;position:relative">' + html + '</div>';
+    installMirrorStyles(doc, css2);
+    applyMirrorRoot(doc, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr); // v0.129 body 的 class/属性/内联 style 写回镜像 <body>
     // v0.71 @property 提升注册：CSS Houdini @property 在 shadow 作用域不被 Chromium
     // 注册（tailwind v4 全站使用）——未注册的自定义属性无初始值，var() 链在
     // computed-value 时失效：bg-gradient-to-r 的 --tw-gradient-stops 整条断链
-    // → linear-gradient(none) → 渐变标题/按钮隐形（SoulBind :82 实测）。
+    // → linear-gradient(none) → 渐变标题/按钮隐形（某业务站点实测）。
     // 把 shadow 内样式中的 @property 规则复制一份到文档层 <style> 注册。
     try {
       const props = css2.match(/@property\s+--[\w-]+\s*\{[^}]*\}/g) || [];
@@ -758,32 +1429,37 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
     // v0.14：innerHTML 已不解析声明式 Shadow DOM（Chrome 提示需 setHTMLUnsafe）；
     // 影子树由 <template shadowrootmode> 重建。旧浏览器回退 innerHTML（无影子镜像）
     // v0.40 F4 纵深：快照整页同样过 parseHtml 的惰性预清洗（服务端 sanitize 为第一道）
-    const safeHtml = scrubHtml(mirrorHtml);
-    if (typeof mirrorRoot.setHTMLUnsafe === 'function') mirrorRoot.setHTMLUnsafe(safeHtml);
-    else mirrorRoot.innerHTML = safeHtml;
-
-
-
-    mirrorBody = mirrorRoot.querySelector('.xy-body');
+    const safeHtml = scrubHtml(html || '');
+    if (typeof doc.body.setHTMLUnsafe === 'function') doc.body.setHTMLUnsafe(safeHtml);
+    else doc.body.innerHTML = safeHtml;
+    xyUnnest(doc.body, safeHtml); // v0.164 解析完先把临时标签换回真正的元素，后面的编号登记、观察器都建立在换完之后
+    // v0.120 镜像内容写入后 #mirrorBox 必须经历一次 display 切换：setMode 刚把它显示出来、还没以真实
+    // 尺寸排过一帧时内容就写进了 iframe（局域网/缓存命中的快页面常见），合成器对这个 iframe 的
+    // 滚动命中判定就停在 0x0 时的旧状态——滚轮被交给外层页面（演示壳整体移位，体感“突然被拽回”），
+    // prod 布局下外层滚不动则表现为页面滚不动。实测只有 display 同步切换或给 iframe 独立合成层
+    // 能刷新；visibility/opacity/重新布局/重新挂载都无效。切换在同一任务内完成、中间不渲染帧，
+    // 无闪烁；放在焦点还原之前，不影响重建后的焦点。
+    // v0.120b 切换必须发生在内容那一帧提交之后：与写内容同一任务内的切换对合成器是空操作（实测无效），
+    // 推迟两帧（两层 rAF）再切；切换本身仍在同一任务内完成，不渲染 display:none 的帧，无闪烁。
+    try {
+      const boxEl = document.getElementById('mirrorBox');
+      if (boxEl && boxEl.style.display !== 'none') {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          try { if (boxEl.isConnected && boxEl.style.display !== 'none') { boxEl.style.display = 'none'; void boxEl.offsetWidth; boxEl.style.display = ''; thawMirrorPageScroll(); } } catch (eB) {}
+        }));
+      }
+    } catch (eB) {}
+    mirrorBody = doc.body;
     // v0.64 导航乐观转场：start 于镜像内 a/form 点击；done 于 location/快照
     // 回流/nav-blocked；8s 超时强制结束（防永久挂起）
-    const navBar = document.getElementById('navProgress');
-    let navTimer = null;
-    function navProgressStart() {
-      if (!navBar) return;
-      clearTimeout(navTimer);
-      navBar.className = 'active';
-      navTimer = setTimeout(() => { navBar.className = ''; }, 8000);
-    }
-    function navProgressDone() {
-      if (!navBar) return;
-      clearTimeout(navTimer);
-      navBar.className = 'done';
-      navTimer = setTimeout(() => { navBar.className = ''; }, 400);
-    }
+    // v0.99: navProgressStart/Done 提到模块作用域（WS 段之前）——此前定义在这里
+    // （buildMirror 内部），onmessage 里的 navProgressDone() 引用不到（ReferenceError
+    // 被 try 吞掉），进度条从未被 location 收尾过，只能等 8s 超时
     // v0.20：源站 body 的可继承计算样式钉到镜像根——裸元素不再继承客户端外壳
     // 的字体/颜色（body{} 选择器映射只覆盖源站显式设置的属性）
-    if (bodyStyle && mirrorBody) { try { mirrorBody.style.cssText += ';' + bodyStyle; } catch (e) {} }
+    // v0.130：body 的可继承计算样式不再钉成内联 style（见 installBodyFallbackStyle）；内联只剩源站自己的（applyMirrorRoot 写入），没有就清掉残留
+    if (bodyStyleAttr === null && mirrorBody) { try { mirrorBody.removeAttribute('style'); } catch (e) {} }
+    installBodyFallbackStyle(doc, bodyStyle);
     bodyId = (typeof newBodyId === 'number' && Number.isFinite(newBodyId)) ? newBodyId : 1;
     mirrorIds.clear();
     // v0.78：草稿回灌——重建（F5 缓存/server 重放/全量重拍）后按 id 恢复用户
@@ -804,6 +1480,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
 
     canvasStreams.clear();
     registerSubtree(mirrorBody);
+    lazyAttach(); // v0.161 懒加载的放回（镜像内容已在，观察器挂在镜像 body 上）
     // v0.60：快照落位即同步文档滚动器样式（内联 <style> 已生效；晚到 CSS 由 meta 周期兜底）
     syncDocScrollerStyle();
     // 防抓取混淆字体（关键兼容）：@font-face 写在 shadow root 样式里在部分 Chromium
@@ -834,6 +1511,12 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
     }
     if (!mirrorWired) {
       mirrorWired = true;
+      // v0.99: 指针/键盘模式跟踪（焦点环压制的开关，见 setPointerFocusMode）
+      try {
+        mirrorRoot.addEventListener('pointerdown', () => { xyKbMode = false; setPointerFocusMode(true); }, true);
+        mirrorRoot.addEventListener('keydown', (e) => { if (!e.ctrlKey && !e.metaKey && !e.altKey) { xyKbMode = true; setPointerFocusMode(false); } }, true);
+        if (!xyKbMode) setPointerFocusMode(true);
+      } catch (e) {}
       // v0.14：事件穿出影子边界时 e.target 被重定向为宿主元素（shadow retargeting），
       // 所有输入类监听一律以 composedPath()[0] 取真实目标（影子内输入/滚动/组合）
       const realTarget = (e) => {
@@ -852,6 +1535,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           try { const aid = idOfMirror(t); if (aid !== null) send({ type: 'domclick', id: aid }); } catch (e2) {}
         }
       });
+      wireNewTabLinks(mirrorRoot, realTarget); // v0.117：主镜像文档的新窗口链接（与上面的 click 监听同一处挂）
       // 指针事件输入管线（点击/拖拽的唯一转发通道）：
       // 1) pointerdown 永远先于一切销毁到达（结构补丁的 innerHTML 替换会让浏览器
       //    取消 mousedown/click 合成——实测登录按钮点击被静默吞掉），在 pointerdown
@@ -869,7 +1553,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
         };
         const syncPointerScroll = (target) => {
           if (frameMode) return; // frame 的滚动以服务端画面为准
-          const ms = document.getElementById('mirrorScroll');
+          const sc = pageScroller(); // v0.137 页面位置取镜像文档自己的滚动器（内嵌 iframe 下外层容器恒为 0）
           const inner = [];
           // v0.14：祖先链穿透 shadow 与 iframe 边界（影子内/iframe 内滚动容器都上报）
           const up = (el) => el.parentElement
@@ -880,10 +1564,10 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             const sid = idOfMirror(el);
             if (sid !== null) inner.push({ id: sid, top: Math.round(el.scrollTop), left: Math.round(el.scrollLeft) });
           }
-          // scroll 事件可能晚于 pointerdown；先发当前实际位置，服务端串行队列
-          // 会先完成滚动，再测量锚点并派发按压，避免首击落在旧视口之外。
-          send({ type: 'scroll', x: ms ? Math.round(ms.scrollLeft) : 0, y: ms ? Math.round(ms.scrollTop) : 0, inner });
-        };
+      // scroll 事件可能晚于 pointerdown；先发当前实际位置，服务端串行队列
+      // 会先完成滚动，再测量锚点并派发按压，避免首击落在旧视口之外。
+      send({ type: 'scroll', x: sc ? Math.round(sc.scrollLeft) : 0, y: sc ? Math.round(sc.scrollTop) : 0, inner });
+    };
         mirrorRoot.addEventListener('pointerdown', (e) => {
           if (e.button !== 0 || !e.isPrimary) return;
           // 客户端输入框聚焦：pointer 事件不触发原生聚焦（mousedown 被吞时），
@@ -919,6 +1603,38 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           if (mirrorIds.size < 5000) return;
           for (const [k, v] of mirrorIds) if (!v.isConnected) mirrorIds.delete(k);
         };
+        // v0.121 滚轮转发：指针下方没有任何能在该方向继续滚动的滚动容器（文档也到边/不可滚）时，
+        // 把滚轮转发给源站——缩放/轮播/地图/节点图这类靠滚轮交互的组件此前在镜像里完全收不到
+        // 滚轮（React Flow 缩放失效，实测 8 次滚轮 scale 不变）。本地能滚的一律不拦：原生滚动
+        // 零延迟、不双滚。监听是 passive 的，不阻塞浏览器在合成器线程上开始滚动。
+        const forwardWheel = (doc) => {
+          doc.addEventListener('wheel', (e) => {
+            if (frameMode) return;
+            const dx = e.deltaX || 0, dy = e.deltaY || 0;
+            if (!dx && !dy) return;
+            const scrolls = (el, d, vertical, isRoot) => {
+              if (!el || el.nodeType !== 1 || !d) return false;
+              const cs = getComputedStyle(el);
+              const ov = vertical ? cs.overflowY : cs.overflowX;
+              if (isRoot ? /hidden|clip/.test(ov) : !/auto|scroll/.test(ov)) return false;
+              const size = vertical ? el.scrollHeight : el.scrollWidth, client = vertical ? el.clientHeight : el.clientWidth;
+              if (size <= client + 1) return false;
+              const pos = vertical ? el.scrollTop : el.scrollLeft;
+              return d > 0 ? pos + client < size - 1 : pos > 0;
+            };
+            const root = doc.scrollingElement || doc.documentElement;
+            const start = (e.target && e.target.nodeType === 1) ? e.target : (e.target && e.target.parentElement);
+            let hit = false;
+            for (let n = start; n && n.nodeType === 1 && n !== root && n !== doc.body; n = n.parentElement) {
+              if (scrolls(n, dy, true, false) || scrolls(n, dx, false, false)) { hit = true; break; }
+            }
+            if (!hit && (scrolls(root, dy, true, true) || scrolls(root, dx, false, true))) hit = true;
+            if (hit) return;
+            const k = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? (root.clientHeight || 800) : 1);
+            send({ type: 'mouse', action: 'wheel', x: e.clientX, y: e.clientY, dx: Math.round(dx * k), dy: Math.round(dy * k) });
+          }, { passive: true, capture: true });
+        };
+        forwardWheel(mirrorRoot); // v0.121 主镜像文档：本地滚不动的滚轮转发给源站（必须在定义之后调用）
         const wireIframeDoc = (doc) => {
           if (!doc || doc.__xyWired) return;
           try { doc.__xyWired = true; } catch (e) { return; }
@@ -928,6 +1644,12 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             const path = (typeof e.composedPath === 'function') ? e.composedPath() : null;
             return (path && path.length) ? path[0] : e.target;
           };
+          // v0.117：新窗口链接（target=_blank 等、Ctrl/⌘+点击）与源站一致——在新标签页打开镜像，
+          // 当前页不动。此前一律拦成"当前页导航"（服务端把 window.open / a[target] 改写成同页
+          // 跳转），新闻/门户站看一篇文章就丢掉列表页。按下/抬起不再转发（否则服务端照旧同页
+          // 跳走），在点击手势内 window.open（异步打开会被弹窗拦截）。挂在 iframe 的 window 上：
+          // 传播路径先于文档级的指针转发管线，stopImmediatePropagation 才拦得住它。
+          wireNewTabLinks(doc, iTarget); // v0.117 同源子 iframe 里的新窗口链接
           doc.addEventListener('pointerdown', (e) => {
             if (e.button !== 0 || !e.isPrimary) return;
             const t = iTarget(e);
@@ -953,6 +1675,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           };
           doc.addEventListener('pointerup', iEndDrag, true);
           doc.addEventListener('pointercancel', iEndDrag, true);
+          forwardWheel(doc); // v0.121 嵌套的同源 iframe 里同样转发本地滚不动的滚轮
           doc.addEventListener('submit', (e) => e.preventDefault());
           doc.addEventListener('click', (e) => { const t = iTarget(e); if (t.closest && t.closest('a, form')) e.preventDefault(); });
           doc.addEventListener('input', (e) => {
@@ -1057,17 +1780,51 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
       // 裁剪坐标正确。40ms 节流。
       {
         let lastInAt = 0;
+        // v0.120 滚动回传治理（“滚轮滚动时突然被拽回一点”的根因之一）：
+        // ① 本地滚动活跃标记 ms.__xyLocalAt——v0.67 的回写保护只看这个标记，而 iframe 模式下
+        //    页面滚动走这里的监听、从不打标，保护在 iframe 模式下一直是空的；
+        // ② 尾随补报——滚轮动画最后几帧落在 40ms 节流窗内，此前永不补报，服务端停在落后的
+        //    位置，每秒一次的兜底 ping 再把这个落后位置回推到镜像上（内部容器尤其明显）；
+        // ③ 内部容器上报携带镜像文档自己的页面滚动位置，不再用外层 #mirrorScroll（iframe
+        //    模式下恒为 0，等于每滚一次内部容器都让服务端页面跳回顶部）。
+        const noteLocalScroll = () => { try { const m = document.getElementById('mirrorScroll'); if (m) m.__xyLocalAt = Date.now(); } catch (e) {} };
+        const scrollTrail = new Map(); // target -> timer
+        const reportScrollLater = (target, fn) => {
+          if (scrollTrail.has(target)) clearTimeout(scrollTrail.get(target));
+          scrollTrail.set(target, setTimeout(() => { scrollTrail.delete(target); fn(); }, 90));
+        };
+        mirrorRoot.addEventListener('scroll', (e) => {
+          if (frameMode || e.target !== mirrorRoot || !mirrorRoot.scrollingElement) return;
+          const se = mirrorRoot.scrollingElement;
+          if (se.__xySync) return;
+          // v0.138 写回引出的滚动事件按位置判回声：事件派发可能晚于 80ms 窗口（页面忙于打补丁时），此前会被当成本地
+          // 滚动上报，还给外层打上“本地滚动活跃”标记 → 之后 450ms 内服务端的滚动同步被忽略，锚点平滑滚动停在中途
+          // （www 实测点“联系我们”应到 5070，停在 4713）
+          { const sp = se.__xySyncPos; if (sp && Math.abs(se.scrollLeft - sp.x) <= 1 && Math.abs(se.scrollTop - sp.y) <= 1) return; }
+          noteLocalScroll();
+          reportScrollLater(se, () => send({ type: 'scroll', x: Math.round(se.scrollLeft), y: Math.round(se.scrollTop) }));
+          const nowDoc = Date.now();
+          if (nowDoc - lastInAt < 40) return;
+          lastInAt = nowDoc;
+          send({ type: 'scroll', x: Math.round(se.scrollLeft), y: Math.round(se.scrollTop) });
+        }, true);
         mirrorRoot.addEventListener('scroll', (e) => {
           if (frameMode) return; // frame：内部滚动由服务端差分回传
           const t = realTarget(e);
           if (!t || t.nodeType !== 1 || t.scrollTop === undefined) return;
+          if (t.__xySync) return; // v0.120 服务端回写触发的滚动不再回传
+          { const sp = t.__xySyncPos; if (sp && Math.abs(t.scrollTop - sp.top) <= 1 && Math.abs(t.scrollLeft - sp.left) <= 1) return; } // v0.138 同页面滚动：按位置判回声
+          noteLocalScroll(); t.__xyLocalAt = Date.now(); // v0.120 容器级本地活跃标记
+          const sid = idOfMirror(t);
+          if (sid === null) return;
+          // v0.120c 记下该容器本地最后位置：整树重建后元素是新的，恢复位置时它比快照里可能落后的服务端值更准
+          { const w = window; if (!w.__xyLocalScroll) w.__xyLocalScroll = new Map(); w.__xyLocalScroll.set(sid, { top: Math.round(t.scrollTop), left: Math.round(t.scrollLeft), at: Date.now() }); }
+          const sendInner = () => { const se = mirrorRoot.scrollingElement; send({ type: 'scroll', x: se ? Math.round(se.scrollLeft) : 0, y: se ? Math.round(se.scrollTop) : 0, inner: [{ id: sid, top: Math.round(t.scrollTop), left: Math.round(t.scrollLeft) }] }); };
+          reportScrollLater(t, sendInner); // v0.120 尾随补报
           const now = Date.now();
           if (now - lastInAt < 40) return;
           lastInAt = now;
-          const sid = idOfMirror(t);
-          if (sid === null) return;
-          const msx = document.getElementById('mirrorScroll');
-          send({ type: 'scroll', x: msx ? Math.round(msx.scrollLeft) : 0, y: msx ? Math.round(msx.scrollTop) : 0, inner: [{ id: sid, top: Math.round(t.scrollTop), left: Math.round(t.scrollLeft) }] });
+          sendInner();
         }, true);
       }
       mirrorRoot.addEventListener('submit', (e) => e.preventDefault());
@@ -1165,10 +1922,16 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
         if (e.ctrlKey || e.metaKey || e.altKey) return;
         if (e.isComposing || e.keyCode === 229) return; // 输入法组合中的 Enter 是"上屏"，不是发送
         const k = e.key;
+        // v0.138 翻页键（PageUp/PageDown/Home/End）：焦点还在入口页上时（访客没点进页面，键盘事件落在入口文档上）
+        // 只有服务端能滚——转发过去，源站自己滚，镜像靠滚动同步跟上。此前这四个键不在转发名单里，按了什么都不发生。
+        // 焦点已经在镜像文档里时不转发：本地原生翻页（零延迟），位置照常上报、服务端跟随。两边同时滚会互相打断
+        // 对方的平滑滚动动画（实测 End 停在离页尾几十到一百多像素的地方）
+        const onEntry = e.currentTarget !== mirrorRoot;
         const special = k === 'Enter' || k === 'Escape' || k === 'Tab' || k.indexOf('Arrow') === 0 || k === 'Backspace' || k === 'Delete';
         const path = (typeof e.composedPath === 'function') ? e.composedPath() : null;
         const t0 = (path && path.length) ? path[0] : e.target;
         const inField = !!(t0 && t0.matches && (t0.matches('input, textarea, select') || t0.isContentEditable || (t0.closest && t0.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'))));
+        const pageKey = onEntry && !inField && (k === 'PageUp' || k === 'PageDown' || k === 'Home' || k === 'End'); // 焦点在入口页、且不在输入框里才转发
         // v0.62：Tab 焦点齐步——此前 Tab 转发服务端（服务端焦点前进）但本地
         // preventDefault 把焦点留在原字段，两端分歧：后续打字进错字段（实测纯键盘
         // 登录 3/3 静默失败：用户名被拼上密码、密码恒空）。值同步按 id 定位（v0.12），
@@ -1192,7 +1955,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           } catch (err) {}
           return;
         }
-        if (special) {
+        if (special || pageKey) {
           if (isDown && k === 'Enter' && inField) {
             // Enter 通常是提交/发送：服务端会清空字段。忘掉本地已键入值并清空本地值，
             // 否则重同步/focusin 会把已发送的文字塞回输入框、change 回传写脏服务端。
@@ -1204,9 +1967,9 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           e.__xyKeyFwd = true;
           if (isDown) rumInputSent();
           send({ type: 'key', action: isDown ? 'down' : 'up', key: k });
-          // Enter/Esc/Tab 不落本地（语义由服务端执行）；Backspace/Delete/方向键
-          // 保持本地编辑生效（输入框本地编辑 + 值同步，服务端同样收到键事件）
-          if (isDown && k !== 'Backspace' && k !== 'Delete' && k.indexOf('Arrow') !== 0) e.preventDefault();
+          // Enter/Esc/Tab 不落本地（语义由服务端执行）；Backspace/Delete/方向键/翻页键
+          // 保持本地生效（输入框本地编辑 + 值同步，服务端同样收到键事件）
+          if (isDown && k !== 'Backspace' && k !== 'Delete' && k.indexOf('Arrow') !== 0 && !pageKey) e.preventDefault();
           return;
         }
         if (k.length === 1) {
@@ -1219,6 +1982,8 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
       };
       document.addEventListener('keydown', (e) => keyForward(e, true), true);
       document.addEventListener('keyup', (e) => keyForward(e, false), true);
+      mirrorRoot.addEventListener('keydown', (e) => keyForward(e, true), true);
+      mirrorRoot.addEventListener('keyup', (e) => keyForward(e, false), true);
       mirrorRoot.addEventListener('mouseleave', () => { closeLocalHole(); }, true);
       // 滚轮转发（根治内层容器滚动失效）：真实应用多为 100vh 布局 + 内层
       // overflow 容器，页面级 scroll 同步永远不触发。wheel 直接送服务端
@@ -1343,18 +2108,131 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
       } catch (e) {}
     }
   }
+
+  // v0.93 快照原地 morph：整树重建会让所有元素变成新节点——CSS transition 需要
+  // 同一元素的状态变化才播放，换节点=直接终态（用户实测"点击过渡动画丢失"：
+  // 源站 background-color/box-shadow 过渡在镜像里没有）。改为按 data-xy-id /
+  // 文本序对齐，原地更新属性与文本，仅结构真变化处替换节点：元素身份保住，
+  // 过渡与动画得以继续。
+  function morphAttrs(a, b) {
+    try {
+      // v0.161 懒加载：新节点里收起来的地址（data-xy-lsrc / data-xy-lsrcset）如果就是旧节点正在显示的那个，不算变化——
+      // 否则每次补丁合并都会把已经在显示的图片再收起来
+      const keep = new Set();
+      for (const pair of [['src', 'data-xy-lsrc'], ['srcset', 'data-xy-lsrcset']]) {
+        if (b.hasAttribute(pair[1]) && !a.hasAttribute(pair[1]) && a.getAttribute(pair[0]) === b.getAttribute(pair[1])) keep.add(pair[0]);
+      }
+      for (const at of [...a.attributes]) if (!b.hasAttribute(at.name) && !keep.has(at.name)) a.removeAttribute(at.name);
+      for (const at of [...b.attributes]) if (a.getAttribute(at.name) !== at.value && !keep.has(at.name === 'data-xy-lsrc' ? 'src' : at.name === 'data-xy-lsrcset' ? 'srcset' : '')) a.setAttribute(at.name, at.value);
+    } catch (e) {}
+  }
+  function morphSeq(nodes) {
+    return nodes.map(n => n.nodeType === 1 ? ('#' + (n.getAttribute('data-xy-id') || '?')) : ('t' + n.nodeType)).join('|');
+  }
+  function morphNode(a, b) {
+    if (a.nodeType === 3) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
+    if (a.nodeType !== 1 || b.nodeType !== 1 || a.tagName !== b.tagName) return false;
+    morphAttrs(a, b);
+    if (a.hasAttribute('data-xy-lsrc')) lazyObserve(a); // v0.161 合并后地址换了（重新收起来）的图片：重新交给观察器，没有节点增删、观察器自己看不到
+    // 影子/模板结构变化不可原地合并：交给上层整体替换
+    if (a.shadowRoot || b.querySelector('template[shadowrootmode]')) return false;
+    const ac = [...a.childNodes], bc = [...b.childNodes];
+    if (morphSeq(ac) === morphSeq(bc)) {
+      for (let i = 0; i < ac.length; i++) if (!morphNode(ac[i], bc[i])) { unregisterSubtree(ac[i]); ac[i].replaceWith(bc[i]); registerSubtree(bc[i]); }
+      return true;
+    }
+    // 结构序列不同：整段子节点替换（此层过渡会丢，但上层元素身份已保住）
+    for (const c of ac) unregisterSubtree(c);
+    a.textContent = '';
+    while (b.firstChild) a.appendChild(b.firstChild);
+    registerSubtree(a);
+    return true;
+  }
+  // v0.94: 补丁路径的原地合并——inner/outer 补丁原为整段 setHTMLUnsafe/replaceWith，
+  // 元素身份被销毁 → 点击触发的 React 重渲染会把过渡动画一并抹掉。改为按
+  // data-xy-id 对齐复用旧节点（原地改属性/文本），仅新增节点插入、消失节点移除
+  function morphChildrenInto(el, srcParent) {
+    const ac = [...el.childNodes], bc = [...srcParent.childNodes];
+    if (morphSeq(ac) === morphSeq(bc)) {
+      for (let i = 0; i < ac.length; i++) {
+        if (!morphNode(ac[i], bc[i])) { unregisterSubtree(ac[i]); ac[i].replaceWith(bc[i]); registerSubtree(bc[i]); }
+      }
+      return;
+    }
+    const oldById = new Map();
+    for (const n of ac) if (n.nodeType === 1) { const id = n.getAttribute('data-xy-id'); if (id) oldById.set(id, n); }
+    let aligned = bc.length > 0;
+    for (const n of bc) {
+      if (n.nodeType !== 1) continue;
+      const id = n.getAttribute('data-xy-id');
+      if (!id || !oldById.has(id)) { aligned = false; break; }
+    }
+    if (aligned) {
+      const keep = new Set();
+      for (const n of bc) {
+        const id = n.nodeType === 1 ? n.getAttribute('data-xy-id') : null;
+        const old = id ? oldById.get(id) : null;
+        if (old) { morphNode(old, n); keep.add(old); el.appendChild(old); }
+        else { el.appendChild(n); registerSubtree(n); }
+      }
+      for (const n of ac) if (!keep.has(n) && n.parentNode === el) { unregisterSubtree(n); n.remove(); }
+      return;
+    }
+    for (const c of ac) unregisterSubtree(c);
+    el.textContent = '';
+    while (srcParent.firstChild) el.appendChild(srcParent.firstChild);
+    registerSubtree(el);
+  }
+  function morphMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docStyle, bodyClass, bodyAttrs, bodyStyleAttr) {
+    try {
+      if (!mirrorRoot || !mirrorBody || !mirrorRoot.head) return false;
+      const holder = document.createElement('div');
+      const clean = scrubHtml(html || '');
+      if (typeof holder.setHTMLUnsafe === 'function') holder.setHTMLUnsafe(clean); else holder.innerHTML = clean;
+      xyUnnest(holder, clean); // v0.164 与 buildMirror 同：合并之前先把临时标签换回真正的元素
+      if (css != null) installMirrorStyles(mirrorRoot, css);
+      applyMirrorRoot(mirrorRoot, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr); // v0.129
+      morphChildrenInto(mirrorBody, holder);
+      // v0.130：同 buildMirror——可继承计算样式走最低优先级规则；body 内联 style 只剩源站自己的
+      if (typeof bodyStyleAttr !== 'string' && mirrorBody) { try { mirrorBody.removeAttribute('style'); } catch (eS) {} }
+      installBodyFallbackStyle(mirrorRoot, bodyStyle);
+      if (typeof newBodyId === 'number' && Number.isFinite(newBodyId)) { bodyId = newBodyId; mirrorIds.set(newBodyId, mirrorBody); }
+      return true;
+    } catch (e) { return false; }
+  }
+
   // 把镜像容器吸附到整数设备像素：DPR≠1 时 CSS 整数位置可能是半个设备像素（如 22px×1.25=27.5），
   // 不吸附则整个镜像被合成器重采样，瓦片 1:1 前功尽弃
   function snapMirrorToDevice() {
+    // v0.92 双影根因：此函数只在构建/缩放时算一次吸附位移，之后布局漂移
+    // （滚动条出现/字体度量/补丁重排）0.1-0.9px 时位移变成"陈旧分数偏移"——
+    // 合成层(translateZ)落在非整数设备像素上被整层重采样：粗体笔画重影/
+    // 发虚（细体不明显）。CDP 截图取图层自身栅格=清晰，故此前各轮"截图验证
+    // 干净"与用户屏幕观感相反。DOM 模式改为零位移：浏览器对普通绘制做
+    // 亚像素定位，文字恒清晰；frame 像素瓦片层需要 1:1 各向对齐，保留吸附
     try {
-      const dpr = window.devicePixelRatio || 1;
       const el = document.getElementById('mirrorScroll');
+      if (!el) return;
+      if (!frameMode) { el.style.transform = ''; return; }
+      const dpr = window.devicePixelRatio || 1;
       const r = el.getBoundingClientRect();
       const dx = Math.round(r.left * dpr) / dpr - r.left;
       const dy = Math.round(r.top * dpr) / dpr - r.top;
       el.style.transform = 'translateZ(0) translate(' + dx + 'px,' + dy + 'px)';
     } catch (e) {}
   }
+  // v0.124 镜像盒子的尺寸：演示壳布局下是固定尺寸(#mirrorScroll 内联 1280x800)，prod 布局下铺满窗口。
+  // hello 里一并带给服务端，由服务端按呈现模式选用——源站页面必须按镜像的实际可视尺寸排版。
+  const mirrorBoxSize = () => {
+    try {
+      const el = document.getElementById('mirrorScroll'); if (!el) return null;
+      const w = parseFloat(el.style.width), h = parseFloat(el.style.height);
+      const r = el.getBoundingClientRect();
+      const bw = (r.width >= 320) ? r.width : w, bh = (r.height >= 240) ? r.height : h;
+      if (!(bw >= 320 && bh >= 240)) return null;
+      return { w: Math.round(bw), h: Math.round(bh) };
+    } catch (e) { return null; }
+  };
   let lastDpr = window.devicePixelRatio || 1;
   let lastW = window.innerWidth, lastH = window.innerHeight;
   let vpTimer = null;
@@ -1368,7 +2246,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
     vpTimer = setTimeout(() => {
       if (connected && ws && ws.readyState === 1 && (d !== lastDpr || w !== lastW || h !== lastH)) {
         lastDpr = d; lastW = w; lastH = h;
-        try { ws.send(JSON.stringify({ type: 'hello', dpr: d, w: w, h: h })); } catch (e) {}
+        try { ws.send(JSON.stringify({ type: 'hello', dpr: d, w: w, h: h, dark: matchMedia('(prefers-color-scheme: dark)').matches ? 1 : 0 })); } catch (e) {}
         const ms = document.getElementById('mirrorScroll');
         if (ms) { ms.style.width = w + 'px'; ms.style.height = h + 'px'; }
       }
@@ -1463,12 +2341,17 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
       // 与打字/值回填形成竞态（实测值被打乱成 "sescac-loped"）。打字时用户即
       // 权威（frame 模式输入框穿孔本地原生渲染；dom 模式瓦片随值隐藏），
       // 失焦后统一补挂（v0.12：按 DOM contains 判定目标与焦点的关系）
+      // v0.86: 挂起范围收窄——只挂「焦点元素自身的值类补丁（text/tile/整段
+      // 替换）」与「替换会销毁焦点元素的结构补丁」。祖先容器的 attrs/text 补丁
+      // 既不动焦点也不改输入值，此前 target0.contains(ae) 连祖先动画类一起挂起
+      // → 聚焦输入期间页面过渡全冻结（新建对话输入框衔接动画丢失的成分之一）
       if (aeActive) {
-        const target0 = mirrorFind(p.id !== undefined ? p.id : p.path);
-        if (target0 && (target0 === ae || target0.contains(ae) || ae.contains(target0))) {
-          pendingFocusPatches.push(p);
-          continue;
-        }
+        const structural0 = p.inner !== undefined || p.outer !== undefined || p.kidKeep !== undefined || p.delHead !== undefined || p.delTail !== undefined || (p.append !== undefined && p.tile === undefined && p.selTile === undefined && p.text === undefined);
+        const t0p = mirrorFind(p.id !== undefined ? p.id : p.path);
+        const hits = t0p && (t0p === ae
+          ? (structural0 || p.text !== undefined || p.tile !== undefined || p.selTile !== undefined)
+          : (structural0 && (t0p.contains(ae) || ae.contains(t0p))));
+        if (hits) { pendingFocusPatches.push(p); continue; }
       }
       try {
         // 像素瓦片补丁（v3 元素锚定）：瓦片作为元素背景落在镜像文档流里，
@@ -1479,6 +2362,9 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           const t = p.tile || p.selTile;
           const bg = 'url("' + t.url + '")';
           el.style.backgroundImage = bg;
+// v0.85 fix: tile=server pixels, hide original text to prevent double-render
+el.setAttribute('data-xy-bg', bg);
+el.style.color = 'transparent'; el.style.textShadow = 'none';
           el.style.backgroundSize = (t.cssW || t.w) + 'px ' + (t.cssH || t.h) + 'px';
           el.style.backgroundPosition = '0 0';
           el.style.backgroundRepeat = 'no-repeat';
@@ -1492,6 +2378,25 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
         }
         const el = mirrorFind(p.id !== undefined ? p.id : p.path);
         if (!el) throw new Error('id miss');
+        // v0.126 内容与上次下发相同、但源站把子树重挂载了：node 侧把去重命中的 inner 换成这条只重启动画的轻量补丁
+        if (p.re !== undefined && p.inner === undefined && p.outer === undefined && p.kidKeep === undefined && p.delHead === undefined && p.delTail === undefined && p.append === undefined && p.prepend === undefined) { try { restartCssAnims(el, false); } catch (e2) {} continue; }
+        // v0.89 平移/kidKeep 基线守卫：ph=服务端认定的本容器子元素指纹。失配
+        // =镜像实际子元素与服务端信念分叉（repair/断线风暴历史遗留）——按
+        // delta 硬套会删错行/复用错行（列表行叠两份不同内容的根因）。失配
+        // 即弃用 delta，走 repair（父级 inner 绝对替换）精确自愈
+        if (p.ph !== undefined && (p.delHead !== undefined || p.delTail !== undefined || p.kidKeep !== undefined)) {
+          let phOk = false;
+          try {
+            let h = 0; const s = [...el.children].map(c => c.outerHTML.replace(/ data-xy-id="\d+"/g, '')).join('');
+            for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+            phOk = (h === p.ph);
+          } catch (e3) {}
+          if (!phOk) {
+            if (!p.__phRetry && p.id !== undefined && Number.isInteger(p.id)) repairPending.add(p.id);
+            batchMiss++;
+            continue;
+          }
+        }
         // v0.24 LCS 子序列编辑脚本：kidKeep=保留的旧子元素索引（升序），
         // kidIns=[新序位置, html]，kidTotal=新子元素数。按新序重排并**复用**
         // 保留节点（不重建）；任何校验失败按 patch-miss 走重同步（宁重不错）
@@ -1512,7 +2417,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               for (let ni = 0; ni < p.kidTotal && ok; ni++) {
                 const v = byNew[ni];
                 if (typeof v === 'string') {
-                  const nodes = parseHtml(v);
+                  const nodes = parseCtxNodes(v, el); // v0.102
                   if (nodes.length === 1 && nodes[0].nodeType === 1) finalNodes[ni] = nodes[0];
                   else ok = false;
                 } else {
@@ -1527,6 +2432,8 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
                 for (let ni = 0; ni < p.kidTotal; ni++) {
                   if (typeof byNew[ni] === 'string' && finalNodes[ni]) { try { registerSubtree(finalNodes[ni]); } catch (e2) {} }
                 }
+                // v0.126 源站重挂载了内容相同的子节点（kidRe）：上面沿用的旧元素不会像源站那样重放入场动画
+                if (Array.isArray(p.kidRe) && p.kidRe.length) { for (const ri of p.kidRe) { if (Number.isInteger(ri) && finalNodes[ri]) { try { restartCssAnims(finalNodes[ri]); } catch (e2) {} } } }
                 continue;
               }
             }
@@ -1540,12 +2447,12 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           for (let i = 0; i < (p.delTail || 0) && el.lastChild; i++) unregisterSubtree(el.lastChild), el.removeChild(el.lastChild);
           if (p.append !== undefined) {
             const before = el.childNodes.length;
-            for (const n2 of parseHtml(p.append)) el.appendChild(n2);
+            for (const n2 of parseCtxNodes(p.append, el)) el.appendChild(n2); // v0.102
             for (let ci = before; ci < el.childNodes.length; ci++) { try { registerSubtree(el.childNodes[ci]); } catch (e2) {} }
           }
           if (p.prepend !== undefined) {
             const anchorNode = el.firstChild;
-            for (const n2 of parseHtml(p.prepend)) { el.insertBefore(n2, anchorNode); try { registerSubtree(n2); } catch (e2) {} }
+            for (const n2 of parseCtxNodes(p.prepend, el)) { el.insertBefore(n2, anchorNode); try { registerSubtree(n2); } catch (e2) {} } // v0.102
           }
           continue;
         }
@@ -1560,7 +2467,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
         // setHTMLUnsafe 解析（含声明式 shadow 模板），随后注册新节点 id
         if (p.append !== undefined) {
           const before = el.childNodes.length;
-          for (const n2 of parseHtml(p.append)) el.appendChild(n2);
+          for (const n2 of parseCtxNodes(p.append, el)) el.appendChild(n2); // v0.102
           for (let ci = before; ci < el.childNodes.length; ci++) {
             try { registerSubtree(el.childNodes[ci]); } catch (e2) {}
           }
@@ -1578,8 +2485,10 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
         if (p.inner !== undefined) {
           // frame 模式：body 级补丁会连瓦片图层一起换掉——先摘下再挂回
           const savedLayer = frameMode ? (mirrorBody ? mirrorBody.querySelector('.xy-tiles') : null) : null;
-          for (const c of [...el.children]) unregisterSubtree(c);
-          if (typeof el.setHTMLUnsafe === 'function') el.setHTMLUnsafe(scrubHtml(p.inner)); else el.innerHTML = scrubHtml(p.inner);
+          // v0.94: 原地合并（保留同 id 元素身份 → CSS 过渡/动画继续）
+          {
+            morphChildrenInto(el, parseCtxHost(p.inner, el)); // v0.102 按目标元素上下文解析（表格部件/SVG）
+          }
           // v0.28 elbit：宿主获得真实内容后清除位图叠加与 min 尺寸（真实内容自行撑盒）
           if (el.getAttribute && el.getAttribute('data-xy-elbit') === '1' && el.children.length) {
             el.style.backgroundImage = '';
@@ -1591,12 +2500,17 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           if (savedLayer && el === mirrorBody) el.appendChild(savedLayer);
         }
         else if (p.outer !== undefined) {
-          const nodes = parseHtml(p.outer);
+          const nodes = parseCtxNodes(p.outer, el.parentElement || el); // v0.102 outer 片段按父元素上下文解析
           const next = nodes[0];
           if (!next || nodes.length !== 1) throw new Error('outer parse');
-          unregisterSubtree(el);
-          el.replaceWith(next);
-          registerSubtree(next);
+          // v0.94: 同标签 → 原地 morph（元素身份保留，过渡可播）；异标签/影子模板 → 替换
+          if (next.nodeType === 1 && el.nodeType === 1 && next.tagName === el.tagName && !el.shadowRoot && !next.querySelector('template[shadowrootmode]')) {
+            morphNode(el, next);
+          } else {
+            unregisterSubtree(el);
+            el.replaceWith(next);
+            registerSubtree(next);
+          }
         }
       } catch (e) {
         // v0.37 id 解析失败三级处理：
@@ -1659,9 +2573,55 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
   }
 
   // ---------- WS ----------
+  // v0.99: 导航进度条（模块作用域）。延迟 350ms 再亮：应用内路由切换由 location
+  // （history 钩子即时上报）在 350ms 内收尾，快切时进度条不再闪现；整页导航/慢加载
+  // 照常显示，8s 超时兜底不变
+  const navBar = document.getElementById('navProgress');
+  let navTimer = null;
+  function navProgressStart() {
+    if (!navBar) return;
+    clearTimeout(navTimer);
+    navTimer = setTimeout(() => {
+      navBar.className = 'active';
+      navTimer = setTimeout(() => { navBar.className = ''; }, 8000);
+    }, 350);
+  }
+  function navProgressDone() {
+    if (!navBar) return;
+    clearTimeout(navTimer);
+    navBar.className = 'done';
+    navTimer = setTimeout(() => { navBar.className = ''; }, 400);
+  }
+  let helloDone = false; // v0.99: 握手成功（收到 session）前的每次 hello 都带 deep 标记——地址栏路径优先；首连被拒重试时不丢意图
+  let busySince = 0; // v0.99: 被"原连接尚未释放"拒绝的起始时刻（连续超时则换新会话）
+  // v0.99: 焦点环保真。源站里鼠标点链接/按钮不显示 :focus-visible 焦点环；镜像里焦点是
+  // 程序化落上去的（focus-sync / 补丁后回焦点），Chromium 把它当键盘式聚焦而显示焦点环。
+  // 指针交互期间给镜像文档挂一条引擎样式压掉非输入框的 focus-visible 轮廓；访客一按键
+  // 即摘除（键盘导航的焦点环照常显示）
+  let xyKbMode = false, xyPfStyle = null;
+  function setPointerFocusMode(on) {
+    try {
+      const pDoc = mirrorRoot;
+      if (!pDoc || !pDoc.head) return;
+      if (on) {
+        if (!xyPfStyle || !xyPfStyle.isConnected) {
+          xyPfStyle = pDoc.createElement('style');
+          xyPfStyle.setAttribute('data-xy-engine', 'pf');
+          xyPfStyle.textContent = ':focus-visible:not(input):not(textarea):not(select):not([contenteditable]):not([contenteditable] *){outline:none!important}';
+          pDoc.head.appendChild(xyPfStyle);
+        }
+      } else if (xyPfStyle) { try { xyPfStyle.remove(); } catch (e) {} xyPfStyle = null; }
+    } catch (e) {}
+  }
+  document.addEventListener('keydown', (e) => { if (!e.ctrlKey && !e.metaKey && !e.altKey) { xyKbMode = true; setPointerFocusMode(false); } }, true);
   function connect() {
+    // v0.108 同一页面同一时间只建一条连接：页面被冻结/节流时，"握手被拒后的重连"与"断线重连"
+    // 两条定时器可能先后都到期而各开一条——第二条发出握手时令牌还没存下来，会多建一个会话
+    if (ws && ws.readyState <= 1) return;
     clearTimeout(retryTimer);
     m('newSession').hidden = true;
+    // v0.106 以浏览器里最新的令牌为准（其他标签页接管后令牌已轮换）
+    { const latest = resumeGet(); if (latest) resumeToken = latest; }
     // v0.51 无感：prod 壳下文案中性化——"会话/恢复"是 RBI 术语，客户不可见
     availability(false, document.body.classList.contains('prod') ? '正在加载…' : (resumeToken ? '正在恢复会话，请稍候…' : '正在连接…'));
     setStatus('连接中…', false);
@@ -1677,10 +2637,32 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
     socket.onopen = () => {
       if (ws !== socket) return;
       lastErr = '';
-      socket.send(JSON.stringify({ type: 'hello', resume: resumeToken || undefined, dpr: window.devicePixelRatio || 1, w: window.innerWidth, h: window.innerHeight, path: location.pathname + location.search || '/' }));
+      // v0.103 带上访客的语言区域/语言列表/时区：服务端页面据此模拟（排序规则、界面语言、本地时间）
+      let vLang = '', vLangs = '', vTz = '';
+      try { vLang = navigator.language || ''; vLangs = (navigator.languages || []).join(','); vTz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+      // v0.106 从入口地址新开标签页只是回到自己的会话：不拿入口路径去改会话当前页面（此前新标签页
+      // 以 deep 标记带入口路径进来，会把正在使用的页面导航走）。地址栏是别的路径（书签/手输）才生效
+      let freshOpen = false;
+      try { const ep = localStorage.getItem('xyResumeEntry'); freshOpen = !!(resumeToken && ep && (location.pathname + location.search || '/') === ep); } catch (e) {}
+      socket.send(JSON.stringify({ type: 'hello', resume: resumeToken || undefined, dpr: window.devicePixelRatio || 1, w: window.innerWidth, h: window.innerHeight, mw: (mirrorBoxSize() || {}).w, mh: (mirrorBoxSize() || {}).h, path: location.pathname + location.search + location.hash || '/', deep: (helloDone || freshOpen) ? 0 : 1, lang: vLang, langs: vLangs, tz: vTz, dark: matchMedia('(prefers-color-scheme: dark)').matches ? 1 : 0 }));
     };
     socket.onclose = (event) => {
       if (ws !== socket) return;
+      if (event.code === 4002) {
+        // v0.106 会话已被同一浏览器的其他标签页接管：不自动重连（会把会话抢回来，两个标签页
+        // 互相踢），令牌保留——刷新本页或点"重连会话"即可在此继续
+        retryAllowed = false; takenOver = true;
+        clearTimeout(retryTimer);
+        lastErr = '会话已在其他标签页继续。刷新本页可在此继续。';
+        m('newSession').hidden = true;
+      }
+      if (event.code === 4003) {
+        // v0.107 会话被同一浏览器的其他标签页"重新开始"结束了：停在这里等用户点"重新开始"，
+        // 不各自悄悄新建会话
+        retryAllowed = false;
+        clearTimeout(retryTimer);
+        m('newSession').hidden = false;
+      }
       if (event.code === 4001) {
         retryAllowed = false;
         setResume(null);
@@ -1689,10 +2671,13 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
         m('newSession').hidden = true;
       }
       availability(false, lastErr || '连接已断开，正在恢复。未确认的操作请恢复后核对。');
-      setStatus(event.code === 4001 ? '会话已撤销' : '已断开', false);
+      setStatus(event.code === 4001 ? '会话已撤销' : event.code === 4002 ? '已在其他标签页继续' : event.code === 4003 ? '会话已结束' : '已断开', false);
       window.__xyDrag = null;
       m('mIdle').textContent = 'disconnected';
       if (retryAllowed) {
+        // v0.99: 连续 20s 都被"原连接尚未释放"拒绝 → 放弃恢复，换全新会话（helloDone
+        // 复位后重新带 deep 标记，地址栏路径照常生效）。此前会无限重试，页面永远停在"正在重试"
+        if (busySince && Date.now() - busySince > 20000) { busySince = 0; setResume(null); helloDone = false; }
         retryTimer = setTimeout(connect, retryDelay);
         retryDelay = Math.min(5000, retryDelay * 2);
       }
@@ -1722,7 +2707,10 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             left: Array.isArray(s) ? s[2] : s.left,
           });
           if (j.type === 'session') {
+            helloDone = true; busySince = 0;
             setResume(j.token);
+            // v0.106 记住本会话的入口地址（新会话，或本浏览器首次带着升级前建立的会话上线时）
+            try { if (!j.resumed || !localStorage.getItem('xyResumeEntry')) localStorage.setItem('xyResumeEntry', location.pathname + location.search || '/'); } catch (e) {}
             if (j.resumed) { lastTyped.clear(); pendingFocusPatches = []; }
             // v0.54 同步看门狗（仅 resumed）：resume 命中半初始化会话时服务端
             // 可能静默（v0.54 起显式回错，此为纵深兜底）——8s 无快照则清令牌
@@ -1804,8 +2792,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               try {
                 document.documentElement.style.setProperty('background', j.bg, 'important');
                 document.body.style.setProperty('background', j.bg, 'important');
-                const mb = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot && document.querySelector('#mirrorHost').shadowRoot.getElementById('mirrorBody');
-                if (mb) mb.style.setProperty('background', j.bg, 'important');
+                if (mirrorBody) mirrorBody.style.setProperty('background', j.bg, 'important');
                 // v0.59：滚动容器一并修正——其内联 #fff 在内容不满屏/非白底源站
                 // 的大片留白区露出（实测 static 图表页右侧/底部源站米白 vs 镜像纯白）
                 const msEl = document.getElementById('mirrorScroll');
@@ -1823,6 +2810,8 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             if (j.mode) setMode(j.mode);
             if (j.prod) {
               // prod 类已在 setMode 前加过（防白闪时序）
+              // v0.92: 清掉旧会话残留的分数位移（双影根因见 snapMirrorToDevice）
+              if (!frameMode) { try { const msTf = document.getElementById('mirrorScroll'); if (msTf) msTf.style.transform = ''; } catch (eTf) {} }
               viewW = j.w || window.innerWidth; viewH = j.h || window.innerHeight;
               const ms = document.getElementById('mirrorScroll');
               if (ms) { ms.style.width = viewW + 'px'; ms.style.height = viewH + 'px'; }
@@ -1840,11 +2829,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             // 服务端页面自身滚动（锚点/JS/内部滚动区联动）→ 跟随到镜像容器
             if (j.sx !== undefined) {
               const ms = document.getElementById('mirrorScroll');
-              if (!(ms && ms.__xyLocalAt && Date.now() - ms.__xyLocalAt < 450) && ms && (Math.abs(ms.scrollLeft - j.sx) > 1 || Math.abs(ms.scrollTop - j.sy) > 1)) { // v0.67 本地滚动活跃期忽略滞后回声
-                ms.__xySync = true;
-                ms.scrollLeft = j.sx; ms.scrollTop = j.sy;
-                setTimeout(() => { ms.__xySync = false; }, 80);
-              }
+              if (!(ms && ms.__xyLocalAt && Date.now() - ms.__xyLocalAt < 450)) pageScrollTo(j.sx, j.sy); // v0.67 本地滚动活跃期忽略滞后回声
             }
             // 穿孔：瓦片画完后在底图上挖洞，露出代理层同 CSS 的原生渲染
             // （动画 60fps、输入回显/光标本地即时）——洞永远优先于瓦片
@@ -1880,6 +2865,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
           }
           try { if (j.type === 'dom-snapshot') navProgressDone(); } catch (e) {}
           if (j.type === 'dom-snapshot') {
+            if (j.ep !== undefined) mirrorEpoch = j.ep; // v0.89: 采纳新时栅（去重路径同样换代）
             // 同内容快照去重：服务端导航后 +600ms/+1500ms 兜底重拍在静态页上产出
             // 字节级相同的快照，整树重建=整页闪动（"每个页面像刷新了 3 次"的直接
             // 来源）。css+html 与上一次已应用快照一致时跳过重建，仅跟随滚动/标题。
@@ -1887,12 +2873,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             const css = (j.css !== undefined && j.css !== null) ? j.css : lastCss;
             const snapKey = css + '\u0000' + j.html;
             if (!j.frame && !frameMode && lastSnapKey === snapKey && mirrorBody) {
-              const rs = document.getElementById('mirrorScroll');
-              if (rs) {
-                rs.__xySync = true;
-                rs.scrollLeft = j.sx || 0; rs.scrollTop = j.sy || 0;
-                setTimeout(() => { rs.__xySync = false; }, 80);
-              }
+              pageScrollTo(j.sx || 0, j.sy || 0); // v0.137 只跟随滚动/标题：写到镜像文档自己的滚动器
               if (j.title != null && document.title !== j.title) document.title = j.title;
               // v0.54：去重路径同样要完成同步闭环——内容已在屏（缓存首帧渲染），
               // 置 ready 并 activate。此前 return 时 snapshotReady 恒 false：状态
@@ -1904,6 +2885,8 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               return;
             }
             if (!j.frame) lastSnapKey = snapKey;
+            const samePath = !!(mirrorBody && lastSnapPath && j.path && lastSnapPath === j.path);
+            lastSnapPath = j.path || null; // v0.93
             const serial = ++snapshotSerial;
             snapshotReady = false;
             noteBytes(ev.data.length || ev.data.size || 0);
@@ -1938,7 +2921,11 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               // 丢弃它会让下次服务端 cssSame 省略时回退到 null → buildMirror(null)
               // 抛 TypeError → 导航回流快照渲染中断、镜像冻结旧页（实测根因）
               if (css != null) lastCss = css;
-              buildMirror(css, j.html, j.docClass, j.docAttrs, j.bodyId, j.bodyStyle);
+              // v0.93: 已有镜像且同路径 → 原地 morph（元素身份保留，CSS 过渡/动画
+              // 不被整树重建打断）；首次构建或 morph 不适用才整树重建
+              let morphed = false;
+               try { if (samePath) morphed = morphMirror(css, j.html, j.docClass, j.docAttrs, j.bodyId, j.bodyStyle, j.docStyle, j.bodyClass, j.bodyAttrs, j.bodyStyleAttr); } catch (eM) { morphed = false; }
+               if (!morphed) buildMirror(css, j.html, j.docClass, j.docAttrs, j.bodyId, j.bodyStyle, j.docStyle, j.bodyClass, j.bodyAttrs, j.bodyStyleAttr);
               // v0.75 语义恢复：快照就绪=镜像已构建，online/交互通道立即恢复。
               // v0.76 首版曾把 import 等待插在 snapshotReady 之前——慢环境下
               // availability 迟迟不置位，期间 send() 静默丢弃一切输入（实测
@@ -1961,7 +2948,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               lastSnapAppliedAt = Date.now();
               // v0.53 F5 缓存：节流 1.5s 存最后快照；pagehide 兜底即时存。
               // 刷新时新文档首帧同步重建，消除「旧页销毁→WS 快照到达」的纯底色空窗
-              lastSnapData = { path: location.pathname + location.search, key: snapKey, css, html: j.html, docClass: j.docClass || '', docAttrs: j.docAttrs || '', bodyId: j.bodyId, bodyStyle: j.bodyStyle || '', title: j.title, sx: j.sx || 0, sy: j.sy || 0 };
+              lastSnapData = { path: location.pathname + location.search, key: snapKey, css, html: j.html, docClass: j.docClass || '', docAttrs: j.docAttrs || '', bodyId: j.bodyId, bodyStyle: j.bodyStyle || '', bodyClass: j.bodyClass, bodyAttrs: j.bodyAttrs, bodyStyleAttr: j.bodyStyleAttr, docStyle: j.docStyle, title: j.title, sx: j.sx || 0, sy: j.sy || 0 };
               const nowSnapSave = Date.now();
               if (nowSnapSave - lastSnapSaveAt > 1500) {
                 lastSnapSaveAt = nowSnapSave;
@@ -1972,10 +2959,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
     // 草稿只保住在途输入的视觉真相；后续输入/同步自然对账）
     try { sessionStorage.setItem('xyDraft', JSON.stringify({ at: Date.now(), d: [...lastTyped.entries()].slice(0, 32) })); } catch (e2) {}
               }
-              const restoredScroll = document.getElementById('mirrorScroll');
-              restoredScroll.__xySync = true;
-              restoredScroll.scrollLeft = j.sx || 0; restoredScroll.scrollTop = j.sy || 0;
-              setTimeout(() => { restoredScroll.__xySync = false; }, 80);
+              pageScrollTo(j.sx || 0, j.sy || 0); // v0.137 快照落地后恢复页面滚动位置（内嵌 iframe 下此前恢复不到）
               // 快照健康自检（v3 dom）：镜像树过小=快照异常，限频请求重同步
               if (!j.frame && (!j.html || j.html.length < 80) && snapSelfCheckRetries < 3) {
                 snapSelfCheckRetries++;
@@ -2009,14 +2993,21 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
                 // 滚动几何锁定：高度=服务端页高 + overflow:hidden（代理 DOM 自然高度
                 // 与服务端有 1-3px 布局漂移，会撑大 scrollHeight → 触底时客户端
                 // 比服务端多滚 1px，全页内容错位）。代理溢出部分本就被画布盖住不可见
-                if (mirrorBody) { mirrorBody.style.height = frame.pageH + 'px'; mirrorBody.style.overflow = 'hidden'; }
+                if (mirrorBody) { mirrorBody.style.height = frame.pageH + 'px'; mirrorBody.style.overflow = 'auto'; }
               }
               // 内部滚动容器初始位置对齐（快照时的服务端滚动状态）
               if (Array.isArray(j.scrollers)) {
                 for (const s of j.scrollers) {
                   try {
                     const { el, top, left } = scrollEntry(s);
-                    if (el && el.scrollTop !== undefined) { el.scrollTop = top; el.scrollLeft = left; }
+                    if (!el || el.scrollTop === undefined) continue;
+                    // v0.120c 容器 450ms 内被本地滚动过不回写（原地 morph 后元素没换，此刻服务端只会等于
+                    // 或落后于本地）；整树重建后元素是新的，优先用本地最后位置（1.5s 内）——此前直接写
+                    // 快照里的服务端位置，触控板小步滚动时服务端落后 3 格，快照一到就被拽回 48px（实测）
+                    if (el.__xyLocalAt && Date.now() - el.__xyLocalAt < 450) continue;
+                    let top2 = top, left2 = left;
+                    try { const loc = window.__xyLocalScroll && window.__xyLocalScroll.get(Array.isArray(s) ? s[0] : (s.id !== undefined ? s.id : s.path)); if (loc && Date.now() - loc.at < 1500) { top2 = loc.top; left2 = loc.left; } } catch (eL) {}
+                    el.__xySync = true; el.__xySyncPos = { top: top2, left: left2 }; el.scrollTop = top2; el.scrollLeft = left2; setTimeout(() => { el.__xySync = false; }, 80);
                   } catch (e) {}
                 }
               }
@@ -2038,7 +3029,9 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             m('oTitle').textContent = j.title || '-';
             m('mIdle').textContent = 'mirror';
           }
-          if (j.type === 'dom-patches') { noteBytes(ev.data.length || ev.data.size || 0); rum.patches += (j.patches || []).length; applyPatches(j.patches); rumApplied(); }
+          if (j.type === 'dom-patches') { noteBytes(ev.data.length || ev.data.size || 0);
+            if (j.ep !== undefined && j.ep < mirrorEpoch) { /* v0.89: 旧代补丁打在已换代的树上=重复内容源，丢弃 */ }
+            else { rum.patches += (j.patches || []).length; applyPatches(j.patches); rumApplied(); } }
           if (j.type === 'pixel-skin') {
             // v0.48 像素蒙皮：服务端截图覆盖镜像 DOM 之上——文字视觉 100%（服务端
             // Linux 光栅化位图），DOM 层在下面正常处理交互（pointer-events:none）
@@ -2087,8 +3080,8 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               // 匹配同位 img，命中后重绑 data-xy-id（后续 tile 恢复按 id 直达）
               if ((!el || (el.tagName !== 'IMG' && el.tagName !== 'CANVAS' && (!el.getAttribute || el.getAttribute('data-xy-elbit') !== '1'))) && j.w >= 8 && mirrorBody) {
                 try {
-                  const ms = document.getElementById('mirrorScroll');
-                  const sx = ms ? ms.scrollLeft : 0, sy = ms ? ms.scrollTop : 0;
+                  const psc = pageScroller(); // v0.137 页面滚动偏移取镜像文档自己的滚动器
+                  const sx = psc ? psc.scrollLeft : 0, sy = psc ? psc.scrollTop : 0;
                   let best = null, bestD = 40;
                   for (const im of mirrorBody.querySelectorAll('img[data-xy-canvas]')) {
                     const r = im.getBoundingClientRect();
@@ -2104,7 +3097,14 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
                   }
                 } catch (e) {}
               }
-              if (el && el.tagName === 'IMG') { el.src = j.url; rumApplied(); }
+              if (el && el.tagName === 'IMG') {
+                // v0.91: 预解码落位——img.src 直换在解码完成前有一帧空窗（动画帧流
+                // 下=持续闪烁）。离屏解码完成后再落位（缓存命中，零空窗）
+                const preI = new Image();
+                preI.onload = preI.onerror = () => { try { el.src = j.url; } catch (eP) {} };
+                preI.src = j.url;
+                rumApplied();
+              }
               else if (el && el.tagName === 'CANVAS') {
                 // v0.29：指令流画布超预算切换位图——镜像侧把 canvas 原位换成
                 // img（保留 id/class/style 使后续补丁与 tile 继续命中），
@@ -2119,9 +3119,9 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
                 } catch (e) {}
               }
               else if (el && el.getAttribute && el.getAttribute('data-xy-elbit') === '1') {
-                el.style.backgroundImage = 'url("' + j.url + '")';
-                el.style.backgroundSize = '100% 100%';
-                el.style.backgroundRepeat = 'no-repeat';
+                const preB = new Image();
+                preB.onload = preB.onerror = () => { try { el.style.backgroundImage = 'url("' + j.url + '")'; el.style.backgroundSize = '100% 100%'; el.style.backgroundRepeat = 'no-repeat'; } catch (eP2) {} };
+                preB.src = j.url;
                 rumApplied();
               }
             } catch (e) {}
@@ -2153,17 +3153,21 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             // 服务端页面滚动（锚点/JS 自动滚动/内部滚动联动）→ 镜像跟随
             try {
               const ms = document.getElementById('mirrorScroll');
-              if (!(ms && ms.__xyLocalAt && Date.now() - ms.__xyLocalAt < 450) && ms && (Math.abs(ms.scrollLeft - j.sx) > 1 || Math.abs(ms.scrollTop - j.sy) > 1)) { // v0.67 本地滚动活跃期忽略滞后回声
-                ms.__xySync = true;
-                ms.scrollLeft = j.sx; ms.scrollTop = j.sy;
-                setTimeout(() => { ms.__xySync = false; }, 80);
-              }
+              if (!(ms && ms.__xyLocalAt && Date.now() - ms.__xyLocalAt < 450)) pageScrollTo(j.sx, j.sy); // v0.67 本地滚动活跃期忽略滞后回声
               if (!(ms && ms.__xyLocalAt && Date.now() - ms.__xyLocalAt < 450) && Array.isArray(j.scrolls)) { // v0.67 同上
                 for (const s of j.scrolls) {
                   try {
                     const { el, top, left } = scrollEntry(s);
-                    if (el && el.scrollTop !== undefined && Math.abs(el.scrollTop - top) > 1) el.scrollTop = top;
-                    if (el && el.scrollLeft !== undefined && Math.abs(el.scrollLeft - left) > 1) el.scrollLeft = left;
+                    if (!el || el.scrollTop === undefined) continue;
+                    // v0.120 该容器 450ms 内被本地滚动过也不回写：此刻服务端位置只会等于或
+                    // 落后于本地，回写=把容器拽回。回写用即时方式（平滑滚动的源站容器
+                    // scrollTop 赋值会走动画），并打 __xySync 防回传回环
+                    if (el.__xyLocalAt && Date.now() - el.__xyLocalAt < 450) continue;
+                    if (Math.abs(el.scrollTop - top) > 1 || Math.abs(el.scrollLeft - left) > 1) {
+                      el.__xySync = true; el.__xySyncPos = { top, left };
+                      try { el.scrollTo({ top, left, behavior: 'instant' }); } catch (e2) { el.scrollTop = top; el.scrollLeft = left; }
+                      setTimeout(() => { el.__xySync = false; }, 80);
+                    }
                   } catch (e) {}
                 }
               }
@@ -2179,10 +3183,13 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             // 本站；新地址 pushState、原地变化 replaceState，浏览器前进后退由此可用）
             try {
               const su = new URL(j.url || '', 'http://x/');
-              const sp = su.pathname + (su.search || '');
-              if (sp && sp !== location.pathname + location.search) {
-                if (sp !== lastSyncPath) history.pushState({ m: 1 }, '', sp);
-                else history.replaceState({ m: 1 }, '', sp);
+              // v0.138 连 # 一起（锚点导航地址栏跟着变、后退回上一节、哈希路由可刷新）；# 里没有源站主机信息
+              const sp = su.pathname + (su.search || '') + (su.hash || '');
+              if (sp && sp !== location.pathname + location.search + location.hash) {
+                // v0.104 服务端是 replace（应用内重定向）就 replaceState，其余新地址 pushState——两边
+                // 历史栈条目一一对应。每条记录带序号 i：popstate 时算出访客在历史栈上走了几步
+                if (j.hist === 'replace') history.replaceState({ m: 1, i: histIdx }, '', sp);
+                else history.pushState({ m: 1, i: ++histIdx }, '', sp);
               }
               lastSyncPath = sp;
             } catch (e) {}
@@ -2192,8 +3199,16 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             try {
               document.documentElement.style.setProperty('background', j.bg, 'important');
               document.body.style.setProperty('background', j.bg, 'important');
-              const mb = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot && document.querySelector('#mirrorHost').shadowRoot.getElementById('mirrorBody');
-              if (mb) mb.style.setProperty('background', j.bg, 'important');
+              if (mirrorBody) mirrorBody.style.setProperty('background', j.bg, 'important');
+            } catch (e) {}
+          }
+          // v0.150 退出到直连：镜像里的页面要去登录这类路径时，引擎不打开它，请访客自己的浏览器直接打开站点的这个地址
+          //（RBI_ENGINE_EXIT_PATHS）。顶层窗口跳转：离开镜像，之后由站点自己的代理按路径分流，登录状态落在访客自己的浏览器里
+          if (j.type === 'exit') {
+            try { navProgressDone(); } catch (e) {}
+            try {
+              const eu = new URL(String(j.url || '/'), location.href);
+              if (eu.origin === location.origin && (window.top || window) !== null) (window.top || window).location.assign(eu.href);
             } catch (e) {}
           }
           try { if (j.type === 'nav-blocked') navProgressDone(); } catch (e) {}
@@ -2202,9 +3217,11 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             setStatus('目标不在允许范围', false);
             setTimeout(() => { if (lastErr === (j.msg || '导航被拒绝')) { lastErr = ''; setStatus('会话在线', true); } }, 2600);
           }
-          if (j.type === 'doc-class' && mirrorBody) {
-            // 主题/状态类切换：直改镜像根类名（轻量，不重建）
-            mirrorBody.className = 'xy-body ' + (j.cls || '');
+          if (j.type === 'doc-class' && mirrorRoot && mirrorRoot.documentElement) {
+            // 主题/状态类在真实 html 元素上，选择器 html.xxx / :root 才能命中
+            // v0.99: html 其它属性（data-theme 等）随同一补丁同步
+            if (typeof j.attrs === 'string') { try { applyMirrorRoot(mirrorRoot, j.cls || '', j.attrs, j.style, j.bcls, j.battrs, j.bstyle); } catch (eA) { mirrorRoot.documentElement.className = j.cls || ''; } } // v0.129 随带 body 的 class/属性/内联 style
+            else mirrorRoot.documentElement.className = j.cls || '';
             // v0.60：暗色主题等类切换常伴随滚动条配色变化，随之重取
             syncDocScrollerStyle();
           }
@@ -2281,13 +3298,17 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               const el = (j.id !== null && j.id !== undefined) ? mirrorFind(j.id) : null;
               const ae = mirrorRoot.activeElement;
               const engaged = !!(ae && ae !== mirrorBody && ae.matches && ae.matches('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+              if (!xyKbMode) setPointerFocusMode(true);
               if (el && el.focus && !engaged) el.focus({ preventScroll: true });
               else if (!el && !engaged && ae && ae.blur) ae.blur();
             } catch (e) {}
           }
           if (j.type === 'error') {
             lastErr = j.msg; setStatus('错误: ' + j.msg, false);
+            if (j.code === 'SESSION_BUSY' && !busySince) busySince = Date.now();
             if (j.terminal) {
+              // v0.106 被其他标签页接管：令牌仍有效（归属新标签页），不清、不另起新会话、不自动重连
+              if (j.code === 'SESSION_TAKEN') { takenOver = true; retryAllowed = false; clearTimeout(retryTimer); m('newSession').hidden = true; availability(false, j.msg); return; }
               // v0.50 resume 降级：令牌失效（引擎重启/过期被回收）时清令牌并自动
               // 全新重连一次。不清令牌的话刷新永远带着死令牌，页面卡"已断开"，
               // 用户以为服务故障——实际只需一次无 resume 的全新握手。
@@ -2308,7 +3329,17 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
               m('newSession').hidden = false;
             }
           }
+          // v0.110 在线页面名额排队：恢复页面要排队时提示，放行/放弃后撤下（随后到达的快照会重新置为在线）
+          // v0.150 keep：共看分叉——访客操作了，引擎正在为他另开一份页面。只提示、不断输入：这期间的输入服务端排着，页面好了照常处理。
+          // 不能走 availability(false)：它会让 send() 丢弃之后的一切输入，一次点击的“抬起”多半落在提示到达之后，点击就不成立了
+          if (j.type === 'busy') {
+            if (j.keep) { softNote = String(j.text || ''); m('connectionNotice').hidden = !softNote; m('connectionText').textContent = softNote; m('newSession').hidden = true; }
+            else { softNote = ''; if (j.text) availability(false, document.body.classList.contains('prod') ? '正在加载…' : j.text); else if (snapshotReady && syncReady) availability(true); }
+          }
           if (j.type === 'mode') { setMode(j.mode); lastErr = ''; setStatus('会话在线', true); }
+          else if (j.type === 'dl') { try { dlFrame(j); } catch (e) { console.warn('dl frame error', e); } }
+          else if (j.type === 'skp') { try { arSkpFrame(j); arShow(); } catch (e) {} }
+          else if (j.type === 'dlscroll') { try { dlScroll(j.sx, j.sy); } catch (e) { console.warn('dlscroll error', e); } }
           if (j.type === 'fp-req') {
             // v0.75 布局指纹对账：按服务端抽查 id 上报镜像元素渲染尺寸（w/h 与
             // 滚动无关）。先等字体就绪/首屏图片落位（有限等待），避免把"资源
@@ -2345,7 +3376,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
             // 过期，补丁路径会碰撞错位（瓦片落到错误元素）而不报 path miss——
             // 用元素数漂移检测并请求全量重同步（10s 限频）
             if (j.els && mirrorBody) {
-              const mine = mirrorBody.querySelectorAll('*').length;
+              const mine = mirrorBody.querySelectorAll(':not(template)').length; // v0.86 口径对齐：声明式 shadow 模板客户端计入、服务端 :not(template) 剔除——恒差致每 10s 误触全量
               const drift = Math.abs(j.els - mine);
               if (drift > Math.max(8, j.els * 0.05) && Date.now() - lastFpResync > 10000) {
                 lastFpResync = Date.now();
@@ -2369,7 +3400,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
       lastSnapKey = cachedSnap.key;
       snapshotReady = true; // 缓存内容已上屏，首帧即视为同步就绪（快照确认到达时走去重闭环）
       setMode('dom');
-      buildMirror(cachedSnap.css, cachedSnap.html, cachedSnap.docClass, cachedSnap.docAttrs, cachedSnap.bodyId, cachedSnap.bodyStyle);
+      buildMirror(cachedSnap.css, cachedSnap.html, cachedSnap.docClass, cachedSnap.docAttrs, cachedSnap.bodyId, cachedSnap.bodyStyle, cachedSnap.docStyle, cachedSnap.bodyClass, cachedSnap.bodyAttrs, cachedSnap.bodyStyleAttr);
       if (cachedSnap.title) document.title = cachedSnap.title;
     }
   } catch (e) {}
@@ -2392,16 +3423,31 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
         if (mirrorBody) {
           const sr = mirrorRoot;
           const art = sr.querySelectorAll('[data-xy-sel], .xy-tiles, [data-xy-sel] *');
-          fp = mirrorBody.querySelectorAll('*').length - art.length;
+          fp = mirrorBody.querySelectorAll('[data-xy-id]').length; /* v0.79 snapshot-sourced only: aligns client count with server countable set, kills structural false-drift */
         }
       } catch (e) {}
       const rumTick = (window.__rumTick = (window.__rumTick || 0) + 1);
       const rumPayload = (rumTick === 1 || rumTick % 10 === 0) ? rumReport() : undefined; // 首拍即报（短会话也有心跳），此后 10s 一拍
-      const base = fp !== null ? { type: 'ping', t: performance.now(), fp } : { type: 'ping', t: performance.now() };
+      const base = fp !== null ? { type: 'ping', t: performance.now(), fp, vis: document.visibilityState } : { type: 'ping', t: performance.now(), vis: document.visibilityState }; // v0.122 心跳带上标签页可见性
       if (rumPayload) base.rum = rumPayload;
       ws.send(JSON.stringify(base));
     }
   }, 1000);
+  // v0.87: 后台标签页保活——浏览器对隐藏标签的 setInterval 节流(可降至 1 次/分)曾使
+  // 会话 15s 无 pong 被服务端收割，切回面板即重连+重放快照 = 用户可感知的"一直重绘"
+  // （内置浏览器切换面板时整个渲染器挂起同理）。专用 Worker 的定时器不受标签可见性
+  // 节流，隐藏期间由它维持 1s 心跳；可见时让位给上面的全功能 ping（带 fp/rum）
+  try {
+    const __xyWk = new Worker(URL.createObjectURL(new Blob(["setInterval(function(){postMessage(1)},1000)"], { type: "text/javascript" })));
+    __xyWk.onmessage = () => {
+      if (document.visibilityState === 'visible') return;
+      if (connected && ws && ws.readyState === 1) {
+        try { ws.send(JSON.stringify({ type: 'ping', t: performance.now(), vis: document.visibilityState })); } catch (e) {}
+      }
+    };
+  } catch (e) {}
+  // v0.122 标签页一切回前台立刻告诉服务端：服务端在访客看不见时把源站页面退到后台省 CPU，收到后马上置回
+  document.addEventListener('visibilitychange', () => { try { if (connected && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping', t: performance.now(), vis: document.visibilityState })); } catch (e) {} });
 
   document.querySelectorAll('.quality button[data-m]').forEach(b => b.addEventListener('click', () => {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'mode', mode: b.dataset.m }));
@@ -2413,17 +3459,34 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
   document.getElementById('navBack').addEventListener('click', () => send({ type: 'history', dir: 'back' }));
   document.getElementById('navFwd').addEventListener('click', () => send({ type: 'history', dir: 'forward' }));
   // v0.31 真路由：浏览器前进/后退驱动会话同址导航（path 恒在同源白名单内）
-  let lastSyncPath = location.pathname + location.search;
-  window.addEventListener('popstate', () => {
-    const sp = location.pathname + location.search;
-    if (sp !== lastSyncPath) { lastSyncPath = sp; send({ type: 'navigate', url: sp }); }
+  let lastSyncPath = location.pathname + location.search + location.hash; // v0.138 连 # 一起
+  // v0.104 地址栏历史记录带序号：popstate 时算出相对步数，让服务端在会话页面自己的历史栈上走
+  // 同样的步数——应用内路由状态（草稿、滚动位置、未保存输入）得以保留，与访客直连一致。
+  // 此前 popstate 一律发 navigate，服务端整页重新加载，状态全丢（实测：助手页输入草稿后后退
+  // 再前进，源站仍在完整控制台且草稿还在，镜像退回空白欢迎页）
+  let histIdx = 0;
+  try { if (history.state && Number.isInteger(history.state.i)) histIdx = history.state.i; else history.replaceState({ i: 0 }, ''); } catch (e) {}
+  window.addEventListener('popstate', (ev) => {
+    const sp = location.pathname + location.search + location.hash;
+    if (sp === lastSyncPath) return;
+    const ni = ev && ev.state && Number.isInteger(ev.state.i) ? ev.state.i : histIdx;
+    const delta = ni - histIdx; histIdx = ni; lastSyncPath = sp;
+    if (delta !== 0) send({ type: 'history', delta, path: sp });
+    else send({ type: 'navigate', url: sp });
   });
   document.getElementById('reconn').addEventListener('click', () => {
-    if (!retryAllowed) return;
+    if (!retryAllowed && !takenOver) return;
+    if (takenOver) { takenOver = false; retryAllowed = true; retryDelay = 500; } // v0.106 在本标签页继续（接管回来）
     clearTimeout(retryTimer);
     if (ws && ws.readyState === 1) ws.close(); else if (!ws || ws.readyState === 3) connect();
   });
   m('newSession').addEventListener('click', () => {
+    // v0.106 显式"重新开始"=放弃原会话：通知服务端立即释放。断线保留期已长达一天，不释放
+    // 的话被放弃的页面会一直占着会话名额
+    try { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'release' })); } catch (e) {}
+    // v0.108 旧连接作废：其后续事件因 ws 已置空而不再处理，connect() 的"单连接"守卫也得以放行
+    try { if (ws) ws.close(); } catch (e) {}
+    ws = null;
     setResume(null); lastTyped.clear(); pendingFocusPatches = [];
     retryAllowed = true; retryDelay = 500;
     connect();
@@ -2471,6 +3534,17 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle) {
       e.preventDefault();
       send({ type: 'mouse', action: 'wheel', x: e.clientX, y: e.clientY, dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
     }, { passive: false, capture: true });
+    // v0.113：顶部 9px 热区 #navHot（悬停唤出导航条）盖在 iframe 之上——落在它上面的滚轮
+    // 到不了镜像文档，页面就不滚（源站上滚轮落在任何位置都滚页面；录制器从视口原点发滚轮
+    // 时镜像因此完全不动）。折算成镜像文档的本地滚动：与 DOM 模式原生滚动同一通路，scroll
+    // 事件照常上报、服务端跟随。导航条本体 #navWrap 不在此列（那是外壳自己的 UI）。
+    const hot = document.getElementById('navHot');
+    if (hot) hot.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const doc = ensureMirrorDoc(); if (!doc) return;
+      const k = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? doc.documentElement.clientHeight : 1);
+      doc.defaultView.scrollBy({ left: e.deltaX * k, top: e.deltaY * k, behavior: 'instant' });
+    }, { passive: false });
     let lastAt = 0, trailT = null;
     const reportScroll = () => { rumInputSent(); send({ type: 'scroll', x: Math.round(ms.scrollLeft), y: Math.round(ms.scrollTop) }); };
     ms.addEventListener('scroll', () => {

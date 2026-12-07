@@ -48,7 +48,7 @@ jobs:
           node -e "
             const fs = require('fs');
             const s = fs.readFileSync('client/index.html', 'utf8');
-            for (const key of ['mirrorHost', 'data-m=\"dom\"', 'applyPatches', 'buildMirror']) {
+            for (const key of ['new WebSocket(', 'data-m=\"dom\"', 'applyPatches', 'buildMirror']) {
               if (!s.includes(key)) throw new Error('client missing: ' + key);
             }
             const open = (s.match(/<script/g) || []).length;

@@ -33,13 +33,53 @@ test('resume keeps logical session and does not buffer or replay commands', () =
   session.close();
 });
 
-test('active sessions cannot be taken over and resume is bound to scope', () => {
+// v0.107 同一用户的多个标签页同时复用一个会话：持有效令牌的第二条连接直接加入在线会话
+//（此前抛 SESSION_BUSY，新标签页只能把旧连接挤下线或另起新会话）；恢复仍绑定 scope
+test('a second connection with a valid token joins the live session; resume stays bound to scope', () => {
   const registry = store();
-  const { session } = registry.claim(undefined, 'origin-a', new Socket());
-  assert.throws(() => registry.claim(session.token, 'origin-a', new Socket()), /SESSION_BUSY/);
+  const a = new Socket();
+  const { session } = registry.claim(undefined, 'origin-a', a);
+  const b = new Socket();
+  const joined = registry.claim(session.token, 'origin-a', b);
+  assert.equal(joined.session, session);
+  assert.equal(joined.resumed, true);
+  assert.equal(session.sockets.size, 2);
+  assert.equal(session.readyState, 1);
+  session.send('broadcast');
+  assert.deepEqual(a.sent, ['broadcast']);
+  assert.deepEqual(b.sent, ['broadcast']);
   assert.throws(() => registry.claim(session.token, 'origin-b', new Socket()), /SESSION_EXPIRED/);
   assert.throws(() => registry.claim('invalid', 'origin-a', new Socket()), /SESSION_EXPIRED/);
+  // 关掉一条连接，会话仍在线；最后一条断开后才进入保留
+  a.close();
+  assert.equal(session.readyState, 1);
+  assert.equal(session.socket, b);
+  b.close();
+  assert.equal(session.socket, null);
   session.close();
+  assert.equal(registry.entries.size, 0);
+});
+
+// v0.107 "重新开始"结束整个会话：其余在线连接先收到终局通知再断开，令牌随即失效
+test('release ends the whole session and notifies every attached connection', () => {
+  const registry = store();
+  const a = new Socket();
+  const { session } = registry.claim(undefined, 'origin-a', a);
+  const b = new Socket();
+  registry.claim(session.token, 'origin-a', b);
+  const closes = [];
+  a.close = () => { a.readyState = 3; closes.push('a'); };
+  b.close = () => { b.readyState = 3; closes.push('b'); };
+  a.emit('message', '{"type":"release"}');
+  assert.equal(session.closed, true);
+  assert.deepEqual(closes.sort(), ['a', 'b']);
+  for (const socket of [a, b]) {
+    const notices = socket.sent.map(raw => JSON.parse(raw)).filter(message => message.type === 'error');
+    assert.deepEqual(notices.map(message => message.code), ['SESSION_RELEASED']);
+    assert.equal(notices[0].terminal, true);
+  }
+  assert.equal(registry.entries.size, 0);
+  assert.throws(() => registry.claim(session.token, 'origin-a', new Socket()), /SESSION_EXPIRED/);
 });
 
 // v0.36 会话复用语义：grace（断线等待）会话不再占死上限——满额时逐最旧 grace

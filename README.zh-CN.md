@@ -7,7 +7,7 @@
 
 供宿主应用嵌入的 **Node.js 远程浏览器 DOM 镜像包**。每个会话运行独立 Chromium；客户端接收 DOM/CSS 快照和增量更新，在本地渲染并回传交互。仓库附带独立 Demo，用于体验与回归验证。
 
-**源码版本：0.29.0 · Node.js ≥ 22.12 · Apache-2.0**
+**源码版本：0.30.0 · Node.js ≥ 22.12 · Apache-2.0**
 
 源码版本不代表已发布 npm。当前为实验阶段的依赖包，兼容性与安全边界见下文。
 
@@ -39,7 +39,7 @@ flowchart LR
 先从当前源码构建可安装的 tarball：
 
 ```bash
-git clone https://github.com/yibanban663/dom-mirror.git
+git clone https://github.com/yibanban663/rbi.git
 cd dom-mirror
 PUPPETEER_SKIP_DOWNLOAD=true npm ci
 npm pack
@@ -48,7 +48,7 @@ npm pack
 在宿主项目安装生成的文件：
 
 ```bash
-npm install /path/to/lizhen-xxaq-dom-mirror-0.29.0.tgz
+npm install /path/to/lizhen-xxaq-dom-mirror-0.30.0.tgz
 ```
 
 宿主环境需要 Chromium 及其系统库。若由环境单独管理 Chromium，可在安装时设置 `PUPPETEER_SKIP_DOWNLOAD=true`，并通过 `launchOptions.executablePath` 传入浏览器路径。

@@ -26,7 +26,10 @@ function mockLaunch(t) {
 }
 
 async function host(t, authenticated = true) {
-  const mirror = createMirror({ originUrl: 'http://127.0.0.1:1/', maxSessions: 6, browserPoolSize: 0,
+  // v0.136：名额闸门会把装配中的页面按预计内存预占预算。本组只测撤销语义，不测内存闸门——注入“读不到内存用量”
+  // （= 不设内存保护）。否则在带内存上限的测试容器里（单测容器 500MB → 预算 400MB），第 3 个同时到来的会话
+  // 会排队等前面的页面装配完，而本组的假浏览器要等测试显式放行才完成启动，排队者永远到不了启动那一步
+  const mirror = createMirror({ originUrl: 'http://127.0.0.1:1/', maxSessions: 6, browserPoolSize: 0, readMemory: () => null,
     logger: { log() {} }, getSessionIdentity: authenticated ? req => req.identity : undefined });
   const server = http.createServer(mirror.handleRequest);
   server.on('upgrade', (req, socket, head) => {

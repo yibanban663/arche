@@ -1,6 +1,8 @@
-# WebSocket 协议（实现版本 0.21.0）
+# WebSocket 协议（实现版本 0.30.0）
 
-连接入口为 `GET /ws`。当前消息均为 JSON 文本，图片通过 data URL 嵌入；无 H.264、JPEG/WebP 二进制流。通道只接受 `dom` 和 `frame`。WS 启用 permessage-deflate（阈值 512B，文本快照/补丁典型 5-10× 缩减）。
+0.30.0 起通道还接受 `dl` 模式，并新增了共看、退出到直连、布局对账相关的几条消息（下表标了版本号的行）；此前各版本的说明原样保留。
+
+连接入口为 `GET /ws`。当前消息均为 JSON 文本，图片通过 data URL 嵌入；无 H.264、JPEG/WebP 二进制流。通道接受 `dom`、`frame` 和 `dl`（指令流画面）。WS 启用 permessage-deflate（阈值 512B，文本快照/补丁典型 5-10× 缩减）。
 
 宿主配置 `getSessionIdentity` 时，在 WS 升级前验证非空身份，失败返回 HTTP 401。身份参与服务端恢复 scope，不增加协议字段；hello 中自报身份不参与授权。不配置时仍为匿名模式。
 
@@ -10,8 +12,8 @@
 
 | type | 字段 | 用途 |
 |---|---|---|
-| `hello` | `dpr,w,h,resume?` | 首次上报和后续调整像素比/视口；DPR 1–3，宽 320–2560，高 240–1600 |
-| `mode` | `mode` | 切换 dom/frame；重复当前模式可请求全量重同步 |
+| `hello` | `dpr,w,h,path?,resume?` | 首次上报和后续调整像素比/视口；DPR 1–3，宽 320–2560，高 240–1600 |
+| `mode` | `mode` | 切换 dom/frame/dl；重复当前模式可请求全量重同步 |
 | `dom` | `kind,id?,path?,value?,html?` | input/change 值同步；v0.12 起按 id 定位（path 为过渡回退，下版删除）；kind `ce` 为 contenteditable 内容同步（html=元素 innerHTML，服务端 setInnerHTML+派发 input）；保留 click 处理，当前客户端指针走 mouse |
 | `mouse` | `action,x,y,button?,buttons?,dx?,dy?,aid?,ax?,ay?` | move/down/up/wheel；坐标为视口 CSS 像素，aid/ax/ay 校正服务端元素锚点偏移（v0.12 起锚点按 id） |
 | `key` | `action,key?,text?` | 特殊按键或文本键入；action 为 down/up；text 为单字符原文（键盘型应用：焦点不在输入控件时客户端转发，服务端 CDP 派发到真实焦点） |
@@ -27,6 +29,9 @@
 | `dnd` | `kind,x,y,id?,text?` | v0.19：HTML5 拖拽转发——镜像上 dragstart/over/drop/end 合成到源站（DataTransfer 带 text/plain 载荷；over/drop 目标按坐标命中） |
 | `touch` | `kind,pts` | v0.19：触摸转发——touchstart/move/end 触点坐标 → CDP dispatchTouchEvent（本地 preventDefault 防合成鼠标双事件） |
 | `release` | 无 | 立即结束当前逻辑会话并关闭浏览器；关闭 WS 则进入保留期 |
+| `navigate` | `url` | v0.30：地址栏跳转。只允许会话源站白名单内的目标；相对地址按当前页解析，裸主机名自动补 `http://` |
+| `repair` | `ids` | 客户端发现补丁点名的节点在镜像里找不到时，请服务端重发这些节点的整段；父级过大时服务端回落整页重拍 |
+| `fp` | `seq,samples,dh` | v0.75：布局对账的回执。samples 为 `[{id,w,h}]`（镜像元素此刻的渲染尺寸），dh 为镜像文档高度；seq 与 `fp-req` 对应，过期的回执作废 |
 
 ## 服务端 → 客户端
 
@@ -54,6 +59,15 @@
 | `canvas-ops` | `batches` | 2D 指令流（0.14.0）：batches 为 `[{id,reset?,ops}]`；ops 为 `[方法,...参数]` / `['$属性',值]` / `['__ac',渐变idx,offset,color]`；渐变引用 `'@g<idx>'`，图像 `{__img:src}`，ImageData `{__imgd:{w,h,b64}}`。客户端在镜像 canvas 上同序重放 |
 | `pong` | `t` | 回显 ping 时间戳 |
 | `error` | `msg,code?,terminal?` | 会话建立、事件处理或通道错误 |
+| `location` | `url,hist?` | 服务端页面的地址变了（导航、单页应用在前端切地址）：url 只含路径、查询串与锚点，不带源站主机名；hist 为栈的变化方式 `push` / `replace` / `pop`（v0.104） |
+| `title` | `title` | 页面标题变了 |
+| `bg` | `bg` | 源站页面的底色；首帧之后才取到时补发 |
+| `fp-req` | `seq,ids` | v0.75：布局对账——快照送达后过一阵发出，请客户端回读这些 id 对应镜像元素的渲染尺寸（`fp`）；服务端与隔离页面里同一元素的尺寸比对，差异大的先复测一次 |
+| `busy` | `text,keep?` | 提示：页面正在恢复，或正在为这位访客另开一份页面；text 为空表示撤下提示。keep=1 表示这期间访客的输入照常收着，页面好了再补放 |
+| `exit` | `url` | v0.150：请访客自己的浏览器离开镜像，直接打开站点的这个地址——只带路径（可带一次性交接票据的查询参数），不带源站主机名。访客进来的地址在退出清单里、或服务端页面要去清单里的路径时发出 |
+| `dl` | `kind,w,h,base,items,removed,fonts` | `dl` 模式：隔离页面的画面以显示清单下发。kind 为 `full`（整屏）/ `patch`（增量）/ `off`（关闭）；items 为新增或变更的项（各有 id 与一组绘制操作），removed 为移除的项，fonts 为整屏帧用到的字体。增量每拍至多 400 项 |
+| `dlscroll` | `sx,sy` | `dl` 模式的滚动位置 |
+| `skp` | `b64,n` | 实验性：配置了 `XY_SKP_DUMP_DIR` 时，把画面转储目录里的帧以 base64 推给客户端（见 `lib/skp-bridge.js`），n 为帧序号 |
 
 `dom-snapshot.frame` 为 null 或 `{pageW,pageH,tiles}`。每个 tile 包含 `{w,h,cssX,cssY,cssW,cssH,url}`：w/h 为图片设备像素尺寸，cssX/cssY 为页面 CSS 像素坐标，cssW/cssH 为展示尺寸，url 为 PNG data URL。`anim-tiles.tiles` 使用同样结构；holes 为 `[x,y,w,h]` 页面 CSS 像素矩形数组。
 
@@ -65,7 +79,7 @@ frame 是画面底板，客户端仍构建镜像 DOM。字段尚在演进，消�
 
 源站序列化时给每个元素分配递增数值 id（WeakMap 双向映射，移动/插入/删除不改 id），镜像元素以 `data-xy-id` 属性携带；快照带 `bodyId`。补丁、输入定位、滚动容器、鼠标锚点、canvas 捕获全部按 id 命中。索引路径漂移（重排/相邻插入）不再影响定位。
 
-path 是以业务 body 为根的元素索引串，如 `3/5/1`，空串代表 body。服务端按 children 编号并跳过 SCRIPT/NOSCRIPT/TEMPLATE；客户端按镜像 children 编号。文本节点和注释不参与编号，避免 Vue 等框架生成的空文本、相邻文本在 HTML 重解析后改变路径。**path 在 v0.12 与 id 并行下发作回退，下一个版本删除。**
+path 是以业务 body 为根的元素索引串，如 `3/5/1`，空串代表 body。服务端按 children 编号并跳过 SCRIPT/NOSCRIPT/TEMPLATE/META（镜像里没有这四类元素：前三类克隆时剥掉，`<meta>` 不下发）；客户端按镜像 children 编号。文本节点和注释不参与编号，避免 Vue 等框架生成的空文本、相邻文本在 HTML 重解析后改变路径。**path 在 v0.12 与 id 并行下发作回退，下一个版本删除。**
 
 **0.12.0 的补丁/滚动消息以 id 为主字段；0.9.0 的路径语义与 0.8.x childNodes 路径不兼容。必须一起升级服务端与客户端，并重新建立会话；不支持混用旧客户端或复用旧路径。**
 

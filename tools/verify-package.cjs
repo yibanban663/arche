@@ -56,7 +56,7 @@ try {
           });
           server.on('upgrade', mirror.handleUpgrade);
           const url = await listen(server);
-          assert.match(await (await fetch(url)).text(), /mirrorHost/);
+          assert.match(await (await fetch(url)).text(), /new WebSocket\(/);
           assert.equal(await (await fetch(url + '/m/asset.png?test=1')).text(), value);
           const socket = new WebSocket(url.replace('http:', 'ws:') + '/ws');
           clients.push(socket);

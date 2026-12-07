@@ -1,4 +1,4 @@
-# Node.js 集成 API（0.27.0）
+# Node.js 集成 API（0.30.0）
 
 唯一公共入口为 `createMirror(options)`，支持 CommonJS，并附带 `index.d.ts`。引入包不会监听端口、启动 Chromium 或注册进程级错误/信号处理。实例不读取 Demo 环境变量；Puppeteer 自身的浏览器查找和安装环境配置仍按其行为生效。
 
@@ -21,7 +21,7 @@ const mirror = createMirror({
 | `width` / `height` | `1280` / `800` | 初始视口整数，范围 320–2560 / 240–1600；连接后按访客上报调整 |
 | `maxSessions` | `3` | 正整数；包括断线保留会话，不是已验证容量 |
 | `sessionGraceMs` | `60000` | 断线保留毫秒数，整数 0–300000 |
-| `defaultMode` | `dom` | `dom` 或 `frame` |
+| `defaultMode` | `dom` | `dom`、`frame` 或 `dl`（指令流画面） |
 | `presentation` | `embedded` | 隐藏演示壳；`demo` 保留模式切换和统计 |
 | `allowedOrigins` | `[]` | 允许 `x-rbi-origin` 选取的源站列表；不是 WS Origin 校验 |
 | `crossOriginFrameOrigins` | `[]` | 允许 Node 侧抓取的跨源 iframe 源列表；默认仅占位，不允许 URL 凭据；独立于 `allowedOrigins` |
@@ -36,8 +36,71 @@ const mirror = createMirror({
 | `getSessionIdentity` | 未配置 | 同步读取宿主已验证的身份；绑定 WS 会话及恢复 scope，空值/异常/Promise 拒绝升级为 401 |
 | `launchOptions` | `{}` | Puppeteer 启动覆盖项，`args` 替换整个默认参数数组 |
 | `logger` | `console` | 实现 `log(...args)` 的对象；宿主负责过滤和脱敏 |
+| `imagePlaceholderBytes` | `16777216` | 隔离浏览器取到的图解码后（宽 × 高 × 4）超过这个字节数的，换成同尺寸的空白 SVG；访客拿到的仍是真实图片，排版与隔离页面一致。`0` 关 |
+| `canvasOpsBudget` / `glOpsBudget` / `glStream` | `100000` / `2000000` / `false` | 指令流的每画布 10 秒滚动字节预算，超限的画布回退位图；`glStream` 决定 WebGL 画布是否走指令流 |
+| `elbit` / `fontAlign` | `true` / `false` | 闭合影子根里的内容位图兜底；本地字体名向投递的字体归一 |
+| `browserPoolSize` / `browserPoolTenants` / `browserPoolHibernateMs` | `2` / `4` / `0` | 常驻浏览器数（`0` = 一会话一浏览器）、每台浏览器的并发会话数（上下文，Cookie 与存储互相隔离）、闲置多久整台关闭（`0` 不关） |
+| `browserPoolStrict` / `browserPoolGroups` | `false` / `8` | 满租时等位、不另起浏览器；`sessionLaunchArgs` 的分组上限（见“宿主接口”） |
+| `sessionIdleEvictMs` | `0` | 会话无输入超过这个毫秒数就关掉它的页面：连接与登录态保留，访客下次操作时页面透明复活。`0` 不关 |
+| `sessionWarmup` / `sessionWarmupTtl` | `0` / `90000` | 每台常驻浏览器预热几页（0–4）、热页的保质期；配置了 `sessionLaunchArgs` 就不预热 |
+| `originAssetCacheMb` / `originAssetCacheTtl` | `0` / `120000` | 源站可缓存资产跨会话共享：内存上限（MB，`0` 关）与保质期（毫秒）。带 Cookie 的请求不走缓存 |
+| `sessionAuthToken` | 空 | WS 升级必须带的共享密钥（`x-rbi-gateway-token` 头或 `Authorization: Bearer`），至少 16 个字符；空 = 不检查 |
+| `sessionRatePerMin` / `sessionGlobalRatePerMin` | `600` / `3000` | 每分钟每个来源地址 / 全局的新建会话上限，`0` = 不限 |
+| `mirrorPublicOrigins` | `[]` | 请求经可信代理转来（带 `x-rbi-origin`）时接受的浏览器 Origin 清单 |
+| `sameSiteAllowed` | `false` | 同站放行：入口主文档跳转链里与会话源站同一注册域的跳转、发往同站子域的子资源与接口。请求白名单是安全边界，由宿主显式开启 |
+| `noPaint` | `'opacity'` | `dom` 页面不在服务端绘制（根元素透明；排版、点击命中、焦点、画布取像素都不受影响），省掉服务端的大半绘制。`'off'` 照旧绘制；`frame` / `dl` 始终绘制 |
+| `rendererReap` / `rendererTracker` | `false` / 未配置 | 页面关闭后立即收尾它的渲染进程（Chromium 自己要 20–30 秒）；`rendererTracker` 仅供测试注入（须带 `openTracked` / `identifyLater` / `reap`） |
+| `readMemory` | 未配置 | 同步返回容器当前的内存用量（字节），读不到返回 `null`；测试用它驱动页面名额闸门 |
+| `strictPages` / `assetSessions` / `assetStrictTypes` | `false` | 网关一类宿主的访问约束：入口页只给浏览器导航，其余请求回 401；`/m/*` 资产只对有会话的访客开放；代取响应的类型必须与资产扩展名一致（路径里带 `;` 的不代理） |
+| `capacityFile` | `xy-capacity.env` | KEY=VALUE 覆盖文件（见“容量与页面生命周期”）：改容量上限只需改文件再重启，不必重建容器；非法的行忽略并在日志里指出 |
 
 参数错误同步抛出 `TypeError`。创建实例不会启动浏览器；浏览器按有效会话惰性创建，每会话独立实例。不同 mirror 的会话、上限、恢复凭据和字体状态独立。`launchOptions` 中的可变对象由调用者保持稳定，实例运行期间不要修改。
+
+## 宿主接口（网关一类宿主）
+
+下面这些回调只该由**校验过令牌与来源的那一层**配置——引擎把它们给出的值当作可信输入。都是同步函数；未配置时行为与不配置前相同。
+
+| 参数 | 含义 |
+|---|---|
+| `resolveOrigin(req)` | 宿主校验过令牌与源站后，直接给出这个请求的会话源站；引擎不再按 `x-rbi-origin` 白名单挑选，其余环节与白名单源站同样对待 |
+| `requestOptions(url)` | 引擎自己回源取资源（`/m` 资产、底色探测、字体）之前调用；返回值并入 `http.get` 的选项（地址钉死、TLS 校验等）。返回空值或抛错表示这次不取 |
+| `sessionLaunchArgs(req)` | 给这个请求的会话钉的 Chromium 启动参数；参数相同的会话才共用一台常驻浏览器，参数不同另起一台（分组上限 `browserPoolGroups`）。配置后不再预热热页 |
+| `onSessionFailure(origin, stage, error)` | 建会话失败时通知宿主，`stage` 为 `browser`（浏览器没起来）/ `navigation`（首页取不到）/ `page`（首页取到后的装配失败）。只通知、不等待；访客自己离开造成的失败不通知 |
+| `sessionRequestOrigins(req)` | 宿主为这个会话放行的外部来源（站点设置里的 CDN 等），并入该会话的请求白名单与 `/m` 代取；只收精确的源 |
+| `visitorHost(req)` | 访客进来的主机名（可带端口）。网关一类宿主的代理会把 `Host` 换成自己的内部地址，交接的 Cookie 要按它重定作用域；未配置时取请求自己的 `Host` |
+
+## 容量与页面生命周期
+
+断线保留时长、同时开着的页面上限、内存预算等既可以用参数给，也可以用环境变量给；参数优先于环境变量，非法值回落默认值。它们都可以写进 `capacityFile` 指向的覆盖文件，文件最后生效。
+
+| 参数 | 环境变量 | 默认值 | 含义 |
+|---|---|---|---|
+| `graceMs` | `XY_GRACE_MS` | `0` | 断线保留多久可以原样续接；`0` = 不限时，只由会话满额淘汰 |
+| `maxLivePages` | `XY_MAX_LIVE_PAGES` | `40` | 同时开着的页面上限，包括只等着访客的页面 |
+| `retainPageMs` | `XY_RETAIN_PAGE_MS` | `15000` | 断线后多久释放页面、只留登录态 |
+| `memoryBudgetMb` | `XY_MEMORY_BUDGET_MB` | `0` | 内存预算：放行一个页面之前，容器内存用量加上一页的预占必须低于它；`0` = 容器内存上限的 80% |
+| `pageQueueMaxMs` | `XY_PAGE_QUEUE_MAX_MS` | `120000` | 名额或内存不足时，新会话最多排队多少毫秒，超过即按“已满”回绝 |
+| `pageMemReserveMb` | `XY_PAGE_MEM_RESERVE_MB` | `0` | 装配中的页面各预占多少内存；`0` = 按模式取默认（不绘制的 `dom` 页面 160，其余 250） |
+| `pageIdleYieldMs` | `XY_PAGE_IDLE_YIELD_MS` | `0` | 内存不够、有人排队时，让“这么久没有输入”的在线页面里最久没输入的那个让位（访客下次操作时透明复活）；`0` = 不让位 |
+
+容量文件里可写的键：`MAX_SESSIONS`、`CHROME_TENANTS`、`BROWSER_POOL`、`CHROME_HIBERNATE_SECS`、`SESSION_IDLE_EVICT_SECS`、`SESSION_RATE_PER_MIN`、`SESSION_GLOBAL_RATE_PER_MIN`、`SESSION_GRACE_MS`，以及上表各环境变量名。
+
+## 共看、退出到直连与登录态交接
+
+这几项默认都关着，由宿主显式打开（参数，或括号里的环境变量）。
+
+| 参数 | 默认值 | 含义 |
+|---|---|---|
+| `sharedPage`（`XY_SHARED_PAGE=1`） | 关 | 共看：同一个地址（视口、语言环境也相同）的页面在服务端只开一份，只看不点的访客订阅它的输出；谁操作，引擎就为谁另开一份自己的页面。给函数时按地址询问：`({ origin, url, path }) => 能不能共看` |
+| `sharedPageMaxViewers` / `sharedPageIdleMs` / `sharedPrescroll` | `0` / `30000` / `true` | 一份共用页最多几位看的人（`0` 不限）；最后一位走后页面留多久给后来的人；共用页是否先自己走一遍，让滚到才加载的内容先在 |
+| `exitPaths`（`XY_EXIT_PATHS`） | 空 | 不在镜像里打开的路径（登录后的业务页面）：服务端页面要去这些路径时，请求在拦截处取消，引擎请访客自己的浏览器直接打开站点的这个地址。只要以单个 `/` 开头的路径 |
+| `exitHandoff`（`XY_EXIT_HANDOFF=1`） | 关 | 登录态交接：登录在隔离浏览器里做完，离开时把这时会发给目标地址的 Cookie 与源站的本地存储登记成一张一次性票据（60 秒），访客的浏览器来到“现在的路径?__rbi_handoff=票据”，宿主在应答里把 Cookie 种到访客的浏览器上再跳转。关着时只请访客去直连，登录状态不跟过去 |
+
+共看的页面不携带任何访客自己的状态；退出路径不会成为共用页。交接票据只能兑换一次，日志里只记次数，不记 Cookie 或票据的值。
+
+## 镜像里的懒加载
+
+镜像建在一个不带 `allow-scripts` 的沙箱 iframe 里（镜像里的脚本不运行）。浏览器把这种文档当作“脚本禁用”来处理，页面上 `<img loading="lazy">` 的原生懒加载因此不生效。访客端自己补上这一层：进镜像之前把这类图片的地址先收起来，装进镜像之后按离视口的远近放回（提前量 1250 像素，与浏览器原生在快速网络上一致），`<picture>` 的 `<source>` 同样处理。访客只会取到视口附近的图；沙箱不变。
 
 ## 数据下发策略
 

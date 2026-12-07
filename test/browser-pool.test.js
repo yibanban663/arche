@@ -63,3 +63,24 @@ test('休眠关闭（默认 0）：基线浏览器闲置常驻，只回收超发
   await pool.close();
   assert.equal(launches, 1);
 });
+
+test('v0.148 不带分组键：8 个会话同时到来、池的上限 2 台、每台 4 个租户——只起 2 台，不超租', async () => {
+  const made = [];
+  const pool = createBrowserPool({
+    size: 2, maxTenants: 4, logger: { log() {} }, idleHibernateMs: 0, sweepIntervalMs: 60000,
+    launch: async () => {
+      await new Promise((r) => timers.setTimeout(r, 30)); // 启动有耗时，竞态才看得出来
+      const b = fakeBrowser();
+      b.contexts = 0;
+      const make = b.createBrowserContext;
+      b.createBrowserContext = async () => { b.contexts++; return make(); };
+      made.push(b);
+      return b;
+    },
+  });
+  const handles = await Promise.all(Array.from({ length: 8 }, () => pool.acquire()));
+  assert.equal(made.length, 2, '按池的上限起 2 台（此前每个等待者各起一台）');
+  assert.deepEqual(made.map((b) => b.contexts).sort((x, y) => x - y), [4, 4], '每台正好 4 个租户');
+  for (const h of handles) await h.release();
+  await pool.close();
+});

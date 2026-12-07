@@ -16,9 +16,10 @@ const dims = new Map([[1, { id: 1, w: 100, h: 50 }], [2, { id: 2, w: 200, h: 80 
 const live = [{ id: 1, w: 100, h: 50 }, { id: 2, w: 202, h: 80 }, { id: 3, w: 300, h: 120 }, { id: 4, w: 400, h: 160 }, { id: 5, w: 120, h: 60 }];
 const cmAll = () => new Map(live.map((s) => [s.id, s]));
 
+// v0.126 起 fidelityJudge 多返回一个 bad（失配明细，最多 12 条，只供日志诊断）：受判但两侧尺寸不符 / 访客端缺样本
 t('全命中', () => {
   const v = fidelityJudge(live, cmAll(), dims, {});
-  assert.deepStrictEqual(v, { match: 5, judged: 5, unstable: 0 });
+  assert.deepStrictEqual(v, { match: 5, judged: 5, unstable: 0, bad: [] });
 });
 t('稳定性过滤：live 自身漂移剔除不计败', () => {
   const shifted = live.map((s) => s.id === 2 ? { id: 2, w: 400, h: 300 } : s);
@@ -32,6 +33,21 @@ t('客户端缺样本=受判不中', () => {
   const v = fidelityJudge(live, cm, dims, {});
   assert.strictEqual(v.judged, 5);
   assert.strictEqual(v.match, 4);
+  // v0.126 失配明细：缺样本的那一个记下来，尺寸是 null
+  assert.deepStrictEqual(v.bad, [{ id: 5, w: 120, h: 60, cw: null, ch: null }]);
+});
+t('v0.126 失配明细：两侧尺寸不符的记下两边的尺寸，至多 12 条', () => {
+  const cm = cmAll(); cm.set(2, { id: 2, w: 300, h: 80 });
+  const v = fidelityJudge(live, cm, dims, {});
+  assert.strictEqual(v.match, 4);
+  assert.deepStrictEqual(v.bad, [{ id: 2, w: 202, h: 80, cw: 300, ch: 80 }]);
+  const all = fidelityJudge(live, new Map(live.map((s) => [s.id, { id: s.id, w: s.w + 99, h: s.h + 99 }])), dims, {});
+  assert.strictEqual(all.match, 0);
+  assert.strictEqual(all.bad.length, 5);
+  const many = new Map(); for (let i = 1; i <= 40; i++) many.set(i, { id: i, w: 1, h: 1 });
+  const dims40 = new Map(); const live40 = [];
+  for (let i = 1; i <= 40; i++) { dims40.set(i, { id: i, w: 100, h: 50 }); live40.push({ id: i, w: 100, h: 50 }); }
+  assert.strictEqual(fidelityJudge(live40, many, dims40, {}).bad.length, 12);
 });
 t('w<0（live 移除）跳过', () => {
   const live2 = live.slice(0, 4).concat([{ id: 5, w: -1, h: -1 }]);

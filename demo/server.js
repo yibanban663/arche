@@ -3,6 +3,7 @@
 const http = require('node:http');
 const path = require('node:path');
 const { createStaticFiles } = require('../lib/static');
+const { installRejectionGuard } = require('../lib/process-guard');
 
 function listen(server, port, host) {
   return new Promise((resolve, reject) => {
@@ -12,6 +13,11 @@ function listen(server, port, host) {
       resolve();
     });
   });
+}
+
+// v0.134：未设置/空 → undefined（库层缺省）；其余按数字解析（非法值由库层拒绝启动，与旧行为一致）
+function rateFromEnv(raw) {
+  return raw === undefined || raw === '' ? undefined : Number(raw);
 }
 
 async function startDemo(createMirror = require('..').createMirror) {
@@ -53,6 +59,12 @@ async function startDemo(createMirror = require('..').createMirror) {
       allowedOrigins: (process.env.RBI_ALLOWED_ORIGINS || '').split(/[\s,]+/).map(v => v.trim()).filter(Boolean),
       crossOriginFrameOrigins: (process.env.XFRAME_ALLOWED_ORIGINS || '').split(/[\s,]+/).map(v => v.trim()).filter(Boolean),
       requestOrigins: (process.env.REQUEST_ALLOWED_ORIGINS || '').split(/[\s,]+/).map(v => v.trim()).filter(Boolean),
+      // v0.135 同站放行（默认关——请求白名单是 WAF 红线）：ORIGIN_ALLOW_SAME_SITE=1 时放行 ① 入口主文档的服务端跳转链
+      //（每一跳与源站同一注册域：匿名访客流程 / 裸域转 www / http 转 https）② 发往同站子域的子资源/接口
+      sameSiteAllowed: process.env.ORIGIN_ALLOW_SAME_SITE === '1',
+      // v0.136 页面关闭后收尾渲染进程（默认关）：RENDERER_REAP=1 时，页面关闭 1.5 秒后它的渲染进程还在就结束它。
+      // 内存顶在预算线上时页面名额周转快 5~10 倍（不必等 Chromium 20~30 秒后才收走渲染进程）
+      rendererReap: process.env.RENDERER_REAP === '1',
       defaultMode: process.env.DEFAULT_MODE || 'dom',
       presentation: process.env.PROD_PRESENTATION === '1' ? 'embedded' : 'demo',
       // v0.36.2：混淆改为显式开启（OBFUSCATE=1）。此前默认开——池缺省时自动降级
@@ -75,8 +87,10 @@ async function startDemo(createMirror = require('..').createMirror) {
       browserPoolStrict: process.env.POOL_STRICT === '1',
       // v0.40 审计加固：F1 鉴权令牌与限流 / F3 公共镜像源清单 / F7 调试门
       sessionAuthToken: process.env.SESSION_AUTH_TOKEN || '',
-      sessionRatePerMin: process.env.SESSION_RATE_PER_MIN !== undefined ? Number(process.env.SESSION_RATE_PER_MIN) : 60,
-      sessionGlobalRatePerMin: process.env.SESSION_GLOBAL_RATE_PER_MIN !== undefined ? Number(process.env.SESSION_GLOBAL_RATE_PER_MIN) : 240,
+      // v0.134：限流缺省交给库层（v0.110 起为 600/3000）。此前这里写死 60/240，而入口随镜像烘焙、不随挂载的 lib
+      // 更新——环境变量不设就把库层调高后的缺省整个盖掉，v0.110 的修复在容器里从未生效
+      sessionRatePerMin: rateFromEnv(process.env.SESSION_RATE_PER_MIN),
+      sessionGlobalRatePerMin: rateFromEnv(process.env.SESSION_GLOBAL_RATE_PER_MIN),
       mirrorPublicOrigins: (process.env.MIRROR_PUBLIC_ORIGINS || '').split(/[\s,]+/).map(v => v.trim()).filter(Boolean),
       // v0.32 镜像复用：热页与源站资产缓存（演示/生产默认开；0 关）
       sessionWarmup: process.env.SESSION_WARMUP !== undefined ? Number(process.env.SESSION_WARMUP) : 1,
@@ -102,7 +116,8 @@ async function startDemo(createMirror = require('..').createMirror) {
 }
 
 if (require.main === module) {
+  installRejectionGuard(console); // v0.142 常驻进程：未处理拒绝记日志、不退出
   startDemo().catch(error => { console.error(error); process.exitCode = 1; });
 }
 
-module.exports = { startDemo };
+module.exports = { startDemo, rateFromEnv };

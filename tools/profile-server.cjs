@@ -26,15 +26,18 @@ function load(file, text) {
 replace("const crypto = require('crypto');", "const crypto = require('crypto');\nconst __perf = require('./tools/profile-runtime.cjs');");
 // v0.30 实例池自愈版：获取走 takePooled 全链竞速（acquire 在内）；打点内移，
 // 独立启动两条回退路径（无池主路径 + 池获取失败回退）各出现一次
-replace('          const h = await browserPool.acquire();', "          const h = await __perf.measure('browser.acquire', () => browserPool.acquire());", 1);
-replace('        b = await launchSessionBrowser();', "        b = await __perf.measure('browser.launch', () => launchSessionBrowser());", 1);
-replace('    } else if (!browserPool) {\n      b = await launchSessionBrowser();\n    }', "    } else if (!browserPool) {\n      b = await __perf.measure('browser.launch', () => launchSessionBrowser());\n    }", 1);
+// 并发取用不超发之后取用挪进了 acquirePooled（等位时先让没人看的共用页），打点跟着挪；独立启动带上启动参数
+replace("        browserPool.acquire(group).then((h) => { clearTimeout(t); resolve(h); }, (e) => { clearTimeout(t); reject(e); });", "        __perf.measure('browser.acquire', () => browserPool.acquire(group)).then((h) => { clearTimeout(t); resolve(h); }, (e) => { clearTimeout(t); reject(e); });", 1);
+replace('        b = await launchSessionBrowser(launchSpec.args);', "        b = await __perf.measure('browser.launch', () => launchSessionBrowser(launchSpec.args));", 1);
+replace('    } else if (!browserPool) {\n      b = await launchSessionBrowser(launchSpec.args);\n    }', "    } else if (!browserPool) {\n      b = await __perf.measure('browser.launch', () => launchSessionBrowser(launchSpec.args));\n    }", 1);
 // v0.32 first-hop anchor: warm-hit skips goto; cold path sits in else branch (6-space indent)
-replace("      await page.goto(initialUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });", "if (process.env.PROFILE_PRESENTATION === '1') { await page.exposeFunction('__profileTaskMarker', value => __perf.sourceMarker(value)); await page.evaluateOnNewDocument(require('./tools/profile-marker.cjs')); }\n      await __perf.measure('origin.goto', () => page.goto(initialUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }));");
+// 首跳经 gotoDoc（等主框架 DOM 解析完，不等页面里的框架）
+replace("      await gotoDoc(page, initialUrl);", "if (process.env.PROFILE_PRESENTATION === '1') { await page.exposeFunction('__profileTaskMarker', value => __perf.sourceMarker(value)); await page.evaluateOnNewDocument(require('./tools/profile-marker.cjs')); }\n      await __perf.measure('origin.goto', () => gotoDoc(page, initialUrl));");
 replaceHelpers('const clone = sanitizeClone(document.body);', 'const perfStart = performance.now();\n      const clone = sanitizeClone(document.body);\n      const perfCloneEnd = performance.now();');
-replaceHelpers("let docClass = '', docAttrs = '';", "const perfCssEnd = performance.now();\n      let docClass = '', docAttrs = '';");
+replaceHelpers("let docClass = '', docAttrs = '', docStyle = null;", "const perfCssEnd = performance.now();\n      let docClass = '', docAttrs = '', docStyle = null;");
 replaceHelpers("return { css, html: clone.innerHTML,", "return { __profile: { clone: perfCloneEnd - perfStart, css: perfCssEnd - perfCloneEnd, rest: performance.now() - perfCssEnd }, css, html: clone.innerHTML,");
-replace("await withTimeout(sessionExclusive(() => cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true })), 8000, 'frameSheet')", "await __perf.measure('snapshot.captureScreenshot', () => withTimeout(sessionExclusive(() => cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true })), 8000, 'frameSheet'))");
+replace("await withTimeout(sessionExclusive(() => captureShot({ format: 'png', captureBeyondViewport: true })), 8000, 'frameSheet')", "await __perf.measure('snapshot.captureScreenshot', () => withTimeout(sessionExclusive(() => captureShot({ format: 'png', captureBeyondViewport: true })), 8000, 'frameSheet'))");
+// 截图经 captureShot（截前恢复绘制）
 // v0.76：snapshotReal 增补 cssPass 形参（同源样式表直通开关）
 replace("await withTimeout(page.evaluate((wf, pt) => window.__xy.snapshotReal(wf, pt), mode === 'frame', CSS_PASS), 10000, 'snapshot');", "await __perf.measure('snapshot.evaluate', () => withTimeout(page.evaluate((wf, pt) => window.__xy.snapshotReal(wf, pt), mode === 'frame', CSS_PASS), 10000, 'snapshot'));\n    for (const [name, ms] of Object.entries(snap.__profile)) __perf.record('snapshot.page.' + name, ms);");
 replace('const diffFrame = async (b64) => {', 'const diffFrame = async (b64, pf) => {\n      const perfDecodeStart = performance.now();\n      __perf.consumedFrame();');
