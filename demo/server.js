@@ -74,7 +74,8 @@ async function startDemo(createMirror = require('..').createMirror) {
       canvasStream: process.env.CANVAS_STREAM !== '0',
       glOpsBudget: process.env.XY_GL_OPS_BUDGET !== undefined ? Number(process.env.XY_GL_OPS_BUDGET) : 2000000,
       glStream: process.env.XY_GL_STREAM === '1',
-      elbit: process.env.XY_ELBIT !== '0',
+      // v0.168 位图兜底缺省关，XY_ELBIT=1 开（此前写的是 XY_ELBIT=0 关、缺省开，而内核里实际恒关）
+      elbit: process.env.XY_ELBIT === '1',
       chromiumSandbox: process.env.CHROMIUM_SANDBOX !== '0',
       // v0.38 租户制：并发会话共享常驻 Chromium（BrowserContext 隔离）——池默认
       // 按"会话数/租户上限"缩放（至少 2 保冗余；8 会话×4 租户 → 2 台，此前 4 台）

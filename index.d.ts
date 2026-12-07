@@ -31,6 +31,10 @@ export interface MirrorOptions {
   width?: number;
   height?: number;
   maxSessions?: number;
+  /**
+   * How long a disconnected session may be resumed, in ms (0–300000; default 60000). Unless `graceMs` / `XY_GRACE_MS` is given
+   * explicitly, this is also how long the session is retained before it expires.
+   */
   sessionGraceMs?: number;
   allowedOrigins?: string[];
   /** Explicit origins eligible for Node-side cross-origin iframe fetching; default none. Hosts must also isolate outbound network access. */
@@ -50,7 +54,11 @@ export interface MirrorOptions {
   glOpsBudget?: number;
   /** Mirror WebGL canvases as command streams (default false: bitmap capture). */
   glStream?: boolean;
-  /** Bitmap fallback for elements whose content sits in a closed shadow root (default true). */
+  /**
+   * Bitmap fallback for empty transparent boxes — the only way the content of a declarative closed shadow host
+   * (`<template shadowrootmode="closed">`) can reach the visitor. Off by default: text, table columns and empty boxes
+   * are drawn by the mirror document itself, and switching it on also screenshots the page's other empty boxes.
+   */
   elbit?: boolean;
   /** Normalise local font family names towards the fonts delivered with the mirror (default false). */
   fontAlign?: boolean;
@@ -156,7 +164,10 @@ export interface MirrorOptions {
    * off, the visitor is only redirected and the login state does not travel.
    */
   exitHandoff?: boolean;
-  /** How long a disconnected session may be resumed; 0 (default) = until capacity evicts it. */
+  /**
+   * How long a disconnected session may be resumed. Follows `sessionGraceMs` unless this option or `XY_GRACE_MS` is given
+   * explicitly (a valid value in either counts, including the capacity file); `0` said explicitly = until capacity evicts it.
+   */
   graceMs?: number;
   /** Pages open at once, including ones that only wait for their visitor. Default 40. */
   maxLivePages?: number;

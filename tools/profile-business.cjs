@@ -5,6 +5,7 @@ const crypto = require('node:crypto');
 const assert = require('node:assert/strict');
 const puppeteer = require('puppeteer');
 const { api, persisted, button } = require('./verify-vikunja.cjs');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const mode = process.env.CASES;
 const output = process.env.EVIDENCE_DIR;
@@ -39,8 +40,9 @@ async function main() {
     const { token } = await api('/login', 'POST', { username, password });
     const project = await api('/projects', 'PUT', { title: 'Performance fixture' }, token);
     page = await browser.newPage();
-    const mirror = mode !== 'direct', prefix = mirror ? '#mirrorHost >>> ' : '';
-    const field = prefix + 'textarea[placeholder="Add a task…"]';
+    const mirror = mode !== 'direct';
+    const view = mirror ? mirrorDoc.view(page) : page; // 镜像模式下进 #mirrorFrame 里的镜像文档，直连模式下就是页面本身
+    const field = 'textarea[placeholder="Add a task…"]';
     const bytes = { receivedPayload: 0, sentPayload: 0, receivedByType: {} };
     const cdp = await page.createCDPSession();
     await cdp.send('Network.enable');
@@ -66,28 +68,28 @@ async function main() {
     const coldStart = performance.now();
     await page.goto(mirror ? process.env.MIRROR_URL : process.env.BUSINESS_URL + '/login', { waitUntil: 'domcontentloaded', timeout: 30000 });
     if (mirror) await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden, { timeout: 30000 });
-    await page.waitForSelector(prefix + '#username', { timeout: 30000 });
+    await view.waitForSelector('#username', { timeout: 30000 });
     result.coldLoginDomReadyMs = performance.now() - coldStart;
     // Let login-page hydration settle before entering credentials.
     await page.waitForNetworkIdle({ idleTime: 500, timeout: 10000 });
-    await page.type(prefix + '#username', username);
-    await page.type(prefix + '#password', password);
+    await view.type('#username', username);
+    await view.type('#password', password);
     await button(page, mirror, 'Login');
-    await page.waitForSelector(field, { timeout: 30000 });
-    const href = (mirror ? '/m' : '') + '/projects/' + project.id;
-    await page.locator(prefix + 'a[href="' + href + '"]').setTimeout(20000).click();
-    await page.waitForSelector(prefix + 'a[href^="' + href + '/"]', { timeout: 20000 });
+    await view.waitForSelector(field, { timeout: 30000 });
+    const href = '/projects/' + project.id; // 镜像里的链接就是源站自己的路径，不带前缀（同 verify-vikunja.cjs）
+    await view.locator('a[href="' + href + '"]').setTimeout(20000).click();
+    await view.waitForSelector('a[href^="' + href + '/"]', { timeout: 20000 });
     await sleep(3000);
     const timings = [], totals = [], observations = [];
     for (let i = 0; i < result.warmup + result.measured; i++) {
       const title = 'Measured task ' + String(i).padStart(2, '0');
-      await page.type(field, title);
+      await view.type(field, title);
       await barrier(page);
       if (presentation) await page.evaluate((title, i) => window.__profileArm(title, i, i === 0), title, i);
       const start = performance.now();
       await page.keyboard.press('Enter');
       await page.waitForFunction((mirror, title) => {
-        const root = mirror ? document.querySelector('#mirrorHost').shadowRoot : document;
+        const root = mirror ? document.getElementById('mirrorFrame').contentDocument : document;
         return [...root.querySelectorAll('a,span')].some(e => e.textContent.trim() === title);
       }, { polling: 'raf', timeout: 15000 }, mirror, title);
       const visibleMs = performance.now() - start;

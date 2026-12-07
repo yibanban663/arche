@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function main() {
   const url = process.env.MIRROR_URL;
   if (!url) throw new Error('Set MIRROR_URL to a mirror of test/fixtures/iframe.html');
@@ -26,8 +27,8 @@ async function main() {
     const page = await browser.newPage();
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.bringToFront();
-    await page.waitForFunction(() => {
-      const b = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const b = document.querySelector('body');
       const f = b && b.querySelector('#same');
       return f && f.contentDocument && f.contentDocument.querySelector('#title')?.textContent === 'CHILD-INIT';
     }, { timeout: 20000 });
@@ -36,8 +37,8 @@ async function main() {
     // iframe 内点击：手动换算绝对坐标（iframe 主文档矩形 + 按钮 iframe 内矩形），
     // 真实鼠标走完整指针管线
     {
-      const pos = await page.evaluate(() => {
-        const f = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #same');
+      const pos = await mirrorDoc.evaluate(page, () => {
+        const f = document.querySelector('body #same');
         const fr = f.getBoundingClientRect();
         const br = f.contentDocument.querySelector('#btn').getBoundingClientRect();
         return { x: fr.left + br.left + br.width / 2, y: fr.top + br.top + br.height / 2 };
@@ -46,32 +47,32 @@ async function main() {
       await page.mouse.down();
       await page.mouse.up();
     }
-    await page.waitForFunction(() => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const b = document.querySelector('body');
       const f = b.querySelector('#same');
       return f && f.contentDocument && (f.contentDocument.querySelector('#title')?.textContent || '').startsWith('CHILD-CHANGED');
     }, { timeout: 10000 });
     results.steps.push({ step: 'iframe-click', pass: true });
 
     // iframe 内输入（合成 composed InputEvent 进 iframe 文档的监听器）
-    await page.evaluate(() => {
-      const f = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #same');
+    await mirrorDoc.evaluate(page, () => {
+      const f = document.querySelector('body #same');
       const inp = f.contentDocument.querySelector('#in');
       inp.focus();
       const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
       desc.set.call(inp, 'hi');
       inp.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }));
     });
-    await page.waitForFunction(() => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const b = document.querySelector('body');
       const f = b.querySelector('#same');
       return f && f.contentDocument && f.contentDocument.querySelector('#echo')?.textContent === 'echo:hi';
     }, { timeout: 10000 });
     results.steps.push({ step: 'iframe-input', pass: true });
 
     // 跨域占位：主文档仍渲染（有 body 有其他节点），#cross 位置为占位块
-    const blocked = await page.evaluate(() => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    const blocked = await mirrorDoc.evaluate(page, () => {
+      const b = document.querySelector('body');
       const ph = b.querySelector('[data-xy-iframe-blocked]');
       return { has: !!ph, text: ph ? ph.textContent : null };
     });

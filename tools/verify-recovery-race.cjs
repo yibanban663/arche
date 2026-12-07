@@ -7,13 +7,15 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const puppeteer = require('puppeteer');
 const { api, button } = require('./verify-vikunja.cjs');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const output = process.env.EVIDENCE_DIR;
-const field = '#mirrorHost >>> textarea[placeholder="Add a task…"]';
+const field = 'textarea[placeholder="Add a task…"]';
 const ROUNDS = Number(process.env.RACE_ROUNDS || 10);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function online(page) {
-  await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden, { timeout: 30000 });
+  // 同 verify-recovery.cjs：提示条藏着且镜像可以操作（这条线重连后 1.5 秒内不显示提示条）
+  await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden && !document.querySelector('#mirrorScroll').inert, { timeout: 30000 });
 }
 async function barrier(page) {
   await page.evaluate(() => new Promise((resolve, reject) => {
@@ -77,23 +79,23 @@ async function tab(browser) {
   });
   await page.goto(process.env.MIRROR_URL, { waitUntil: 'networkidle0', timeout: 30000 });
   await online(page);
-  await page.waitForSelector('#mirrorHost >>> #username', { timeout: 30000 });
+  await mirrorDoc.waitForSelector(page, '#username', { timeout: 30000 });
   return { context, page };
 }
 async function login(page, username, password, project) {
-  await page.type('#mirrorHost >>> #username', username, { delay: 10 });
-  await page.type('#mirrorHost >>> #password', password, { delay: 10 });
+  await mirrorDoc.type(page, '#username', username, { delay: 10 });
+  await mirrorDoc.type(page, '#password', password, { delay: 10 });
   await button(page, true, 'Login');
-  await page.waitForSelector(field, { timeout: 30000 });
-  const href = '/m/projects/' + project.id;
-  await page.waitForSelector('#mirrorHost >>> a[href="' + href + '"]', { timeout: 20000 });
-  await page.locator('#mirrorHost >>> a[href="' + href + '"]').setTimeout(20000).click();
-  await page.waitForSelector('#mirrorHost >>> a[href^="' + href + '/"]', { timeout: 20000 });
+  await mirrorDoc.waitForSelector(page, field, { timeout: 30000 });
+  const href = '/projects/' + project.id; // 镜像里的链接就是源站自己的路径，不带前缀（同 verify-vikunja.cjs）
+  await mirrorDoc.waitForSelector(page, 'a[href="' + href + '"]', { timeout: 20000 });
+  await mirrorDoc.locator(page, 'a[href="' + href + '"]').setTimeout(20000).click();
+  await mirrorDoc.waitForSelector(page, 'a[href^="' + href + '/"]', { timeout: 20000 });
 }
-const value = page => page.$eval(field, e => e.value);
+const value = page => mirrorDoc.$eval(page, field, e => e.value);
 async function clearField(page) {
-  await page.evaluate(() => {
-    const el = document.querySelector('#mirrorHost').shadowRoot.querySelector('textarea[placeholder="Add a task…"]');
+  await mirrorDoc.evaluate(page, () => {
+    const el = document.querySelector('textarea[placeholder="Add a task…"]');
     if (!el) return;
     el.value = '';
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -117,8 +119,8 @@ async function clearField(page) {
       const preWait = [0, 30, 60, 120][i % 4];
       const typeDelay = [15, 8, 4, 0][i % 4];
       try {
-        await t.page.click(field);
-        await t.page.type(field, title, { delay: typeDelay });
+        await mirrorDoc.click(t.page, field);
+        await mirrorDoc.type(t.page, field, title, { delay: typeDelay });
         await barrier(t.page);
         if (preWait) await sleep(preWait);
         await reconnect(t.page);
@@ -131,9 +133,8 @@ async function clearField(page) {
       } catch (error) {
         let dump = null;
         try {
-          dump = await t.page.evaluate(() => {
-            const root = document.querySelector('#mirrorHost').shadowRoot;
-            const ta = root && root.querySelector('textarea');
+          dump = await mirrorDoc.evaluate(t.page, () => {
+            const ta = document.querySelector('textarea');
             return ta ? { value: ta.value, childNodes: [...ta.childNodes].map(n => n.nodeType + ':' + JSON.stringify(n.textContent)) } : 'no textarea';
           });
         } catch (e) { dump = 'dump err ' + e.message; }

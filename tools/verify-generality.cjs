@@ -7,14 +7,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const CASE = process.env.CASE || 'forms';
 const mirrorUrl = process.env.MIRROR_URL;
 if (!mirrorUrl) throw new Error('Set MIRROR_URL');
 
-// 页面侧助手（注入后所有 evaluate 回调只用 window.__q/__rep/__click/__setv）
-const HELPERS = `window.__q = (s) => document.querySelector('#mirrorHost').shadowRoot.querySelector(s);
-window.__qa = (s) => [...document.querySelector('#mirrorHost').shadowRoot.querySelectorAll(s)];
-window.__rep = () => { const sr = document.querySelector('#mirrorHost').shadowRoot; for (const id of ['report','state','geo','keys','log']) { const el = sr.querySelector('#' + id); if (el) return el.textContent; } return ''; };
+// 页面侧助手（注入后所有 evaluate 回调只用 window.__q/__rep/__click/__setv）；助手与下面的求值都留在入口页，镜像文档从 #mirrorFrame 取
+const HELPERS = `window.__q = (s) => document.getElementById('mirrorFrame').contentDocument.querySelector(s);
+window.__qa = (s) => [...document.getElementById('mirrorFrame').contentDocument.querySelectorAll(s)];
+window.__rep = () => { const sr = document.getElementById('mirrorFrame').contentDocument; for (const id of ['report','state','geo','keys','log']) { const el = sr.querySelector('#' + id); if (el) return el.textContent; } return ''; };
 window.__setv = (s, v) => { const el = window.__q(s); if (!el) return false; const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype; const d = Object.getOwnPropertyDescriptor(proto, 'value'); d.set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true, composed: true })); el.dispatchEvent(new Event('change', { bubbles: true, composed: true })); return true; };
 window.__click = (s, dx, dy) => { const el = window.__q(s); if (!el) return false; const r = el.getBoundingClientRect(); const o = { bubbles: true, composed: true, cancelable: true, button: 0, isPrimary: true, pointerId: 7, clientX: r.left + (dx === undefined ? r.width / 2 : dx), clientY: r.top + (dy === undefined ? r.height / 2 : dy) }; el.dispatchEvent(new PointerEvent('pointerdown', o)); el.dispatchEvent(new PointerEvent('pointerup', o)); return true; };`;
 
@@ -46,7 +47,7 @@ async function main() {
     const t0 = Date.now();
     await page.goto(mirrorUrl, { waitUntil: 'domcontentloaded', timeout: 40000 });
     await page.waitForFunction(() => {
-      const b = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot && document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+      const b = document.getElementById('mirrorFrame').contentDocument.querySelector('body');
       return !!(b && b.innerHTML.length > 100);
     }, { timeout: 30000 }).catch(() => {});
     await page.evaluate(HELPERS);
@@ -120,7 +121,7 @@ async function main() {
       // 程序化选区镜像：源站 addRange → 客户端高亮层落在 #para 附近
       await page.evaluate(() => window.__click('#selbtn'));
       out.checks.selection = await page.waitForFunction(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const layer = sr.querySelector('[data-xy-sel]');
         if (!layer || !layer.children.length) return false;
         const para = sr.querySelector('#para');
@@ -228,7 +229,7 @@ async function main() {
       });
       out.checks.canvas2d_report = await waitRep('c2d-drawn', 8000);
       out.checks.canvas2d_node = await page.evaluate(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         return !!(sr.querySelector('[data-xy-canvas-stream]') || sr.querySelector('[data-xy-canvas]'));
       });
       out.checks.webgl_node = await page.evaluate(() => window.__qa('[data-xy-canvas-stream], [data-xy-canvas]').length >= 2);
@@ -283,7 +284,7 @@ async function main() {
       // HTML5 拖拽：镜像上合成 dragstart → dragover(dz) → drop(dz)，载荷 ITEM-A
       // 应在源站被读取并回显（drop:ITEM-A + 放置区文案）
       const dnd = await page.evaluate(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const item = sr.querySelector('#item');
         const dz = sr.querySelector('#dz');
         if (!item || !dz) return false;
@@ -314,7 +315,7 @@ async function main() {
       // 程序化焦点：源站 focus() → 镜像光标跟随（focus-sync）
       await page.evaluate(() => window.__click('#fbtn'));
       out.checks.focus_sync = await page.waitForFunction(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const ae = sr.activeElement;
         return !!(ae && (ae.id === 't1'));
       }, { timeout: 8000 }).then(() => true).catch(() => false);
@@ -372,7 +373,7 @@ async function main() {
         await p2.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1 });
         await p2.goto(mirrorUrl.replace(/\/$/, '') + '/gen-layout.html', { waitUntil: 'domcontentloaded', timeout: 30000 });
         out.checks.deeplink_content = await p2.waitForFunction(() => {
-          const sr = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot;
+          const sr = true && document.getElementById('mirrorFrame').contentDocument;
           return !!(sr && sr.querySelector('#scroller'));
         }, { timeout: 25000 }).then(() => true).catch(() => false);
         out.checks.deeplink_url = await p2.evaluate(() => /gen-layout\.html$/.test((document.getElementById('navUrl') || {}).value || ''));
@@ -390,13 +391,13 @@ async function main() {
         const t = Date.now();
         await pv.goto(mirrorUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
         await pv.waitForFunction(() => {
-          const sr = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot;
+          const sr = true && document.getElementById('mirrorFrame').contentDocument;
           return sr && sr.querySelector('#target');
         }, { timeout: 30000, polling: 80 });
         const tti = Date.now() - t;
         const info = await pv.evaluate(() => ({
           warm: !!window.__xyWarmMeta,
-          nodes: document.querySelector('#mirrorHost').shadowRoot.querySelectorAll('*').length,
+          nodes: document.getElementById('mirrorFrame').contentDocument.querySelectorAll('*').length,
         }));
         await ctx.close();
         return Object.assign({ tti }, info);
@@ -479,20 +480,20 @@ async function main() {
 
     if (CASE === 'xiframe') {
       await page.waitForFunction(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         return sr && (sr.querySelector('iframe[srcdoc]') || sr.querySelector('[data-xy-iframe-blocked]'));
       }, { timeout: 25000 });
       await settle(2500);
       // 断言 1：不是占位块，而是同源化 srcdoc
       out.checks.xframe_srcdoc = await page.evaluate(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const f = sr.querySelector('iframe[srcdoc]');
         return !!(f && f.getAttribute('srcdoc').includes('/m/x/') && !sr.querySelector('[data-xy-iframe-blocked]'));
       });
       // 断言 2：嵌入内容渲染（徽标文本 + 经 /m/x 的图片真实加载）——
       // 镜像 iframe 在 shadow root 内，从影子树取（document 查询不穿影子边界）
       out.checks.xframe_content = await page.evaluate(async () => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const frames = [...sr.querySelectorAll('iframe')];
         const fr = frames.map(f => f.contentDocument).find(d => d && d.querySelector && d.querySelector('.badge'));
         if (!fr) return false;
@@ -504,25 +505,25 @@ async function main() {
       });
       // 断言 3：脚本被剥离（STAT 不得是 ran-script）
       out.checks.xframe_noscript = await page.evaluate(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const fr = [...sr.querySelectorAll('iframe')].map(f => f.contentDocument).find(d => d && d.querySelector && d.querySelector('#xstat'));
         return fr ? fr.querySelector('#xstat').textContent === 'STAT:loading' : false;
       });
       // 断言 4（v0.26 动态刷新通道）：服务端周期重抓 tick.html（每 5s 换版本），
       // 变化时推宿主 outer 补丁 → 镜像 srcdoc 内 TICK 版本号变化
       const tick1 = await page.evaluate(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const fr = [...sr.querySelectorAll('iframe')].map(f => f.contentDocument).find(d => d && d.querySelector && d.querySelector('#tick'));
         return fr ? fr.querySelector('#tick').textContent : null;
       });
       out.xframe_tick1 = tick1;
       out.checks.xframe_dynamic = await page.waitForFunction((t0) => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const fr = [...sr.querySelectorAll('iframe')].map(f => f.contentDocument).find(d => d && d.querySelector && d.querySelector('#tick'));
         return fr && fr.querySelector('#tick').textContent !== t0;
       }, { timeout: 30000, polling: 500 }, tick1).then(() => true).catch(() => false);
       out.xframe_debug = await page.evaluate(() => {
-        const sr = document.querySelector('#mirrorHost').shadowRoot;
+        const sr = document.getElementById('mirrorFrame').contentDocument;
         const f = sr.querySelector('iframe[srcdoc]');
         return { srcdocHead: f ? f.getAttribute('srcdoc').slice(0, 120) : null };
       });
@@ -607,7 +608,7 @@ async function main() {
       await settle(2000);
       // 用户激活语义：真实（trusted）点击镜像的播放按钮 → 客户端页面获得用户
       // 激活 → 随后 dom-props.media 的 play()（不静音）被自动播放策略放行
-      await page.click('#mirrorHost >>> #play').catch(async () => { await page.evaluate(() => window.__click('#play')); });
+      await mirrorDoc.click(page, '#play').catch(async () => { await page.evaluate(() => window.__click('#play')); });
       out.checks.audio_playing = await page.waitForFunction(() => {
         const a = window.__q('#a1');
         return a && !a.paused;

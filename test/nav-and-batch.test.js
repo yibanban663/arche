@@ -17,6 +17,7 @@ test('v0.119: structural patches are throttled, not held back by a fixed merge w
 
 test('v0.119: an anchor navigation takes no full snapshot and holds no patches', () => {
   assert.ok(src.includes("const hashOnly = navUrl.split('#')[0] === lastMainFrameUrl.split('#')[0];"), 'hash-only navigation is recognised');
-  assert.ok(/if \(hashOnly && await settleWithin\([\s\S]{0,220}return;\s*await page\.evaluate\(sessHelpers\)/.test(src),
+  // v0.165 起“只是锚点导航”还要看文档身份（同一个地址重新加载时地址也不变，见 same-url-reload.test.js）；捷径本身不变
+  assert.ok(/const anchorOnly = hashOnly[\s\S]{0,420}if \(anchorOnly\) return;\s*await page\.evaluate\(sessHelpers\)/.test(src),
     'a same-document hash navigation returns before the rebuild; anything else still re-injects the helpers and rebuilds');
 });

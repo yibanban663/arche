@@ -5,12 +5,15 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const puppeteer = require('puppeteer');
 const { api, persisted, button } = require('./verify-vikunja.cjs');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const output = process.env.EVIDENCE_DIR;
-const field = '#mirrorHost >>> textarea[placeholder="Add a task…"]';
+const field = 'textarea[placeholder="Add a task…"]';
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function online(page) {
-  await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden, { timeout: 30000 });
+  // 在线 = 提示条藏着，并且镜像可以操作。这条线的入口页断线重连后的 1.5 秒内不显示提示条（一两秒内自愈的断线，访客无感）：
+  // 只看提示条，会在恢复用的整页快照到达之前就往下走，而快照到达之前镜像是 inert 的（点不了、打不了字）
+  await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden && !document.querySelector('#mirrorScroll').inert, { timeout: 30000 });
 }
 async function barrier(page) {
   await page.evaluate(() => new Promise((resolve, reject) => {
@@ -65,7 +68,7 @@ async function tab(browser, mode) {
   });
   await page.goto(process.env.MIRROR_URL, { waitUntil: 'networkidle0', timeout: 30000 });
   await online(page);
-  await page.waitForSelector('#mirrorHost >>> #username', { timeout: 30000 });
+  await mirrorDoc.waitForSelector(page, '#username', { timeout: 30000 });
   if (mode === 'frame') {
     await page.$eval('[data-m="frame"]', e => e.click());
     await page.waitForFunction(() => document.querySelector('#mMode').textContent === 'frame');
@@ -73,16 +76,17 @@ async function tab(browser, mode) {
   return { context, page };
 }
 async function login(page, username, password, project) {
-  await page.type('#mirrorHost >>> #username', username, { delay: 10 });
-  await page.type('#mirrorHost >>> #password', password, { delay: 10 });
+  await mirrorDoc.type(page, '#username', username, { delay: 10 });
+  await mirrorDoc.type(page, '#password', password, { delay: 10 });
   await button(page, true, 'Login');
-  await page.waitForSelector(field, { timeout: 30000 });
-  const href = '/m/projects/' + project.id;
-  await page.waitForSelector('#mirrorHost >>> a[href="' + href + '"]', { timeout: 20000 });
-  await page.locator('#mirrorHost >>> a[href="' + href + '"]').setTimeout(20000).click();
-  await page.waitForSelector('#mirrorHost >>> a[href^="' + href + '/"]', { timeout: 20000 });
+  await mirrorDoc.waitForSelector(page, field, { timeout: 30000 });
+  // 镜像里的链接就是源站自己的路径，不带前缀（同 verify-vikunja.cjs）
+  const href = '/projects/' + project.id;
+  await mirrorDoc.waitForSelector(page, 'a[href="' + href + '"]', { timeout: 20000 });
+  await mirrorDoc.locator(page, 'a[href="' + href + '"]').setTimeout(20000).click();
+  await mirrorDoc.waitForSelector(page, 'a[href^="' + href + '/"]', { timeout: 20000 });
 }
-async function value(page) { return page.$eval(field, e => e.value); }
+async function value(page) { return mirrorDoc.$eval(page, field, e => e.value); }
 async function release(tab) {
   await tab.page.evaluate(() => {
     window.__blockReconnect = true;
@@ -105,7 +109,7 @@ async function run(browser, mode) {
     await login(page, username, password, project);
     step = 'login-route-draft';
     const title = 'Recovered ' + mode + ' ' + crypto.randomBytes(4).toString('hex');
-    await page.type(field, title, { delay: 15 });
+    await mirrorDoc.type(page, field, title, { delay: 15 });
     // 输入流+快照链排空：frame（像素直出）模式字符逐键走 key 消息（23 条 × 15ms），
     // 断线恢复走快照重放——重放内容 = 最后一次快照时刻的源站状态。type 后立即
     // reconnect 时快照重拍兜底链（+600/+1500ms）未消化，恢复即文本截尾
@@ -118,12 +122,12 @@ async function run(browser, mode) {
 
     step = 'committed-without-ui-confirmation';
     await page.evaluate(() => { window.__holdUpdates = true; });
-    await page.click(field);
+    await mirrorDoc.click(page, field);
     await page.keyboard.press('Enter');
     const created = await persisted('/projects/' + project.id + '/tasks', token, tasks => tasks.find(t => t.title === title));
-    assert.equal(await page.evaluate(title => [...document.querySelector('#mirrorHost').shadowRoot.querySelectorAll('a,span')].some(e => e.textContent.trim() === title), title), false);
+    assert.equal(await mirrorDoc.evaluate(page, title => [...document.querySelectorAll('a,span')].some(e => e.textContent.trim() === title), title), false);
     await reconnect(page);
-    await page.waitForFunction(title => [...document.querySelector('#mirrorHost').shadowRoot.querySelectorAll('a,span')].some(e => e.textContent.trim() === title), { timeout: 20000 }, title);
+    await mirrorDoc.waitForFunction(page, title => [...document.querySelectorAll('a,span')].some(e => e.textContent.trim() === title), { timeout: 20000 }, title);
     assert.equal(await value(page), '', 'authoritative snapshot must clear a submitted draft');
     const tasks = await api('/projects/' + project.id + '/tasks', 'GET', null, token);
     assert.equal(tasks.filter(t => t.title === title).length, 1, 'never replay the submission');
@@ -134,8 +138,8 @@ async function run(browser, mode) {
     // A new tab starts at login, even while another tab has logged into the same source.
     assert.ok(await page.evaluate(() => window.__sessionProof) !== await second.page.evaluate(() => window.__sessionProof), 'independent tabs must use different sessions');
     await login(second.page, username, password, project);
-    await page.type(field, 'Draft A');
-    await second.page.type(field, 'Draft B');
+    await mirrorDoc.type(page, field, 'Draft A');
+    await mirrorDoc.type(second.page, field, 'Draft B');
     // 同上：frame 模式逐键 key 流 + 快照重拍链消化后再断线（本轮 CI 暴露的
     // 同族竞态：Persisted state not observed）
     await new Promise((r) => setTimeout(r, 2000));
@@ -144,7 +148,7 @@ async function run(browser, mode) {
     assert.equal(await value(page), 'Draft A');
     assert.equal(await value(second.page), 'Draft B');
     await release(first); tabs.shift();
-    await second.page.click(field);
+    await mirrorDoc.click(second.page, field);
     await second.page.keyboard.press('Enter');
     await persisted('/projects/' + project.id + '/tasks', token, tasks => tasks.find(t => t.title === 'Draft B'));
     result.steps.push({ name: step, pass: true });
@@ -163,7 +167,7 @@ async function run(browser, mode) {
     assert.ok(await second.page.evaluate(() => window.__sessionProof) === oldProof, 'expired sessions must not silently become new ones');
     await second.page.click('#newSession');
     await online(second.page);
-    await second.page.waitForSelector('#mirrorHost >>> #username', { timeout: 30000 });
+    await mirrorDoc.waitForSelector(second.page, '#username', { timeout: 30000 });
     assert.ok(await second.page.evaluate(() => window.__sessionProof) !== oldProof, 'manual restart must create a new session');
     result.steps.push({ name: step, pass: true });
     if (output) await second.page.screenshot({ path: path.join(output, mode + '-restarted.png'), waitForFonts: false });
@@ -171,10 +175,9 @@ async function run(browser, mode) {
   } catch (error) {
     result.steps.push({ name: step, pass: false, error: error.message });
     try {
-      result.dump = await tabs.at(-1).page.evaluate(() => {
-        const root = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot;
-        if (!root) return 'no mirror root';
-        const ta = root.querySelector('textarea');
+      if (!tabs.length) result.dump = 'no tab';
+      else result.dump = await mirrorDoc.evaluate(tabs.at(-1).page, () => {
+        const ta = document.querySelector('textarea');
         if (!ta) return 'no textarea';
         return {
           value: ta.value,

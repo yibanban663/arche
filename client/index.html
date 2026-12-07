@@ -219,9 +219,11 @@
     // v0.51 无感：prod 首连延迟 1.5s 才显示提示——秒连场景客户全程不见
     // "正在连接/恢复会话"字样
     const show = () => { m('connectionNotice').hidden = online && !softNote; m('connectionText').textContent = online ? softNote : (text || ''); };
-    if (!online && document.body.classList.contains('prod')) {
+    if (!online && document.body.classList.contains('prod') && retryAllowed) {
       // v0.106 断线重连同样先藏 1.5s：网络抖动、电脑唤醒这类一两秒内自愈的断线不再闪出
       // "连接已断开"（1.5s 内恢复则全程无感）；超过 1.5s 仍提示（HTML 初始无 hidden 属性）
+      // v0.173 只对还会自动重连的断线这样藏：会话过期后要点"重新开始"（按钮就在这条提示里）、被其他标签页
+      // 接管、已撤销——这些状态不会再自己好，提示条连同按钮一起藏 1.5s，访客干等着看不见
       m('connectionNotice').hidden = true;
       noticeTimer = setTimeout(show, 1500);
     } else {
@@ -935,6 +937,23 @@
   // v0.164 服务端为“HTML 字符串装不下的层级”换的临时标签（<a> 里再套 <a>、<p> 里装着块级元素、<li> 里套 <li> 等，
   // 见 page-helpers 的 xyNestRename）在解析完之后换回来：用 DOM 接口建元素、把子节点搬进去，嵌套的结构原样保留。
   // 只在字符串里确实有临时标签时才走一遍；影子树里的也要走到
+  // v0.167 声明式影子模板的宿主记号（data-xy-sroot=<mode>）：解析（setHTMLUnsafe）时模板被消费成影子根，之后从节点上
+  // 就看不出它是宿主——open 的还有 element.shadowRoot 可查，closed 的查不出来。补丁路径的原地合并（v0.94）据此认出宿主、
+  // 改为整体替换：此前 closed 组件的宿主被当成“同标签普通元素”原地合并，新解析出来的影子根被丢掉、旧的留在原地，
+  // 组件内部怎么变镜像都不动（通用性基准 cshadow：注入后建的组件不显示、点击切换后颜色不变）
+  const SHADOW_MARK = 'data-xy-sroot';
+  const markShadowHosts = (root) => {
+    try {
+      for (const el of root.querySelectorAll('template')) {
+        if (el.hasAttribute('shadowrootmode')) {
+          const host = el.parentElement;
+          if (host && !host.hasAttribute(SHADOW_MARK)) host.setAttribute(SHADOW_MARK, el.getAttribute('shadowrootmode') || '');
+        }
+        if (el.content) markShadowHosts(el.content);
+      }
+    } catch (e) {}
+  };
+  const isShadowHost = (el) => !!(el && el.nodeType === 1 && (el.shadowRoot || el.hasAttribute(SHADOW_MARK) || el.querySelector('template[shadowrootmode]')));
   const xyUnnest = (root, html) => {
     if (!root || String(html == null ? '' : html).indexOf('xy-nest-') < 0) return;
     const walk = (r) => {
@@ -964,6 +983,7 @@
         }
       };
       scrub(pre.content);
+      markShadowHosts(pre.content); // v0.167
       return pre.innerHTML;
     } catch (e) { return str; }
   };
@@ -1226,6 +1246,19 @@ function ensureMirrorDoc() {
   } catch (eD) {}
   if (!doc || !doc.documentElement || !doc.head || !doc.body) return null;
   mirrorRoot = doc;
+  // v0.171 镜像文档不做滚动锚定：*{overflow-anchor:none}（这个属性不继承，滚动容器只看自己身上的值——只在 html 上设，
+  // 里面的容器照样锚定）。
+  // 直接打开时只有源站页面自己锚定一次，位置由 scroll-sync 带过来；镜像文档拿到补丁后再锚定一次是镜像多出来的——
+  // 它把自己的调整当成访客的滚动报回源站，源站再动、再发补丁，两边互相放大（虚拟列表基准：访客滚到第 47 行，
+  // 源站页面跑到第 1490 行还在跑）。规则放在镜像文档的一张构造样式表里：不进 DOM，整页重建也在
+  try {
+    const w = doc.defaultView;
+    if (w && w.CSSStyleSheet) {
+      if (!doc.__xyAnchorSheet) { try { const sh = new w.CSSStyleSheet(); sh.replaceSync('*{overflow-anchor:none}'); doc.__xyAnchorSheet = sh; } catch (e) {} }
+      const adopted = doc.adoptedStyleSheets;
+      if (doc.__xyAnchorSheet && !(adopted && adopted.includes(doc.__xyAnchorSheet))) doc.adoptedStyleSheets = [...(adopted || []), doc.__xyAnchorSheet];
+    }
+  } catch (e) {}
   return doc;
 }
 // v0.137 页面滚动器：镜像文档在内嵌 iframe 里时，页面滚动发生在文档自己的滚动器上，外层 #mirrorScroll 的
@@ -2135,7 +2168,8 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docSty
     morphAttrs(a, b);
     if (a.hasAttribute('data-xy-lsrc')) lazyObserve(a); // v0.161 合并后地址换了（重新收起来）的图片：重新交给观察器，没有节点增删、观察器自己看不到
     // 影子/模板结构变化不可原地合并：交给上层整体替换
-    if (a.shadowRoot || b.querySelector('template[shadowrootmode]')) return false;
+    // v0.167 closed 宿主也算：旧的有没有影子根查不出来、新的声明式模板解析时已被消费，靠解析时打的记号认（isShadowHost）
+    if (isShadowHost(a) || isShadowHost(b)) return false;
     const ac = [...a.childNodes], bc = [...b.childNodes];
     if (morphSeq(ac) === morphSeq(bc)) {
       for (let i = 0; i < ac.length; i++) if (!morphNode(ac[i], bc[i])) { unregisterSubtree(ac[i]); ac[i].replaceWith(bc[i]); registerSubtree(bc[i]); }
@@ -2172,8 +2206,13 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docSty
       for (const n of bc) {
         const id = n.nodeType === 1 ? n.getAttribute('data-xy-id') : null;
         const old = id ? oldById.get(id) : null;
-        if (old) { morphNode(old, n); keep.add(old); el.appendChild(old); }
-        else { el.appendChild(n); registerSubtree(n); }
+        // v0.167 合并被拒的（影子宿主等）用新节点顶替——此前不看返回值，被拒的宿主也被留下、新解析的影子根被丢弃
+        if (old && morphNode(old, n) === true) { keep.add(old); el.appendChild(old); }
+        else {
+          if (old) { unregisterSubtree(old); old.remove(); }
+          el.appendChild(n); // 与上面同样接到末尾：这一轮按新顺序逐个重排
+          registerSubtree(n);
+        }
       }
       for (const n of ac) if (!keep.has(n) && n.parentNode === el) { unregisterSubtree(n); n.remove(); }
       return;
@@ -2504,9 +2543,9 @@ el.style.color = 'transparent'; el.style.textShadow = 'none';
           const next = nodes[0];
           if (!next || nodes.length !== 1) throw new Error('outer parse');
           // v0.94: 同标签 → 原地 morph（元素身份保留，过渡可播）；异标签/影子模板 → 替换
-          if (next.nodeType === 1 && el.nodeType === 1 && next.tagName === el.tagName && !el.shadowRoot && !next.querySelector('template[shadowrootmode]')) {
-            morphNode(el, next);
-          } else {
+          // v0.167 合并拒绝的（closed 影子宿主等，见 isShadowHost）同样替换：替换进来的节点带着新解析出的影子根
+          if (next.nodeType === 1 && el.nodeType === 1 && next.tagName === el.tagName && morphNode(el, next) !== false) { /* 已原地合并 */ }
+          else {
             unregisterSubtree(el);
             el.replaceWith(next);
             registerSubtree(next);

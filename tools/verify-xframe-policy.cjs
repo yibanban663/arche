@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 const { createMirror } = require('..');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function listen(server) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   return 'http://127.0.0.1:' + server.address().port;
@@ -52,8 +53,8 @@ async function stop(server) {
         cdp.on('Network.webSocketFrameReceived', ({ response }) => { if (response.opcode === 1) wire.push(response.payloadData); });
         await page.goto(url);
         if (allowed) {
-          await page.waitForFunction(() => document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('iframe')?.srcdoc.includes('VISIBLE_FRAME'), { timeout: 30000 });
-          const srcdoc = await page.evaluate(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('iframe').srcdoc);
+          await mirrorDoc.waitForFunction(page, () => document.querySelector('iframe')?.srcdoc.includes('VISIBLE_FRAME'), { timeout: 30000 });
+          const srcdoc = await mirrorDoc.evaluate(page, () => document.querySelector('iframe').srcdoc);
           for (const value of ['PRIVATE_HIDDEN', 'PRIVATE_PASSWORD', 'PRIVATE_FILE', 'PRIVATE_EMAIL', 'PRIVATE_TEXTAREA',
             'PRIVATE_ATTRIBUTE', 'PRIVATE_TEMPLATE', 'PRIVATE_SCRIPT']) {
             assert.ok(!srcdoc.includes(value), 'srcdoc leaks ' + value);
@@ -62,7 +63,7 @@ async function stop(server) {
           assert.ok(srcdoc.includes('*****'));
           assert.ok(nodeFetches > 0);
         } else {
-          await page.waitForSelector('#mirrorHost >>> [data-xy-iframe-blocked]', { timeout: 30000 });
+          await mirrorDoc.waitForSelector(page, '[data-xy-iframe-blocked]', { timeout: 30000 });
           assert.equal(nodeFetches, 0, 'default policy made a Node-side cross-origin request');
           assert.ok(!wire.join('\n').includes('VISIBLE_FRAME'));
         }

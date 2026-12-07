@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 const { createMirror } = require('..');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function listen(server) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   return 'http://127.0.0.1:' + server.address().port;
@@ -55,19 +56,19 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
         await cdp.send('Network.enable');
         cdp.on('Network.webSocketFrameReceived', ({ response }) => { if (response.opcode === 1) wire.push(response.payloadData); });
         await page.goto(url);
-        await page.waitForFunction(() => document.querySelector('#mirrorHost')?.shadowRoot?.textContent.includes('ALLOWED_PAGE'), { timeout: 30000 });
+        await mirrorDoc.waitForFunction(page, () => document.body?.textContent.includes('ALLOWED_PAGE'), { timeout: 30000 });
         if (allowed) {
           // Positive control: the same page reaches an allowed origin, so zero hits below is meaningful.
           for (let i = 0; i < 50 && !hits.length; i++) await sleep(100);
           assert.ok(hits.includes('/pixel.png') && hits.includes('/xhr'), 'allowed origin unreachable: ' + hits.join(','));
         } else {
           for (const id of ['#pop', '#blank', '#sub', '#out']) {
-            await page.click('#mirrorHost >>> ' + id);
+            await mirrorDoc.click(page, '' + id);
             await sleep(1500);
           }
           assert.deepEqual(hits, [], 'server browser reached a non-allowlisted origin: ' + hits.join(','));
           assert.ok(wire.some(text => text.includes('NAVIGATION_BLOCKED')), 'blocked navigation was not reported');
-          assert.ok(await page.evaluate(() => document.querySelector('#mirrorHost').shadowRoot.textContent.includes('ALLOWED_PAGE')));
+          assert.ok(await mirrorDoc.evaluate(page, () => document.body.textContent.includes('ALLOWED_PAGE')));
         }
         results.push({ allowed, pass: true, hits: [...hits] });
       } finally { await context.close(); await mirror.close(); await stop(host); }

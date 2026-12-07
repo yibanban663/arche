@@ -8,6 +8,7 @@ const { once } = require('node:events');
 const { WebSocket } = require('ws');
 const puppeteer = require('puppeteer');
 const probe = require('./profile-client.cjs');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const mode = process.env.CAPACITY_MODE || 'dom';
 const count = Number(process.env.CAPACITY_SESSIONS || 1);
 assert.ok(['dom', 'frame'].includes(mode) && [1, 3, 6].includes(count));
@@ -88,11 +89,11 @@ const source = http.createServer(async (req, res) => {
       const start = performance.now();
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
       await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden
-        && document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('#source-id')?.textContent, { timeout: 30000, polling: 20 });
+        && document.getElementById('mirrorFrame').contentDocument.querySelector('#source-id')?.textContent, { timeout: 30000, polling: 20 });
       report.cold.push({ user, ms: performance.now() - start });
       assert.equal(await page.evaluate(() => document.visibilityState), 'visible');
-      await page.click('#mirrorHost >>> #command');
-      await page.type('#mirrorHost >>> #command', 'capacity');
+      await mirrorDoc.click(page, '#command');
+      await mirrorDoc.type(page, '#command', 'capacity');
       await page.evaluate(() => new Promise(resolve => {
         const socket = window.__capacitySocket;
         const listener = event => {
@@ -124,7 +125,7 @@ const source = http.createServer(async (req, res) => {
     report.measuredDurationMs = performance.now() - measuredStart;
     report.bytes = await Promise.all(pages.map(page => page.evaluate(() => window.__capacityBytes)));
     report.sourceIds = await Promise.all(pages.map(page => page.evaluate(() =>
-      document.querySelector('#mirrorHost').shadowRoot.querySelector('#source-id').textContent)));
+      document.getElementById('mirrorFrame').contentDocument.querySelector('#source-id').textContent)));
     await until(() => report.events.length === count * 23, 'all independent source receipts');
     assert.equal(new Set(report.sourceIds).size, count);
     for (const session of report.sourceIds) {

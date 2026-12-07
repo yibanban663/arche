@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function main() {
   const url = process.env.MIRROR_URL;
   if (!url) throw new Error('Set MIRROR_URL to a mirror of test/fixtures/enhance.html');
@@ -25,12 +26,12 @@ async function main() {
     const page = await browser.newPage();
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.bringToFront();
-    const bg = () => page.evaluate(() => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    const bg = () => mirrorDoc.evaluate(page, () => {
+      const b = document.querySelector('body');
       return getComputedStyle(b.querySelector('#target')).backgroundColor;
     });
-    await page.waitForFunction(() => {
-      const b = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const b = document.querySelector('body');
       return b && b.querySelector('#target') && b.querySelector('#q');
     }, { timeout: 20000 });
     const bg1 = await bg();
@@ -39,7 +40,7 @@ async function main() {
     results.steps.push('adopted-collected');
 
     // 掩码（非聚焦态读镜像 value 属性）
-    const masked = await page.evaluate(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #q').value);
+    const masked = await mirrorDoc.evaluate(page, () => document.querySelector('body #q').value);
     results.maskedValue = masked;
     if (masked !== '*'.repeat(12)) throw new Error('mask mismatch: ' + JSON.stringify(masked));
     results.steps.push('mask-value');

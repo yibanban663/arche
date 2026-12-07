@@ -9,6 +9,7 @@ const { once } = require('node:events');
 const puppeteer = require('puppeteer');
 const sharp = require('sharp');
 const { createMirror } = require('..');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const output = process.env.EVIDENCE_DIR;
 assert.ok(output); fs.mkdirSync(output, { recursive: true });
 const report = { suppressed: 0, forwarded: 0, events: [], passed: false };
@@ -62,11 +63,10 @@ const source = http.createServer(async (req, res) => {
     // v0.74：v0.50 起客户无感启动（prod/embedded 预置 body.prod + 首连提示延迟
     // 1.5s）——#connectionNotice 在启动期即 hidden，仅等 hidden 会过早放行
     //（镜像未建成就点击 #command）。就绪屏障改为 hidden 且镜像含 fixture 输入
-    await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden
-      && !!(document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot
-        && document.querySelector('#mirrorHost').shadowRoot.querySelector('#command')), { timeout: 30000 });
-    await page.click('#mirrorHost >>> #command'); await page.type('#mirrorHost >>> #command', 'probe');
-    report.initialPixel = await page.evaluate(() => [...document.querySelector('#mirrorHost').shadowRoot
+    await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden // 提示条与镜像文档都在入口页里取
+      && !!document.getElementById('mirrorFrame').contentDocument.querySelector('#command'), { timeout: 30000 });
+    await mirrorDoc.click(page, '#command'); await mirrorDoc.type(page, '#command', 'probe');
+    report.initialPixel = await mirrorDoc.evaluate(page, () => [...document
       .querySelector('canvas.xy-tiles').getContext('2d').getImageData(1260, 20, 1, 1).data]);
     assert.deepEqual(report.initialPixel, [24, 139, 67, 255]);
     await page.evaluate(() => window.__profileArm('Measured task 00', 0, false));
@@ -75,10 +75,10 @@ const source = http.createServer(async (req, res) => {
       await page.waitForFunction(() => window.__profileRead().paintOpportunityMs !== null, { timeout: 5000, polling: 20 });
       report.passed = true;
     } finally {
-      report.client = await page.evaluate(() => ({ probe: window.__profileRead(),
-        text: document.querySelector('#mirrorHost').shadowRoot.querySelector('#result').textContent,
-        pixels: [...document.querySelector('#mirrorHost').shadowRoot.querySelectorAll('canvas.xy-tiles')].map(canvas =>
-          [...canvas.getContext('2d').getImageData(1260, 20, 1, 1).data]) }));
+      report.client = await page.evaluate(() => { const mdoc = document.getElementById('mirrorFrame').contentDocument; return ({ probe: window.__profileRead(), // 性能探针挂在入口页上
+        text: mdoc.querySelector('#result').textContent,
+        pixels: [...mdoc.querySelectorAll('canvas.xy-tiles')].map(canvas =>
+          [...canvas.getContext('2d').getImageData(1260, 20, 1, 1).data]) }); });
       await page.screenshot({ path: path.join(output, 'frame-baseline.png') });
     }
     assert.equal(report.events.length, 1); assert.ok(report.forwarded > 0);

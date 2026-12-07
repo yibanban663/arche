@@ -1197,6 +1197,8 @@ const wsRateLimiter = new Map(); // v0.40 F1：每 IP 会话创建滑窗（ip→
 // 切面板回来都"会话过期+重登+整页重绘"——resume 机制形同虚设
 // v0.107 断线后默认不按时间回收：访客没关页面（休眠、断网、切网络、标签页被浏览器回收后重开）
 // 回来凭令牌仍接回原会话。保留中的会话计入 MAX_SESSIONS，满了由 claim() 先淘汰最久未连的
+// v0.172 没有单独配置 graceMs / XY_GRACE_MS 时，这里的值就是 sessionGraceMs（文档一直这么写）；
+// 只传 sessionGraceMs 的宿主此前设了不生效（会话表一直是 0）。要不限时得明说：graceMs: 0 / XY_GRACE_MS=0
 const GRACE_MS = config.graceMs; // v0.110 改为引擎配置项（XY_GRACE_MS / 容量覆盖文件）
 const sessionStore = new SessionStore({ limit: MAX_SESSIONS, graceMs: GRACE_MS });
 // v0.110 同时开着的页面数上限。每个在线页面是一个 Chromium 渲染进程（业务系统实测 80~100MB/页），
@@ -1646,7 +1648,11 @@ async function runSession(ws, req, lifecycle) {
     // 需要真画面的操作做完之后调用：250ms 内没有下一张就关掉绘制（连着截图/帧流的页面不来回切换）
     const armPaintRestore = () => {
       if (!NO_PAINT || mode !== 'dom') return;
-      if (paintRestoreT) timers.clearTimeout(paintRestoreT);
+      if (paintRestoreT) { timers.clearTimeout(paintRestoreT); paintRestoreT = null; }
+      // v0.170 帧流开着的时候不关：帧流要的就是真画面——页面一不画，帧流一帧也来不了。此前常规通道给页面上别的画布
+      // 每拍一张截图，250ms 后就把绘制关回去，动画画布从此只在别的画布被重拍的那一小段里有帧（引擎仓库通用性基准
+      // canvas：动画位 4 秒 3 次）。停流时 scStop 会把这一次重新排上
+      if (paintStreamOn) return;
       paintRestoreT = timers.setTimeout(() => { paintRestoreT = null; if (!dead && page && mode === 'dom') setNoPaint(true); }, 250);
     };
     const captureShot = async (params) => {
@@ -2451,7 +2457,8 @@ async function runSession(ws, req, lifecycle) {
             try {
               await cdp.send('Page.stopScreencast').catch(() => {});
               // v0.142 startDomMirror 不再抛错，改为返回是否拍成；模式切换没拍成照旧告诉访客（下面 catch 里发）
-              if (next === 'dl') startDlMirror(); else if (!(await startDomMirror())) throw new Error('全量快照未完成');
+              // v0.166 等推迟的那次拍完（见 deferFull）：此前落在防抖窗就按“没拍成”报错，服务端却已经切了模式
+              if (next === 'dl') startDlMirror(); else if (!(await startDomMirror(true))) throw new Error('全量快照未完成');
               sendJson({ type: 'mode', mode });
             } catch (e) {
               sendJson({ type: 'error', msg: `模式 ${next} 启动失败: ${e.message}` });
@@ -2942,7 +2949,7 @@ async function runSession(ws, req, lifecycle) {
       sendJson({ type: 'location', url: mirrorSafeUrl(page.url(), true) }, socket);
       if (!joining) {
         structBuf.clear(); lastPatchSent.clear();
-        clearTimeout(fullDebounceT); fullDebounceT = null; lastFullDoneAt = 0;
+        cancelFull(); lastFullDoneAt = 0;
         if (typeof headChurnT === 'number' || headChurnT) { clearTimeout(headChurnT); headChurnT = null; }
         lastHeadSig = null;
       }
@@ -2994,7 +3001,35 @@ async function runSession(ws, req, lifecycle) {
     new Promise((_, rej) => setTimeout(() => rej(new Error('timeout:' + (tag2 || 'op'))), ms)),
   ]);
   let lastFullDoneAt = 0, fullDebounceT = null, pendingFull = false;
+  let fullDeferred = null; // v0.166 被推迟的那次全量快照：{ promise, done }，见 deferFull
   let lastFullFailAt = 0; // v0.142 上一次全量快照没拍成的时刻（0=上一拍成功）
+  // v0.166 排定一次推迟的全量快照，返回“排定的这次拍完”的 promise（拍成为 true，没拍成为 false）。
+  // 此前三处各自起定时器、立刻返回：推迟的这一次没有结果可给，而 v0.142 起“拍没拍成”靠返回值判断——
+  // 落进防抖窗（上一张全量完成不到 700ms）的调用拿到的是空值，被当成“没拍成”。
+  // 切换模式正落在这一格：访客点了“像素直出”，服务端已经切过去、帧差分循环在跑，访客端却收到
+  // “启动失败”、停在 dom 模式（热页起会话时首帧 200ms 就到了，随后那一下点击必中）；保真降级同一条路。
+  //   已有排定的定时器就共用它；到点时又落进防抖窗，就接着等新排定的那次，它拍完会一并通知
+  const deferFull = (ms) => {
+    if (!fullDebounceT) {
+      const mine = { promise: null, done: null };
+      mine.promise = new Promise((r) => { mine.done = r; });
+      const prev = fullDeferred;
+      fullDeferred = mine;
+      fullDebounceT = setTimeout(() => {
+        fullDebounceT = null;
+        const inner = startDomMirror();
+        if (fullDeferred && fullDeferred.promise === inner) return;
+        Promise.resolve(inner).then((ok) => mine.done(!!ok), () => mine.done(false));
+      }, ms);
+      if (prev) mine.promise.then((v) => prev.done(v)); // 更早排定的那次被取消过、还有人在等：这次拍完一并通知
+    }
+    return fullDeferred.promise;
+  };
+  // v0.166 取消排定的全量：等它的调用点拿到 false（会话恢复时原样重拍，不留悬着的等待）
+  const cancelFull = () => {
+    if (fullDebounceT) { clearTimeout(fullDebounceT); fullDebounceT = null; }
+    if (fullDeferred) { const d = fullDeferred; fullDeferred = null; d.done(false); }
+  };
   const FULL_FAIL_BACKOFF_MS = 5000;
   // v0.32.4 防 head-churn 抖动：图表库（ECharts 等）周期性向 <head> 重注入相同样式，
   // 曾每 ~2.5s 触发一次整页全量快照重建（:82 某大屏站点「乱抖」根因）。策略：
@@ -3070,13 +3105,15 @@ async function runSession(ws, req, lifecycle) {
     try {
       await cdp.send('Page.stopScreencast').catch(() => {});
       // v0.142 同上：没拍成走 catch，访客端收到“保真降级 frame 启动失败”
-      if (!(await startDomMirror())) throw new Error('全量快照未完成');
+      if (!(await startDomMirror(true))) throw new Error('全量快照未完成'); // v0.166 同上：等推迟的那次
       sendJson({ type: 'mode', mode });
     } catch (e) {
       sendJson({ type: 'error', msg: `保真降级 frame 启动失败: ${e.message}` });
     }
   }
-  function startDomMirror() {
+  // v0.166 wait=true：推迟的那次也要等到拍完再给结果（切换模式、保真降级这类“拍完才告诉访客切好了”的调用点）；
+  // 其余调用点照旧立刻返回——它们不看结果，等的话只是白白拖慢自己后面的步骤
+  function startDomMirror(wait) {
     if (dead || ws.readyState !== 1 || !page) return Promise.resolve();
     // 重入保护：多个调用点（模式切换/交互回退/补丁重同步）可能并发到达；
     // 两个 snapshotTiles 在同一 live 页上交错会让彼此的底板含占位空白。
@@ -3088,7 +3125,7 @@ async function runSession(ws, req, lifecycle) {
     //（样式集合变化 1Hz 巡检、补丁冲刷里带 full 的、切页兜底、漂移自愈），各自节流不一样；快照一直超限的
     // 页面上它们会背靠背地重拍——每次 10s 起步，源站页面主线程一直在跑 snapshotReal。到点补拍一次，这期间的触发不丢
     if (pageReady && lastFullFailAt && Date.now() - lastFullFailAt < FULL_FAIL_BACKOFF_MS) {
-      if (!fullDebounceT) fullDebounceT = setTimeout(() => { fullDebounceT = null; startDomMirror().catch(() => {}); }, FULL_FAIL_BACKOFF_MS - (Date.now() - lastFullFailAt) + 30);
+      deferFull(FULL_FAIL_BACKOFF_MS - (Date.now() - lastFullFailAt) + 30);
       return Promise.resolve(false);
     }
     // 防抖：SPA 登录/路由切换会连发全量触发（head 注入样式 noPath:HEAD、
@@ -3099,10 +3136,8 @@ async function runSession(ws, req, lifecycle) {
     // 增量仍走补丁通道实时下发，全量重发只作低频兜底（尾部触发保证终态一致）。
     const since = Date.now() - lastFullDoneAt;
     if (since < 700) {
-      if (!fullDebounceT) {
-        fullDebounceT = setTimeout(() => { fullDebounceT = null; startDomMirror().catch(() => {}); }, 700 - since + 30);
-      }
-      return Promise.resolve();
+      const deferred = deferFull(700 - since + 30);
+      return wait ? deferred : Promise.resolve(); // v0.166
     }
     domStartAt = Date.now();
     logger.log('[dbg] startDomMirror <- ' + (new Error().stack.split('\n')[2] || '?').trim().replace(/^at /, ''));
@@ -3122,7 +3157,7 @@ async function runSession(ws, req, lifecycle) {
         domStarting = null; lastFullDoneAt = Date.now();
         if (pendingFull) {
           pendingFull = false;
-          fullDebounceT = setTimeout(() => { fullDebounceT = null; startDomMirror().catch(() => {}); }, 60);
+          deferFull(60);
         }
       }
       return ok;
@@ -3315,6 +3350,8 @@ async function runSession(ws, req, lifecycle) {
       logger.log('[dom   ] helpers inject fail:', e && e.message);
     });
     preMark('helpers2');
+    // v0.165 文档身份标记：只在这里（服务端主动装配镜像时）写，不随“新文档脚本”带入——导航处理里据此分辨“只是 # 后面变了”与“同一个地址重新加载”
+    try { await withTimeout(page.evaluate(() => { window.__xyDoc = document; }), 4000, 'docmark'); } catch (e) {}
     // v0.139 这一步与下面的 DPR 写入原先是不带超时的 await：页面主线程被源站脚本长时间占住时（淘宝首页实测
     // 40 多秒不出首帧、也不报错）会话就一直停在这里。现在各给 8 秒，超时按“没挂上”继续往下拍
     await withTimeout(page.evaluate(() => {
@@ -3871,6 +3908,7 @@ async function runSession(ws, req, lifecycle) {
     // 冻结-跳变；JPEG@q50/0.5x 后预算内可达 ~5-7fps（慢速旋转视觉连续）。
     const animStreak = new Map();
     const animLastChange = new Map(); // v0.83 最近内容变化时刻（内容率快道的速率信号）
+    const lastFmt = new Map(); // v0.169 每个画布上一张的拍法（见循环里 fmt）
     const vidLast = new Map(); // v0.72 video 帧节流（sigKey→上次捕获时刻）
     const ANIM_SCALE = Math.min(1, Math.max(0.25, parseFloat(process.env.XY_TILE_ANIM_SCALE || '0.5') || 0.5));
     const ANIM_QUALITY = Math.min(95, Math.max(20, parseInt(process.env.XY_TILE_ANIM_QUALITY || '50', 10) || 50));
@@ -4127,7 +4165,19 @@ async function runSession(ws, req, lifecycle) {
               sig = { w: info.width, h: info.height, data };
             } else sig = { w: 0, h: 0, data: Buffer.from(shot.data, 'base64') };
           } catch (e) {}
-          if (!sigs.record(sigKey, sig, Date.now(), { elbit: it.kind === 'elbit' })) {
+          // v0.169 拍法：这一张是直读还是截图、PNG 还是 JPEG、多大分辨率。拍法不同的两张没有可比性——解码出来的像素必然不同
+          //（JPEG 有压缩噪声，半分辨率直读连尺寸都不一样）。第一张都是全分辨率 PNG，第二张起只要第一张算“变过”就换拍法
+          //（v0.83 内容率快道），于是拍过两张的静止画布也连续变化到 2，被判成动画：帧流（像素直出的动画通道）按文档序
+          // 取第一个当目标，不动的画布排前面时就被选上，真正在动的那个被置成透明占位（引擎仓库通用性基准 canvas：
+          // 动画位 4 秒 0 次更新）。拍法换了的这一张：瓦片照发（内容可能真的变了），只重建比对基线，连续变化计数不动
+          const fmt = (usedData ? 'data' : 'shot') + ':' + String(shot.mime || ((animFast || vidFast) ? 'image/jpeg' : 'image/png')) + ':' + (sig ? sig.w + 'x' + sig.h : '?');
+          const prevFmt = lastFmt.get(sigKey);
+          if (sig) lastFmt.set(sigKey, fmt);
+          const switched = !!sig && prevFmt !== undefined && prevFmt !== fmt;
+          let changed = false;
+          if (switched) sigs.baseline(sigKey, sig, Date.now(), it.kind === 'elbit');
+          else changed = sigs.record(sigKey, sig, Date.now(), { elbit: it.kind === 'elbit' });
+          if (!switched && !changed) {
             animStreak.set(sigKey, Math.max(0, (animStreak.get(sigKey) || 0) - 1)); // v0.83 静止衰减（间歇变化图表可累计）
             // 直读失真收敛：rAF 在动但直读内容连续不变 → 切截图通道
             if (usedData) {
@@ -4137,9 +4187,11 @@ async function runSession(ws, req, lifecycle) {
             } else dataUrlBlank.delete(sigKey);
             continue;
           }
-          if (usedData) dataUrlBlank.delete(sigKey);
-          animStreak.set(sigKey, (animStreak.get(sigKey) || 0) + 1); // v0.64 连续变化计数
-          animLastChange.set(sigKey, Date.now()); // v0.83 速率信号
+          if (!switched) {
+            if (usedData) dataUrlBlank.delete(sigKey);
+            animStreak.set(sigKey, (animStreak.get(sigKey) || 0) + 1); // v0.64 连续变化计数
+            animLastChange.set(sigKey, Date.now()); // v0.83 速率信号
+          }
           if (process.env.XY_DBG_TILE) { try { logger.log('[dbgtile] id=' + sigKey + ' kind=' + (it.kind || 'canvas') + ' via=' + (usedData ? 'data' : 'shot') + ' len=' + (shot ? shot.data.length : 'null')); } catch (e) {} }
           if (ws.readyState === 1) {
             // v0.37 附带几何（x,y,w,h 页面绝对值）：图表库 reinit 会换 canvas 元素
@@ -4921,7 +4973,14 @@ async function runSession(ws, req, lifecycle) {
             // 静止再整页重拍，之后还有三拍兜底——点一下页内锚点镜像也要闪一下、慢半拍。
             // 镜像辅助对象是随文档注入的：它还在说明文档没被替换；整页跳转/刷新后的新文档里没有它，
             // 上下文更替中求值会失败或超时——后两种都按整页跳转处理，走下面的原流程。
-            if (hashOnly && await settleWithin(page.evaluate(() => Boolean(window.__xy && typeof window.__xy.find === 'function')), 800)) return;
+            // v0.165 文档没被替换才算锚点导航，看的是文档身份标记（doStartDomMirror 写的 window.__xyDoc === document），不再只看辅助对象在不在：
+            // 辅助对象 v0.78 起随“新文档脚本”带入，同一个地址重新加载之后它照样在——点站点的 logo 回到当前页、表单提交后回到同一个地址，
+            // 地址去掉 # 之后与上次相同，被当成锚点导航直接返回：新文档上没有观察器、也没有重拍，镜像停在重新加载之前的那一页。
+            // 求值失败（上下文正在更替）同样按整页跳转处理，此前这里的异常把整个导航处理带走了
+            const anchorOnly = hashOnly
+              ? await settleWithin(page.evaluate(() => Boolean(window.__xy && typeof window.__xy.find === 'function' && window.__xyDoc === document)).catch(() => false), 800).catch(() => false)
+              : false;
+            if (anchorOnly) return;
             await page.evaluate(sessHelpers).catch(() => {});
             // v0.99 切页稳定门：等源站 DOM 短暂静止（≤900ms）再拍——此前导航一提交就拍，
             // 过渡中间态（旧页退出动画/侧栏卸载/骨架屏）被拍成整页快照，随后再被后续

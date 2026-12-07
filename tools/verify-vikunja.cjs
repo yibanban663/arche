@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const puppeteer = require('puppeteer');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const origin = process.env.BUSINESS_URL;
 const mirrorUrl = process.env.MIRROR_URL;
 const output = process.env.EVIDENCE_DIR;
@@ -26,33 +27,31 @@ async function persisted(route, token, predicate) {
   throw new Error('Persisted state not observed: ' + route);
 }
 async function button(page, mirror, text) {
-  await page.waitForFunction((mirror, text) => {
-    const root = mirror ? document.querySelector('#mirrorHost')?.shadowRoot : document;
-    return root && [...root.querySelectorAll('button')].some(e => e.textContent.trim().toLowerCase() === text.toLowerCase());
-  }, { timeout: 20000 }, mirror, text);
+  // 镜像模式下进 #mirrorFrame 里的镜像文档，直连模式下就是页面本身
+  const view = mirror ? mirrorDoc.view(page) : page;
+  await view.waitForFunction((text) => [...document.querySelectorAll('button')].some(e => e.textContent.trim().toLowerCase() === text.toLowerCase()), { timeout: 20000 }, text);
   // Re-resolve after snapshot replacement; a detached handle cannot receive a click.
-  const root = mirror ? "document.querySelector('#mirrorHost').shadowRoot" : 'document';
-  const locate = new Function('return [...' + root + '.querySelectorAll("button")].find(e => e.textContent.trim().toLowerCase() === ' + JSON.stringify(text.toLowerCase()) + ')');
-  await page.locator(locate).setTimeout(20000).click();
+  const locate = new Function('return [...document.querySelectorAll("button")].find(e => e.textContent.trim().toLowerCase() === ' + JSON.stringify(text.toLowerCase()) + ')');
+  await view.locator(locate).setTimeout(20000).click();
 }
 async function selectValue(page, mirror, value) {
   // Resolve and dispatch in one browser task: snapshots can detach a handle between CDP calls.
-  return page.evaluate((mirror, value) => {
-    const root = mirror ? document.querySelector('#mirrorHost').shadowRoot : document;
-    const select = root.querySelector('select');
+  const view = mirror ? mirrorDoc.view(page) : page;
+  return view.evaluate((value) => {
+    const select = document.querySelector('select');
     if (!select || ![...select.options].some(option => option.value === value)) throw new Error('Live select option missing');
     select.value = value;
     select.dispatchEvent(new Event('input', { bubbles: true }));
     select.dispatchEvent(new Event('change', { bubbles: true }));
     return select.value;
-  }, mirror, value);
+  }, value);
 }
 async function run(browser, mode) {
   const result = { mode, steps: [], pass: false, started: new Date().toISOString() };
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
   const mirror = mode !== 'direct';
-  const prefix = mirror ? '#mirrorHost >>> ' : '';
+  const view = mirror ? mirrorDoc.view(page) : page; // 镜像文档 / 页面本身
   let step = 'seed';
   const trace = [];
   const cdp = await page.createCDPSession();
@@ -73,38 +72,39 @@ async function run(browser, mode) {
     step = 'login';
     await page.goto(mirror ? mirrorUrl : origin + '/login', { waitUntil: 'networkidle0', timeout: 30000 });
     await page.bringToFront();
-    await page.waitForSelector(prefix + '#username', { timeout: 30000 });
+    await view.waitForSelector('#username', { timeout: 30000 });
     if (mode === 'frame') {
       await page.$eval('[data-m="frame"]', e => e.click());
       await page.waitForFunction(() => document.querySelector('#mMode').textContent === 'frame', { timeout: 20000 });
     }
-    await page.type(prefix + '#username', username, { delay: 15 });
-    await page.type(prefix + '#password', password, { delay: 15 });
+    await view.type('#username', username, { delay: 15 });
+    await view.type('#password', password, { delay: 15 });
     await button(page, mirror, 'Login');
-    await page.waitForSelector(prefix + 'textarea[placeholder="Add a task…"]', { timeout: 30000 });
+    await view.waitForSelector('textarea[placeholder="Add a task…"]', { timeout: 30000 });
     result.steps.push({ name: step, pass: true });
     step = 'create';
-    const projectPath = (mirror ? '/m' : '') + '/projects/' + project.id;
-    await page.waitForSelector(prefix + 'a[href="' + projectPath + '"]', { timeout: 20000 });
-    await page.locator(prefix + 'a[href="' + projectPath + '"]').setTimeout(20000).click();
-    await page.waitForSelector(prefix + 'a[href^="' + projectPath + '/"]', { timeout: 20000 });
-    await page.type(prefix + 'textarea[placeholder="Add a task…"]', title, { delay: 15 });
+    // 镜像不给链接改地址：镜像里的链接就是源站自己的路径（访客的地址栏跟着会话走同一条路径），两种模式同一个选择器
+    const projectPath = '/projects/' + project.id;
+    await view.waitForSelector('a[href="' + projectPath + '"]', { timeout: 20000 });
+    await view.locator('a[href="' + projectPath + '"]').setTimeout(20000).click();
+    await view.waitForSelector('a[href^="' + projectPath + '/"]', { timeout: 20000 });
+    await view.type('textarea[placeholder="Add a task…"]', title, { delay: 15 });
     await page.keyboard.press('Enter');
     const created = await persisted('/projects/' + project.id + '/tasks', token, tasks => tasks.find(t => t.title === title));
     result.taskId = created.id;
     result.steps.push({ name: step, pass: true, task: { id: created.id, title: created.title, done: created.done } });
     step = 'priority';
     await page.waitForFunction((mirror, title) => {
-      const root = mirror ? document.querySelector('#mirrorHost').shadowRoot : document;
+      const root = mirror ? document.getElementById('mirrorFrame').contentDocument : document;
       return [...root.querySelectorAll('a,span')].some(e => e.textContent.trim() === title);
     }, { timeout: 20000 }, mirror, title);
-    await page.locator(prefix + '::-p-text(' + title + ')').setTimeout(20000).click();
+    await view.locator('::-p-text(' + title + ')').setTimeout(20000).click();
     await button(page, mirror, 'Set Priority');
-    await page.waitForSelector(prefix + 'select');
+    await view.waitForSelector('select');
     await selectValue(page, mirror, '2');
     const updated = await persisted('/tasks/' + created.id, token, task => task.priority === 2 && task);
     await page.waitForFunction(mirror => {
-      const root = mirror ? document.querySelector('#mirrorHost').shadowRoot : document;
+      const root = mirror ? document.getElementById('mirrorFrame').contentDocument : document;
       return root.querySelector('select')?.value === '2';
     }, { timeout: 10000 }, mirror);
     result.steps.push({ name: step, pass: true, priority: updated.priority });
@@ -112,7 +112,7 @@ async function run(browser, mode) {
     await button(page, mirror, 'Mark task done!');
     const done = await persisted('/tasks/' + created.id, token, task => task.done === true && task);
     await page.waitForFunction(mirror => {
-      const root = mirror ? document.querySelector('#mirrorHost').shadowRoot : document;
+      const root = mirror ? document.getElementById('mirrorFrame').contentDocument : document;
       return [...root.querySelectorAll('button')].some(e => /mark as undone/i.test(e.textContent));
     }, { timeout: 10000 }, mirror);
     result.steps.push({ name: step, pass: true, done: done.done });

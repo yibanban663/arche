@@ -89,8 +89,10 @@ test('v0.144: every screenshot goes through captureShot, which restores painting
   assert.equal((serverSource.match(/sessionExclusive\(\(\) => captureShot\(/g) || []).length, 5, 'repaint, pixel skin, skin tick, canvas shots and the frame sheet all go through it');
   assert.ok(serverSource.includes('sessionExclusive(() => captureShot({ format: \'png\', captureBeyondViewport: true }))'), 'the frame sheet included');
   assert.ok(!/sessionExclusive\(\(\) => cdp\.send\('Page\.captureScreenshot'/.test(serverSource), 'no screenshot path bypasses it');
-  const arm = serverSource.slice(serverSource.indexOf('const armPaintRestore = () => {'), serverSource.indexOf('const armPaintRestore = () => {') + 420);
+  const arm = serverSource.slice(serverSource.indexOf('const armPaintRestore = () => {'), serverSource.indexOf('const armPaintRestore = () => {') + 900);
   assert.ok(arm.includes("paintRestoreT = timers.setTimeout(() => { paintRestoreT = null; if (!dead && page && mode === 'dom') setNoPaint(true); }, 250);"), 'the page goes back to not painting 250ms after the last capture');
+  // v0.170 帧流开着的时候这一次不排：页面一不画帧流就一帧也来不了（见 stream-paint.test.js）
+  assert.ok(arm.indexOf('if (paintStreamOn) return;') > 0 && arm.indexOf('if (paintStreamOn) return;') < arm.indexOf('paintRestoreT = timers.setTimeout('), 'but not while the canvas frame stream is on');
   // 动画画布帧流（dom 模式下的 Page.startScreencast）也要真画面：开流前恢复绘制，停流后关
   const scStart = serverSource.slice(serverSource.indexOf('function scStart(target, blanks) {'), serverSource.indexOf('canvasTimer = setInterval(async () => {'));
   assert.ok(scStart.includes("if (NO_PAINT && mode === 'dom') setNoPaint(false).then(stream, stream); else stream();"), 'painting is restored before the screencast starts');

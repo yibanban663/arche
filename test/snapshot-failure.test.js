@@ -118,8 +118,9 @@ test('v0.142: startDomMirror never rejects — a failed snapshot is logged and r
   assert.ok(block.includes('return ok;') && block.includes("logger.log('[dom   ] start failed: '"), 'failure is logged and the function resolves to false');
   assert.ok(block.includes('ok = false; lastFullFailAt = Date.now();'), 'a failure is remembered for the back-off');
   assert.equal((serverSource.match(/doStartDomMirror\(/g) || []).length, 2, 'doStartDomMirror itself is only called from this one place');
-  // 防抖定时器里的调用也要接：定时器回调里的拒绝没人接
-  assert.ok(serverSource.includes('fullDebounceT = setTimeout(() => { fullDebounceT = null; startDomMirror().catch(() => {}); }, 700 - since + 30);'), 'the debounce timer call carries .catch');
+  // 防抖定时器里的调用也要接：定时器回调里的拒绝没人接。v0.166 起推迟的那次经 deferFull 起拍，拍成没拍成都兑现给等它的人
+  assert.ok(serverSource.includes('Promise.resolve(inner).then((ok) => mine.done(!!ok), () => mine.done(false))'), 'the deferred snapshot call is settled on fulfilment and on rejection alike');
+  assert.equal((serverSource.match(/fullDebounceT = setTimeout\(/g) || []).length, 1, 'and the debounce timer is started in that one place only');
 });
 
 test('v0.142: after the first frame a failed full snapshot is not retried for 5s, and one trailing retry is kept', () => {
@@ -127,7 +128,7 @@ test('v0.142: after the first frame a failed full snapshot is not retried for 5s
   assert.ok(branch > 0, 'the back-off branch exists');
   assert.ok(serverSource.includes('const FULL_FAIL_BACKOFF_MS = 5000;'), 'back-off is 5s');
   const body = serverSource.slice(branch, serverSource.indexOf('}', serverSource.indexOf('return Promise.resolve(false);', branch)));
-  assert.ok(body.includes('fullDebounceT = setTimeout(() => { fullDebounceT = null; startDomMirror().catch(() => {}); }, FULL_FAIL_BACKOFF_MS - (Date.now() - lastFullFailAt) + 30);'), 'a trailing retry is scheduled for the moment the back-off ends');
+  assert.ok(body.includes('deferFull(FULL_FAIL_BACKOFF_MS - (Date.now() - lastFullFailAt) + 30);'), 'a trailing retry is scheduled for the moment the back-off ends');
   assert.ok(body.includes('return Promise.resolve(false);'), 'and the call itself reports "not done" rather than success');
   // 首帧不受退避影响：建会话那一段发生在 pageReady 置真之前
   const setup = serverSource.indexOf('let firstOk = await startDomMirror();');

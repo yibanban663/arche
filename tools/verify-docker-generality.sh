@@ -50,6 +50,11 @@ for c in ${CASES:-forms editor media layout style canvas dnd vlist nav anim warm
   if [ "$c" = "warm" ]; then SESSION_GRACE_MS=3000; SESSION_WARMUP=1; else SESSION_GRACE_MS=60000; SESSION_WARMUP=0; fi
   export SESSION_WARMUP
   export SESSION_GRACE_MS
+  # 这条线的两处运行缺省与基准写下时不同。这两例显式按基准所量的条件起服务，断言本身不变：
+  #   canvas   动画画布的快档缺省 4 次/秒（动画画布流量减半）；基准量的是快档上限（断言 ≥4 次/秒，照缺省跑实测 3.75），开到设计值 8
+  #   cshadow  空盒子的位图兜底缺省关（文字、表格列、空盒子由镜像文档自己画）；声明式 closed 宿主的三项断言量的就是这条兜底，显式打开
+  case_extra=()
+  case "$c" in canvas) case_extra=(-e XY_TILE_ANIM_FPS=8) ;; cshadow) case_extra=(-e XY_ELBIT=1) ;; esac
   docker run --security-opt "seccomp=$repo/docker/seccomp-chromium.json" -d --name "$server" --network "$run_id" --network-alias mirror \
     "${proxy_env[@]}" \
     --memory 2g --cpus 2 -e PROD_PRESENTATION=1 -e MAX_SESSIONS=2 \
@@ -57,6 +62,7 @@ for c in ${CASES:-forms editor media layout style canvas dnd vlist nav anim warm
     -e SESSION_WARMUP="${SESSION_WARMUP:-0}" -e ORIGIN_ASSET_CACHE_MB="${ORIGIN_ASSET_CACHE_MB:-32}" \
     -e XFRAME_ALLOWED_ORIGINS=http://origin-b:8000 -e XFRAME_REFRESH_MS="${XFRAME_REFRESH_MS:-15000}" \
     -e ORIGIN_URL="http://127.0.0.1:8077/$page" \
+    ${case_extra[@]+"${case_extra[@]}"} \
     "$image" timeout 240 node demo/server.js >/dev/null
   for f in gen-forms.html gen-editor.html gen-media-pix.html gen-layout.html gen-style.html \
            gen-style-base.css gen-style-imp.css gen-style-late.css gen-canvas-key.html gen-dnd.html gen-vlist.html gen-xiframe.html gen-anim.html gen-cshadow.html gen-media-audio.html \

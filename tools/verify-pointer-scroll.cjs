@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function main() {
   const url = process.env.MIRROR_URL;
   if (!url) throw new Error('Set MIRROR_URL to a mirror of test/fixtures/scroll.html');
@@ -17,7 +18,8 @@ async function main() {
   });
   try {
     for (const kind of ['visible', 'outer', 'inner']) {
-      const page = await browser.newPage();
+      const context = await browser.createBrowserContext(); // 各用独立的浏览器上下文：同一上下文里的新标签页会接着上一个标签页的会话
+      const page = await context.newPage();
       const frames = [];
       const cdp = await page.createCDPSession();
       await cdp.send('Network.enable');
@@ -28,19 +30,19 @@ async function main() {
       try {
         await page.goto(url, { waitUntil: 'domcontentloaded' });
         await page.bringToFront();
-        await page.waitForFunction(() => document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('#outer-count')?.textContent === '0', { timeout: 20000 });
-        await page.waitForFunction(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('#state-select').value === '1', { timeout: 5000 });
+        await mirrorDoc.waitForFunction(page, () => document.querySelector('#outer-count')?.textContent === '0', { timeout: 20000 });
+        await mirrorDoc.waitForFunction(page, () => document.querySelector('#state-select').value === '1', { timeout: 5000 });
         // One real mouse click, without waiting for the auto-scroll event or retrying.
-        await page.click('#mirrorHost >>> #' + kind + '-button');
-        await page.waitForFunction(kind => document.querySelector('#mirrorHost').shadowRoot.querySelector('#' + kind + '-count').textContent === '1', { timeout: 5000 }, kind);
-        if (kind === 'visible') await page.waitForFunction(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('#state-select').value === '2', { timeout: 5000 });
+        await mirrorDoc.click(page, '#' + kind + '-button');
+        await mirrorDoc.waitForFunction(page, kind => document.querySelector('#' + kind + '-count').textContent === '1', { timeout: 5000 }, kind);
+        if (kind === 'visible') await mirrorDoc.waitForFunction(page, () => document.querySelector('#state-select').value === '2', { timeout: 5000 });
         result.pass = true;
       } catch (error) {
         result.error = error.message;
       } finally {
         results.push(result);
         console.log(JSON.stringify({ kind, pass: result.pass, error: result.error }));
-        await page.close();
+        await context.close();
       }
     }
   } finally {

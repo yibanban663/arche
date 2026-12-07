@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { once } = require('node:events');
 const puppeteer = require('puppeteer');
 const { createMirror } = require('..');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const kinds = ['VISIBLE', 'INPUT', 'HIDDEN_INPUT', 'PASSWORD', 'DATASET', 'INLINE_CSS', 'HIDDEN_TEXT',
   'HTML_ATTR', 'BODY_ATTR', 'RESOURCE_URL', 'JS_GLOBAL', 'COOKIE', 'STORAGE', 'SCRIPT', 'TEMPLATE', 'NOSCRIPT', 'COMMENT'];
 const token = (phase, kind) => `DM_TEST_${phase}_${kind}_END`;
@@ -136,10 +137,10 @@ async function main() {
         });
         await page.goto(url, { waitUntil: 'domcontentloaded' });
         for (const phase of ['INITIAL', 'UPDATED', 'PATCHED']) {
-          if (phase === 'UPDATED') await page.click('#mirrorHost >>> #mutate');
-          if (phase === 'PATCHED') await page.click('#mirrorHost >>> #patch');
-          await page.waitForFunction(phase => document.querySelector('#connectionNotice').hidden
-            && document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('#phase')?.textContent === phase,
+          if (phase === 'UPDATED') await mirrorDoc.click(page, '#mutate');
+          if (phase === 'PATCHED') await mirrorDoc.click(page, '#patch');
+          await page.waitForFunction(phase => document.querySelector('#connectionNotice').hidden // 提示条在入口页，镜像文档从 #mirrorFrame 取
+            && document.getElementById('mirrorFrame').contentDocument.querySelector('#phase')?.textContent === phase,
           { timeout: 30000 }, phase);
           // Allow asynchronous patch/full snapshot delivery, then demand the matching wire marker.
           const deadline = Date.now() + 5000;
@@ -147,7 +148,7 @@ async function main() {
             await new Promise(resolve => setTimeout(resolve, 50));
           }
           const wire = JSON.stringify(frames);
-          const dom = await page.evaluate(() => document.querySelector('#mirrorHost').shadowRoot.innerHTML);
+          const dom = await mirrorDoc.evaluate(page, () => document.body.innerHTML);
           const observations = observe(phase, wire, dom);
           assert.ok(observations.VISIBLE.wire && observations.VISIBLE.dom, 'positive visible marker');
           assert.ok(observations.INPUT.wire && observations.INPUT.dom, 'positive input marker');
@@ -171,11 +172,11 @@ async function main() {
             extra: { unusedCss: wire.includes('DM_TEST_CSS_UNUSED_END'), fontUrl: wire.includes('DM_TEST_FONT_URL_END') } });
           save(`${mode}-${phase.toLowerCase()}-dom.json`, { dom });
         }
-        await page.type('#mirrorHost >>> #editable', 'hello', { delay: 70 });
-        await page.waitForFunction(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('#echo').textContent === 'Echo: hello');
+        await mirrorDoc.type(page, '#editable', 'hello', { delay: 70 });
+        await mirrorDoc.waitForFunction(page, () => document.querySelector('#echo').textContent === 'Echo: hello');
         item.inputRoundTrip = true;
-        item.publicAttribute = await page.evaluate(() => {
-          const element = document.querySelector('#mirrorHost').shadowRoot.querySelector('#dataset');
+        item.publicAttribute = await mirrorDoc.evaluate(page, () => {
+          const element = document.querySelector('#dataset');
           return { theme: element.getAttribute('data-theme'), border: getComputedStyle(element).borderLeftWidth };
         });
         assert.deepEqual(item.publicAttribute, { theme: 'fixture-theme', border: '3px' });
@@ -187,10 +188,12 @@ async function main() {
         for (const route of ['image.png', 'image.svg', 'fixture.css', 'opaque.png', 'private.json', 'json.png', 'html.png', 'redirect.png', '//outside.invalid/test.png']) {
           const response = await page.evaluate(async route => {
             const response = await fetch('/m/' + route);
-            return { status: response.status, body: await response.text() };
+            return { status: response.status, csp: response.headers.get('content-security-policy'), body: await response.text() };
           }, route);
           item.resources.push({ route, ...response });
-          assert.equal(response.status, ['image.png', 'fixture.css', 'opaque.png'].includes(route) ? 200 : 403, route);
+          // svg 照常下发，带 CSP 沙箱（当图片用、或者直接打开，里面的脚本都跑不了）；其余不是图片资源的一律 403
+          assert.equal(response.status, ['image.png', 'image.svg', 'fixture.css', 'opaque.png'].includes(route) ? 200 : 403, route);
+          if (route === 'image.svg') assert.match(response.csp || '', /(?:^|;)\s*sandbox/, 'svg goes out under a CSP sandbox');
         }
         if (mode === 'frame') assert.ok(frames.some(message => (message.tiles?.length || message.frame?.length)), 'frame PNG positive control');
         save(`${mode}-wire.json`, frames.map(message => JSON.parse(JSON.stringify(message, (key, value) =>

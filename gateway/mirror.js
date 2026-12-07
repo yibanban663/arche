@@ -24,6 +24,8 @@
  *   RBI_ENGINE_QUEUE_MS          页面名额或内存不足时，新会话最多排队多少毫秒再回绝（缺省 15000）
  *   RBI_ENGINE_RENDERER_REAP=0   页面关闭后不收尾它的渲染进程（缺省收尾）
  *   RBI_ENGINE_NO_PAINT=0        dom 模式照旧绘制（缺省不绘制）
+ *   RBI_ENGINE_ELBIT=1           空且透明的盒子按区域截位图兜底（缺省关）：声明式 closed shadow 宿主的内容拿不到，只有这条路能看见；
+ *                                代价是页面上的空盒子（占位条、骨架屏之类）也会被截成位图、变化时重截
  *   RBI_ENGINE_IDLE_YIELD_SECS   内存不够、有访客在排队时，让“这么久没有操作”的在线页面里最久没操作的那个让位（缺省 120；0 = 不让位）
  *   RBI_ENGINE_SHARED_PAGE=1     共看：同一个地址只看不点的访客共用服务端上的一份页面（缺省关；见下一条）
  *   RBI_ENGINE_SHARED_PAGE_ONLY  共看只开在这些地址上：逗号分隔，每项是“主机”或“主机/路径”（不设 = 所有没有查询串的地址）
@@ -75,6 +77,9 @@ function createMirror(options) {
   // 光栅化、合成没人看。测试机实测单个页面空转（访客不动）0.29 核 → 0.01 核，CSS 动画页 0.16 → 0.02，canvas 逐帧页 0.55 → 0.04；
   // GPU 进程（占网关 CPU 的 29~39%）基本闲下来。服务端截图前临时恢复，frame 模式照旧绘制
   const noPaint = envInt('RBI_ENGINE_NO_PAINT', 1, 0, 1) === 1 ? 'opacity' : 'off';
+  // v0.168 位图兜底缺省关（RBI_ENGINE_ELBIT=1 开）：文字、表格列、空盒子由镜像文档自己画，位图只留给 canvas 与 video。
+  // 开了之后空且透明的盒子按区域截图。站点的组件用声明式 closed shadow DOM（<template shadowrootmode="closed">）时可以开
+  const elbit = envInt('RBI_ENGINE_ELBIT', 0, 0, 1) === 1;
   // v0.149 内存不够时让久没操作的在线页面让位，缺省 120 秒（RBI_ENGINE_IDLE_YIELD_SECS=0 关）。内存里同时放得下的页面数是连接数的
   // 硬上限：测试机实测（4GiB / 4 核，公司 www）稳定约 30 页，之后再来的访客都是排队 15 秒被回绝。让位后连接与登录态保留，
   // 访客下次操作时透明复活、回到原来的位置（两三秒）；表单里填了内容的页面不让。会话上限因此可以高于同时放得下的页面数
@@ -130,7 +135,7 @@ function createMirror(options) {
     try {
       const u = new URL(String(item));
       if (['http:', 'https:'].includes(u.protocol) && !u.username && !u.password) requestOrigins.push(u.origin);
-    } catch (e) { logger.log('[rbi-ours] request origin ignored:', String(item).slice(0, 60)); }
+    } catch (e) { logger.log('[engine] request origin ignored:', String(item).slice(0, 60)); }
   }
 
   const engine = createEngine({
@@ -169,6 +174,7 @@ function createMirror(options) {
     // 隔离页面不绘制，像素没有人看；可图在带变换动画的图层里时浏览器照样会同步解码它——实测公司 www 点目录往下滚，隔离页面的主线程
     // 一次卡 106ms（其中解码 66ms），两张标志图解码后共 150 多 MB 常驻。访客照常拿到真实图片
     imagePlaceholderBytes: envInt('RBI_ENGINE_IMAGE_PLACEHOLDER_MB', 16, 0, 1024) * 1024 * 1024,
+    elbit, // v0.168 缺省关
     rendererReap,
     noPaint,
   });

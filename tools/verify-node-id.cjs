@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function main() {
   const url = process.env.MIRROR_URL;
   if (!url) throw new Error('Set MIRROR_URL to a mirror of test/fixtures/node-id.html');
@@ -35,14 +36,14 @@ async function main() {
     });
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.bringToFront();
-    await page.waitForFunction(() => {
-      const body = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const body = document.querySelector('body');
       return body && body.querySelector('#target')?.textContent === 'TARGET-INITIAL';
     }, { timeout: 20000 });
 
     // 1) 镜像元素携带 data-xy-id
-    const stamped = await page.evaluate(() => {
-      const body = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    const stamped = await mirrorDoc.evaluate(page, () => {
+      const body = document.querySelector('body');
       return {
         total: body.querySelectorAll('#list div, #list ~ *').length,
         stamped: body.querySelectorAll('[data-xy-id]').length,
@@ -51,14 +52,14 @@ async function main() {
     results.stamped = stamped;
     if (stamped.stamped < 8) throw new Error('mirror elements missing data-xy-id: ' + stamped.stamped);
 
-    const mirrorState = () => page.evaluate(() => {
-      const body = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    const mirrorState = () => mirrorDoc.evaluate(page, () => {
+      const body = document.querySelector('body');
       return { state: body.querySelector('#state').textContent, target: body.querySelector('#target').textContent };
     });
-    const click = (id) => page.click('#mirrorHost >>> #' + id);
+    const click = (id) => mirrorDoc.click(page, '#' + id);
     const expect = async (label, state, target) => {
-      await page.waitForFunction((state2, target2) => {
-        const body = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+      await mirrorDoc.waitForFunction(page, (state2, target2) => {
+        const body = document.querySelector('body');
         return body.querySelector('#state').textContent === state2 && body.querySelector('#target').textContent === target2;
       }, { timeout: 6000 }, state, target);
       const got = await mirrorState();

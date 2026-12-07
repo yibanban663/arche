@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function main() {
   const url = process.env.MIRROR_URL;
   if (!url) throw new Error('Set MIRROR_URL to a mirror of test/fixtures/shadow.html');
@@ -38,12 +39,12 @@ async function main() {
     page.on('pageerror', (error) => { results.pageErrors = (results.pageErrors || []).concat(String(error).slice(0, 200)); });
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.bringToFront();
-    await page.waitForFunction(() => {
-      const c1 = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body #c1');
+    await mirrorDoc.waitForFunction(page, () => {
+      const c1 = document.querySelector('body #c1');
       return c1 && c1.shadowRoot && c1.shadowRoot.querySelector('#title')?.textContent === 'CARD-INIT';
     }, { timeout: 20000 }).catch(async () => {
-      results.diag = await page.evaluate(() => {
-        const b = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+      results.diag = await mirrorDoc.evaluate(page, () => {
+        const b = document.querySelector('body');
         const c1 = b ? b.querySelector('#c1') : null;
         return {
           hasBody: !!b,
@@ -58,7 +59,7 @@ async function main() {
     // 影子内点击：真实鼠标坐标点击（CDP Input 事件走客户端完整指针管线），
     // 服务端按锚点平移后在源站真实按压影子内按钮
     {
-      const handle = await page.evaluateHandle(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #c1').shadowRoot.querySelector('#btn'));
+      const handle = await mirrorDoc.evaluateHandle(page, () => document.querySelector('body #c1').shadowRoot.querySelector('#btn'));
       const btn = handle.asElement();
       const bb = await btn.boundingBox();
       await page.mouse.move(bb.x + bb.width / 2, bb.y + bb.height / 2);
@@ -66,28 +67,28 @@ async function main() {
       await page.mouse.up();
       await handle.dispose();
     }
-    await page.waitForFunction(() => {
-      const c1 = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #c1');
+    await mirrorDoc.waitForFunction(page, () => {
+      const c1 = document.querySelector('body #c1');
       return c1 && c1.shadowRoot && c1.shadowRoot.querySelector('#title')?.textContent === 'CARD-CHANGED-1';
     }, { timeout: 8000 });
     results.steps.push({ step: 'shadow-click', pass: true });
 
     // 影子内输入（值同步按 id 命中影子内元素）。合成事件必须 composed:true
     // 才能穿过影子边界到达镜像根的监听器（浏览器原生事件恒为 composed）
-    await page.evaluate(() => {
-      const c1 = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #c1');
+    await mirrorDoc.evaluate(page, () => {
+      const c1 = document.querySelector('body #c1');
       const inp = c1.shadowRoot.querySelector('#in');
       inp.focus();
       const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
       desc.set.call(inp, 'hi');
       inp.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true }));
     });
-    await page.waitForFunction(() => {
-      const c1 = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #c1');
+    await mirrorDoc.waitForFunction(page, () => {
+      const c1 = document.querySelector('body #c1');
       return c1 && c1.shadowRoot && c1.shadowRoot.querySelector('#out')?.textContent === 'typed:hi';
     }, { timeout: 8000 }).catch(async () => {
-      results.inputDiag = await page.evaluate(() => {
-        const c1 = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body #c1');
+      results.inputDiag = await mirrorDoc.evaluate(page, () => {
+        const c1 = document.querySelector('body #c1');
         const inp = c1 && c1.shadowRoot ? c1.shadowRoot.querySelector('#in') : null;
         return {
           inpHasId: inp ? inp.getAttribute('data-xy-id') : null,
@@ -100,8 +101,8 @@ async function main() {
     results.steps.push({ step: 'shadow-input', pass: true });
 
     // 延迟挂载组件（attachShadow patch 路径）
-    await page.waitForFunction(() => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const b = document.querySelector('body');
       const c2 = b.querySelector('#c2');
       return c2 && c2.shadowRoot && c2.shadowRoot.querySelector('#title')?.textContent === 'CARD-INIT';
     }, { timeout: 15000 });
@@ -111,8 +112,8 @@ async function main() {
     // v0.78 早注入+journal：影子内 canvas 走指令流保留真画布（历史 journal
     // 重放）；位图 img 兜底仅在流不可用（预算/溢出）时出现——两者皆可，
     // 流画布须实际有内容（采样非空白）
-    const shadowCanvasOk = await page.waitForFunction(() => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    const shadowCanvasOk = await mirrorDoc.waitForFunction(page, () => {
+      const b = document.querySelector('body');
       const c1 = b.querySelector('#c1');
       const root2 = c1 && c1.shadowRoot;
       if (!root2) return false;

@@ -9,6 +9,7 @@ const { once } = require('node:events');
 const { WebSocket } = require('ws');
 const puppeteer = require('puppeteer');
 const { createMirror } = require('..');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const output = process.env.EVIDENCE_DIR;
 if (!output) throw new Error('Set EVIDENCE_DIR; only a local synthetic host is used');
 fs.mkdirSync(output, { recursive: true });
@@ -151,10 +152,10 @@ async function runCase(browser, mode) {
     await page.goto(url + '/fixture-login');
     await page.setExtraHTTPHeaders({});
     await page.goto(url, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden
-      && document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('#server-id')?.textContent, { timeout: 30000 });
-    await page.type('#mirrorHost >>> #draft', 'synthetic-owner-draft', { delay: 50 });
-    await page.click('#mirrorHost >>> #commit');
+    await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden // 提示条在入口页，镜像文档从 #mirrorFrame 取
+      && document.getElementById('mirrorFrame').contentDocument.querySelector('#server-id')?.textContent, { timeout: 30000 });
+    await mirrorDoc.type(page, '#draft', 'synthetic-owner-draft', { delay: 50 });
+    await mirrorDoc.click(page, '#commit');
     await until(() => events.length === 1, 'independent source commit');
     assert.equal(events[0].draft, 'synthetic-owner-draft');
     const id = events[0].id;
@@ -206,14 +207,14 @@ async function runCase(browser, mode) {
     await siblingPage.setExtraHTTPHeaders({});
     await siblingPage.goto(url, { waitUntil: 'domcontentloaded' });
     await siblingPage.waitForFunction(() => document.querySelector('#connectionNotice').hidden
-      && document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('#server-id')?.textContent, { timeout: 30000 });
+      && document.getElementById('mirrorFrame').contentDocument.querySelector('#server-id')?.textContent, { timeout: 30000 });
     const sourceIdBeforeDisconnect = await siblingPage.evaluate(() =>
-      document.querySelector('#mirrorHost').shadowRoot.querySelector('#server-id').textContent);
+      document.getElementById('mirrorFrame').contentDocument.querySelector('#server-id').textContent);
     await siblingPage.evaluate(() => window.__fixtureSocket.close(1000, 'fixture temporary disconnect'));
     await siblingPage.waitForFunction(() => window.__fixtureConnectionAttempts === 2 && window.__fixtureResumed
       && document.querySelector('#connectionNotice').hidden, { timeout: 30000 });
     assert.equal(await siblingPage.evaluate(() =>
-      document.querySelector('#mirrorHost').shadowRoot.querySelector('#server-id').textContent), sourceIdBeforeDisconnect);
+      document.getElementById('mirrorFrame').contentDocument.querySelector('#server-id').textContent), sourceIdBeforeDisconnect);
     item.temporaryDisconnectResumed = true;
     const siblingRecord = appBrowsers.at(-1);
     assert.notEqual(siblingRecord, tenantRecord);

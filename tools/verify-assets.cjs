@@ -14,6 +14,7 @@ const path = require('node:path');
 const WebSocket = require('ws');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const b64url = (s) => Buffer.from(s, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
 // —— WS 会话探测：带自定义头连 /ws，收第一条 dom-snapshot（或连接被拒） ——
@@ -101,38 +102,37 @@ async function main() {
       window.WebSocket.prototype = OrigWS.prototype;
     });
     await page.goto(mirror, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => {
-      const b2 = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot && document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const b2 = document.querySelector('body');
       return b2 && b2.querySelector('#order');
     }, { timeout: 25000 });
     // v0.76 直通：@import 样式表异步装载——#order 结构就位≠样式就位，后续
     // 级联/背景图/字体断言与坐标点击全部以 #bg 背景图（link 段独有规则）
     // 就位为前置
-    await page.waitForFunction(() => {
-      const root = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot;
+    await mirrorDoc.waitForFunction(page, () => {
+      const root = document;
       const bg = root && root.querySelector('#bg');
       try { return bg && getComputedStyle(bg).backgroundImage !== 'none'; } catch (e) { return false; }
     }, { timeout: 15000, polling: 300 }).catch(() => {});
 
     // 级联顺序：<link> 红在先、<style> 绿在后 → 镜像必须绿
-    results.D_cascade = await page.evaluate(() => {
-      const el = document.querySelector('#mirrorHost').shadowRoot.querySelector('#order');
+    results.D_cascade = await mirrorDoc.evaluate(page, () => {
+      const el = document.querySelector('#order');
       return getComputedStyle(el).color;
     }) === 'rgb(0, 128, 0)';
 
     // 背景图改写为 /m 代理且可取回
-    results.D_bgUrl = await page.evaluate(async () => {
-      const el = document.querySelector('#mirrorHost').shadowRoot.querySelector('#bg');
-      const bg = getComputedStyle(el).backgroundImage;
+    const bgImage = await mirrorDoc.evaluate(page, () => getComputedStyle(document.querySelector('#bg')).backgroundImage);
+    results.D_bgUrl = await page.evaluate(async (bg) => {
       if (!/\/m\/img\.png/.test(bg)) return false;
       const m2 = bg.match(/url\(["']?([^"')]+)["']?\)/);
       if (!m2) return false;
       try { const r = await fetch(m2[1], { cache: 'no-store' }); return r.ok && (await r.arrayBuffer()).byteLength === 70; } catch { return false; }
-    });
+    }, bgImage);
 
     // @font-face 的 src 已改写为 /m 代理（假字体字节不注册 FontFace，改断言样式文本）
-    results.D_fontFace = await page.evaluate(() => {
-      const root = document.querySelector('#mirrorHost').shadowRoot;
+    results.D_fontFace = await mirrorDoc.evaluate(page, () => {
+      const root = document;
       return [...root.querySelectorAll('style')].some((st) => /@font-face[^}]*url\((['"]?)(\/m\/font\.woff2)\1/.test(st.textContent));
     });
 
@@ -140,29 +140,29 @@ async function main() {
     // 先于 css 应用通过，其后的坐标点击会落在样式前布局上（元素随后位移 =
     // 点击丢失 → 无导航 → 0 快照，冷 runner 确定性复现）。点击前先等
     // "级联色就位"（link 段生效的确定性信号）
-    await page.waitForFunction(() => {
-      const root = document.querySelector('#mirrorHost') && document.querySelector('#mirrorHost').shadowRoot;
+    await mirrorDoc.waitForFunction(page, () => {
+      const root = document;
       // #bg 的背景图是 link 段独有规则——非 none 即 @import 样式表已装载应用
       const bg = root && root.querySelector('#bg');
       try { return bg && getComputedStyle(bg).backgroundImage !== 'none'; } catch (e) { return false; }
     }, { timeout: 15000, polling: 300 }).catch(() => {});
     // 快照去重：同页导航（服务端 nav+600ms+1500ms 共 3 次相同快照）
     await page.evaluate(() => {
-      const root = document.querySelector('#mirrorHost').shadowRoot;
+      const root = document.getElementById('mirrorFrame').contentDocument; // 计数器在入口页的 window 上：这一段留在入口页求值
       window.__bursts = 0; window.__lastBurst = 0;
       new MutationObserver(() => {
         const now = Date.now();
         if (now - window.__lastBurst > 300) window.__bursts++;
         window.__lastBurst = now;
-      }).observe(root, { childList: true });
+      }).observe(root.body, { childList: true }); // 整页重建 = 换掉 body 的子节点
       window.__snapAtCount = window.__snapCount;
     });
     // v0.76：坐标点击依赖布局/样式装载时序（@import 异步 → 冷热环境各态）。
     // 改页面内合成点击：事件走客户端捕获链 → domclick → 会话浏览器导航，
     // 与布局零耦合（本用例验证的是服务端同页导航重拍与去重，不是点击命中）
-    results.D_clickDiag = await page.evaluate(() => {
+    results.D_clickDiag = await mirrorDoc.evaluate(page, () => {
       try {
-        const el = document.querySelector('#mirrorHost').shadowRoot.querySelector('#self');
+        const el = document.querySelector('#self');
         if (!el) return { found: false };
         const diag = { found: true, tag: el.tagName, href: (el.getAttribute('href') || '').slice(0, 40) };
         el.click();
@@ -171,7 +171,7 @@ async function main() {
     });
     console.log('D_clickDiag ' + JSON.stringify(results.D_clickDiag));
     await new Promise((r) => setTimeout(r, 3500));
-    const d = await page.evaluate(() => ({ snaps: window.__snapCount - window.__snapAtCount, totalSnaps: window.__snapCount, rebuilds: window.__bursts, stillThere: !!(document.querySelector('#mirrorHost').shadowRoot.querySelector('#order')), loc: location.pathname, synth: window.__synthClick || null, drops: (window.__sendDrops || []).slice(-6), connEvt: (window.__connEvt || []).slice(-6) }));
+    const d = await page.evaluate(() => ({ snaps: window.__snapCount - window.__snapAtCount, totalSnaps: window.__snapCount, rebuilds: window.__bursts, stillThere: !!document.getElementById('mirrorFrame').contentDocument.querySelector('#order'), loc: location.pathname, synth: window.__synthClick || null, drops: (window.__sendDrops || []).slice(-6), connEvt: (window.__connEvt || []).slice(-6) }));
     console.log('D_counts ' + JSON.stringify(d));
     results.D_snapshots = d.snaps;
     results.D_rebuilds = d.rebuilds;

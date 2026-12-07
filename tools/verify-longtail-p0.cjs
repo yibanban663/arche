@@ -13,6 +13,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const UP_NAME = 'up-p0.txt';
 const UP_TEXT = 'P0-UPLOAD-MARKER 0123456789';
 const DL_TEXT = 'P0-DOWNLOAD-MARKER abcdefghijklmnopqrstuvwxyz';
@@ -34,37 +35,37 @@ async function main() {
     page.on('pageerror', (error) => { results.pageErrors = (results.pageErrors || []).concat(String(error).slice(0, 200)); });
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     await page.bringToFront();
-    await page.waitForFunction(() => {
-      const body = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+    await mirrorDoc.waitForFunction(page, () => {
+      const body = document.querySelector('body');
       return body && body.querySelector('#q') && body.querySelector('#echo');
     }, { timeout: 20000 });
 
     // ---- IME ----
     try {
-      await page.click('#mirrorHost >>> #q');
-      await page.waitForFunction(() => document.activeElement && document.querySelector('#mirrorHost').shadowRoot.activeElement === document.querySelector('#mirrorHost').shadowRoot.querySelector('#q'), { timeout: 3000 });
-      await page.evaluate(() => {
-        const q = document.querySelector('#mirrorHost').shadowRoot.querySelector('#q');
+      await mirrorDoc.click(page, '#q');
+      await mirrorDoc.waitForFunction(page, () => document.activeElement && document.activeElement === document.querySelector('#q'), { timeout: 3000 });
+      await mirrorDoc.evaluate(page, () => {
+        const q = document.querySelector('#q');
         q.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
         q.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'nihao' }));
       });
-      await page.waitForFunction(() => {
-        const echo = document.querySelector('#mirrorHost').shadowRoot.querySelector('#echo');
+      await mirrorDoc.waitForFunction(page, () => {
+        const echo = document.querySelector('#echo');
         return echo && echo.textContent === 'echo:nihao';
       }, { timeout: 6000 }).catch(() => {});
-      results.ime.composition = await page.evaluate(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('#echo').textContent);
-      await page.evaluate(() => {
-        const q = document.querySelector('#mirrorHost').shadowRoot.querySelector('#q');
+      results.ime.composition = await mirrorDoc.evaluate(page, () => document.querySelector('#echo').textContent);
+      await mirrorDoc.evaluate(page, () => {
+        const q = document.querySelector('#q');
         q.value = '你好';
         q.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
       });
-      await page.waitForFunction(() => {
-        const root = document.querySelector('#mirrorHost').shadowRoot;
+      await mirrorDoc.waitForFunction(page, () => {
+        const root = document;
         const echo = root.querySelector('#echo');
         const q = root.querySelector('#q');
         return echo && echo.textContent === 'echo:你好' && q && q.value === '你好';
       }, { timeout: 6000 });
-      results.ime.commit = await page.evaluate(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('#echo').textContent);
+      results.ime.commit = await mirrorDoc.evaluate(page, () => document.querySelector('#echo').textContent);
       results.ime.pass = results.ime.commit === 'echo:你好';
     } catch (error) { results.ime.error = error.message; }
 
@@ -74,15 +75,15 @@ async function main() {
       for (const size of [65553, 8 * 1024 * 1024]) {
         const text = UP_TEXT + 'x'.repeat(size - UP_TEXT.length);
         const digest = crypto.createHash('sha256').update(text).digest('hex');
-        await page.evaluate((name, text) => {
+        await mirrorDoc.evaluate(page, (name, text) => {
           const dt = new DataTransfer();
           dt.items.add(new File([text], name, { type: 'text/plain' }));
-          const f = document.querySelector('#mirrorHost').shadowRoot.querySelector('#f');
+          const f = document.querySelector('#f');
           f.files = dt.files;
           f.dispatchEvent(new Event('change', { bubbles: true }));
         }, UP_NAME, text);
-        await page.waitForFunction((name, size, digest) => {
-          const up = document.querySelector('#mirrorHost').shadowRoot.querySelector('#up-status');
+        await mirrorDoc.waitForFunction(page, (name, size, digest) => {
+          const up = document.querySelector('#up-status');
           return up && up.textContent.startsWith('GOT ' + name + ' ' + size + 'B:') && up.textContent.includes(digest);
         }, { timeout: 30000 }, UP_NAME, size, digest);
         results.upload.files.push({ size, sha256: digest, pass: true });
@@ -92,7 +93,7 @@ async function main() {
 
     // ---- Download ----
     try {
-      await page.click('#mirrorHost >>> #dl');
+      await mirrorDoc.click(page, '#dl');
       await page.waitForFunction((marker) => {
         return (window.__xyDownloads || []).some(d => d.state === 'saved' && d.name === 'p0-dl.txt' && d.text && d.text.includes(marker));
       }, { timeout: 12000 }, DL_TEXT);

@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const puppeteer = require('puppeteer');
 
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 async function main() {
   const url = process.env.MIRROR_URL;
   if (!url) throw new Error('Set MIRROR_URL to a mirror of test/fixtures/canvas2d.html');
@@ -41,26 +42,26 @@ async function main() {
     // 点击源站按钮创建 live canvas（此刻注入已完成：2d 上下文走指令流 patch）。
     // 镜像中 canvas 元素不带原 id（位图通道替换为 img；流通道保留 canvas）：
     // 按引擎标记定位。fixture = 1 个位图画布 + 1 个点击后创建的画布
-    await page.waitForFunction(() => {
+    await mirrorDoc.waitForFunction(page, () => {
       // v0.78：helpers 早注入+journal 后，加载期画布也走指令流（不再必现位图 img）
-      const b = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+      const b = document.querySelector('body');
       return b && b.querySelector('#mk');
     }, { timeout: 20000 });
-    await page.click('#mirrorHost >>> #mk');
+    await mirrorDoc.click(page, '#mk');
     if (expectStream) {
-      await page.waitForFunction(() => {
-        const b = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+      await mirrorDoc.waitForFunction(page, () => {
+        const b = document.querySelector('body');
         return b && b.querySelector('canvas[data-xy-canvas-stream]');
       }, { timeout: 20000 });
     } else {
-      await page.waitForFunction(() => {
-        const b = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+      await mirrorDoc.waitForFunction(page, () => {
+        const b = document.querySelector('body');
         return b && b.querySelectorAll('img[data-xy-canvas]').length >= 2;
       }, { timeout: 20000 });
     }
 
-    const kind = await page.evaluate((stream) => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    const kind = await mirrorDoc.evaluate(page, (stream) => {
+      const b = document.querySelector('body');
       if (stream) {
         const c = b.querySelector('canvas[data-xy-canvas-stream]');
         // v0.78：legacy（加载期创建）现也走流（早注入+journal 全量重放）；
@@ -80,12 +81,12 @@ async function main() {
     // 100KB/10s 预算）——引擎应停发指令流并转位图，镜像侧 canvas 原位换 img
     //（img 继承 data-xy-canvas-stream 且补 data-xy-canvas 标记）。仅流模式有意义。
     if (expectStream) {
-      await page.click('#mirrorHost >>> #mkheavy');
+      await mirrorDoc.click(page, '#mkheavy');
       // 超预算画布可能在追加补丁序列化时即占位 img（预算先于序列化触发），
       // 也可能先镜像为 canvas 再由 tile 触发原位替换——两种终态都是
       // img[data-xy-canvas]（流模式基线只有 legacy 1 个，heavy 到位后 ≥2）
-      const heavy = await page.waitForFunction(() => {
-        const b = document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('.xy-body');
+      const heavy = await mirrorDoc.waitForFunction(page, () => {
+        const b = document.querySelector('body');
         return b && b.querySelectorAll('img[data-xy-canvas]').length >= 1;
       }, { timeout: 15000 }).then(() => true).catch(() => false);
       results.heavyBudgetFlip = heavy;
@@ -95,8 +96,8 @@ async function main() {
 
     // 采样镜像 live 画布像素（stream 直接 getImageData；bitmap 过一层 drawImage）。
     // 首批指令可能晚于 canvas 元素插入到达：带重试（最多 ~3s）等首批重放落笔。
-    const sample = () => page.evaluate((stream) => {
-      const b = document.querySelector('#mirrorHost').shadowRoot.querySelector('.xy-body');
+    const sample = () => mirrorDoc.evaluate(page, (stream) => {
+      const b = document.querySelector('body');
       // v0.78：legacy 也走流后，querySelector 首个命中是 legacy(220x40)——
       // 采样坐标按 live(320x120) 设计，必须选 320 宽的流画布
       const el = stream ? [...b.querySelectorAll('canvas[data-xy-canvas-stream]')].find(c => c.width === 320) : b.querySelectorAll('img[data-xy-canvas]')[1];

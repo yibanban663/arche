@@ -20,7 +20,7 @@ const mirror = createMirror({
 | `originUrl` | 必填 | 固定 HTTP(S) 源站，可含路径，禁止 URL 凭据 |
 | `width` / `height` | `1280` / `800` | 初始视口整数，范围 320–2560 / 240–1600；连接后按访客上报调整 |
 | `maxSessions` | `3` | 正整数；包括断线保留会话，不是已验证容量 |
-| `sessionGraceMs` | `60000` | 断线保留毫秒数，整数 0–300000 |
+| `sessionGraceMs` | `60000` | 断线保留毫秒数，整数 0–300000（`0` = 不设时限）；没有单独配置 `graceMs` / `XY_GRACE_MS` 时，它就是断线保留时长（见“容量与页面生命周期”） |
 | `defaultMode` | `dom` | `dom`、`frame` 或 `dl`（指令流画面） |
 | `presentation` | `embedded` | 隐藏演示壳；`demo` 保留模式切换和统计 |
 | `allowedOrigins` | `[]` | 允许 `x-rbi-origin` 选取的源站列表；不是 WS Origin 校验 |
@@ -38,7 +38,7 @@ const mirror = createMirror({
 | `logger` | `console` | 实现 `log(...args)` 的对象；宿主负责过滤和脱敏 |
 | `imagePlaceholderBytes` | `16777216` | 隔离浏览器取到的图解码后（宽 × 高 × 4）超过这个字节数的，换成同尺寸的空白 SVG；访客拿到的仍是真实图片，排版与隔离页面一致。`0` 关 |
 | `canvasOpsBudget` / `glOpsBudget` / `glStream` | `100000` / `2000000` / `false` | 指令流的每画布 10 秒滚动字节预算，超限的画布回退位图；`glStream` 决定 WebGL 画布是否走指令流 |
-| `elbit` / `fontAlign` | `true` / `false` | 闭合影子根里的内容位图兜底；本地字体名向投递的字体归一 |
+| `elbit` / `fontAlign` | `false` / `false` | 位图兜底：空且透明的盒子按区域截图——声明式 closed shadow 宿主（`<template shadowrootmode="closed">`）的影子内容拿不到，只有这条路能到访客。缺省关：文字、表格列、空盒子由镜像文档自己画，开了之后页面上的空盒子也会被截成位图、变化时重截；本地字体名向投递的字体归一 |
 | `browserPoolSize` / `browserPoolTenants` / `browserPoolHibernateMs` | `2` / `4` / `0` | 常驻浏览器数（`0` = 一会话一浏览器）、每台浏览器的并发会话数（上下文，Cookie 与存储互相隔离）、闲置多久整台关闭（`0` 不关） |
 | `browserPoolStrict` / `browserPoolGroups` | `false` / `8` | 满租时等位、不另起浏览器；`sessionLaunchArgs` 的分组上限（见“宿主接口”） |
 | `sessionIdleEvictMs` | `0` | 会话无输入超过这个毫秒数就关掉它的页面：连接与登录态保留，访客下次操作时页面透明复活。`0` 不关 |
@@ -75,7 +75,7 @@ const mirror = createMirror({
 
 | 参数 | 环境变量 | 默认值 | 含义 |
 |---|---|---|---|
-| `graceMs` | `XY_GRACE_MS` | `0` | 断线保留多久可以原样续接；`0` = 不限时，只由会话满额淘汰 |
+| `graceMs` | `XY_GRACE_MS` | 同 `sessionGraceMs` | 断线保留多久可以原样续接。参数、环境变量、容量文件任一处给了合法值即算单独配置、以它为准；`0` = 不限时，只由会话满额淘汰。都没有给时与 `sessionGraceMs` 相同（演示服务即 `SESSION_GRACE_MS`，缺省 60000） |
 | `maxLivePages` | `XY_MAX_LIVE_PAGES` | `40` | 同时开着的页面上限，包括只等着访客的页面 |
 | `retainPageMs` | `XY_RETAIN_PAGE_MS` | `15000` | 断线后多久释放页面、只留登录态 |
 | `memoryBudgetMb` | `XY_MEMORY_BUDGET_MB` | `0` | 内存预算：放行一个页面之前，容器内存用量加上一页的预占必须低于它；`0` = 容器内存上限的 80% |

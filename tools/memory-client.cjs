@@ -7,6 +7,7 @@ const http = require('node:http');
 const { once } = require('node:events');
 const puppeteer = require('puppeteer');
 const probe = require('./profile-client.cjs');
+const mirrorDoc = require('./mirror-client.cjs'); // 镜像文档在 #mirrorFrame 里，见该文件头
 const output = process.env.EVIDENCE_DIR;
 assert.ok(output);
 fs.mkdirSync(output, { recursive: true });
@@ -51,11 +52,11 @@ const source = http.createServer(async (req, res) => {
         const page = await context.newPage(); await page.evaluateOnNewDocument(probe);
         await page.goto(url, { waitUntil: 'domcontentloaded' });
         await page.waitForFunction(() => document.querySelector('#connectionNotice').hidden
-          && document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('#source-id')?.textContent, { timeout: 30000, polling: 20 });
-        const id = await page.evaluate(() => document.querySelector('#mirrorHost').shadowRoot.querySelector('#source-id').textContent);
+          && document.getElementById('mirrorFrame').contentDocument.querySelector('#source-id')?.textContent, { timeout: 30000, polling: 20 });
+        const id = await page.evaluate(() => document.getElementById('mirrorFrame').contentDocument.querySelector('#source-id').textContent);
         assert.ok(!ids.has(id)); ids.add(id);
-        await page.click('#mirrorHost >>> #command');
-        await page.type('#mirrorHost >>> #command', 'memory');
+        await mirrorDoc.click(page, '#command');
+        await mirrorDoc.type(page, '#command', 'memory');
         return { context, page, id };
       }));
       await checkpoint(cycle, 'postLaunch');
@@ -71,9 +72,9 @@ const source = http.createServer(async (req, res) => {
           } catch (error) {
             result.failureDiagnostic = { user, index, ...await page.evaluate(() => ({
               probe: window.__profileRead(), visibility: document.visibilityState,
-              resultText: document.querySelector('#mirrorHost')?.shadowRoot?.querySelector('#result')?.textContent,
+              resultText: document.getElementById('mirrorFrame').contentDocument.querySelector('#result')?.textContent,
               notice: document.querySelector('#connectionText').textContent,
-              layers: [...(document.querySelector('#mirrorHost')?.shadowRoot?.querySelectorAll('canvas.xy-tiles') || [])].map(canvas => ({
+              layers: [...(document.getElementById('mirrorFrame').contentDocument?.querySelectorAll('canvas.xy-tiles') || [])].map(canvas => ({
                 width: canvas.width, height: canvas.height, pixel: [...canvas.getContext('2d').getImageData(1260, 20, 1, 1).data],
               })),
             })) };
