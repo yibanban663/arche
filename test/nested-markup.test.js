@@ -54,7 +54,8 @@ const PAGE = '<!doctype html><html><head><meta charset="utf-8"><style>'
 
 test('v0.164: the server renames what the HTML parser would restructure, and the client renames it back after parsing', () => {
   const start = helpersSource.indexOf("const XY_NEST = 'xy-nest-';");
-  const block = helpersSource.slice(start, helpersSource.indexOf('\n  function sanitizeClone(root) {', start));
+  // v0.176 起 sanitizeClone 带 base 参数（节点所在文档的地址）
+  const block = helpersSource.slice(start, helpersSource.indexOf('\n  function sanitizeClone(root, base) {', start));
   assert.ok(start > 0 && block.length > 400, 'the rename step is there');
   assert.ok(block.includes("const XY_NEST = 'xy-nest-';"), 'under a tag name the parser does not know');
   assert.ok(block.includes("if (within(el, isA, none)) swap(el, 'a');"), 'an anchor inside an anchor');

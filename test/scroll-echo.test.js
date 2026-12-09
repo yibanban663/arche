@@ -66,3 +66,36 @@ test('v0.120c: restoring container positions from a snapshot never pulls back a 
   assert.ok(restore.includes('window.__xyLocalScroll.get('), 'after a rebuild the client\'s last local position wins over a possibly stale server position');
   assert.ok(client.includes('w.__xyLocalScroll.set(sid, { top: Math.round(t.scrollTop), left: Math.round(t.scrollLeft), at: Date.now() });'), 'local positions are recorded by the container scroll listener');
 });
+
+test('v0.179: a wheel that scrolls locally marks local activity at once — before the scroll event is dispatched', () => {
+  // 此前只在滚动事件里打标记：从位置真的变了、到滚动事件派发到监听之间，服务端每秒一次的兜底位置上报带着旧位置到了，
+  // 镜像就被拽回去（见 scroll-stale-sync.test.js）。转给源站的滚轮不打：源站页面随后自己的滚动要同步过来。
+  const from = client.indexOf('const armLocalScroll = () => {');
+  assert.ok(from > 0, 'the helper exists');
+  const fn = client.slice(from, from + 700);
+  assert.ok(fn.includes("const m = document.getElementById('mirrorScroll');"), 'the mark lives on the same element the scroll-sync handler reads');
+  assert.ok(fn.includes('const t0 = Date.now(), was = m.__xyLocalAt;'), 'the previous mark is kept');
+  assert.ok(fn.includes('armTimer = setTimeout(() => { armTimer = 0; if (m.__xyLocalAt === t0) m.__xyLocalAt = was; }, 300);'), 'the provisional mark is withdrawn when no scroll event follows within 300 ms');
+  const fw = client.slice(client.indexOf('const forwardWheel = (doc) => {'), client.indexOf('forwardWheel(mirrorRoot); // v0.121'));
+  const arm = fw.indexOf('if (hit) armLocalScroll();'), ret = fw.indexOf('if (hit) return;'), fwd = fw.indexOf("send({ type: 'mouse', action: 'wheel'");
+  assert.ok(arm > 0 && arm < ret && ret < fwd, 'only the locally scrollable case arms the mark; the forwarded wheel does not');
+  assert.equal((fw.match(/armLocalScroll\(\)/g) || []).length, 1, 'the mark is armed in exactly one place in the wheel forwarder');
+});
+
+test('v0.179: the engine compares the scroll positions reported by the client and by the page in the same written form', () => {
+  // 访客端上报的 inner 条目是 {id, top, left}，页面上报的 scrollers 条目还带 path：此前直接比 JSON，内部有滚动容器的页面上
+  // 永远对不上，兜底上报每秒都发。现在只比页面位置和各容器的编号与位置（与顺序无关）。
+  const m = /const scrollKeyOf = \(x, y, list\) => \{[\s\S]*?\n  \};/.exec(server);
+  assert.ok(m, 'the key helper exists');
+  const key = new Function('return (' + m[0].replace('const scrollKeyOf = ', '').replace(/;\s*$/, '') + ');')();
+  assert.equal(key(0, 300, [{ id: 7, top: 120, left: 0 }]), key(0, 300, [{ id: 7, path: '0/1/2', top: 120, left: 0 }]), 'the client report and the page report of the same position have the same key');
+  assert.equal(key(0, 0, [{ id: 2, top: 5, left: 0 }, { id: 1, top: 0, left: 3 }]), key(0, 0, [{ id: 1, top: 0, left: 3 }, { id: 2, top: 5, left: 0 }]), 'the order of the containers does not matter');
+  assert.equal(key(0, 0, [[3, 40, 0]]), key(0, 0, [{ id: 3, top: 40, left: 0 }]), 'the old tuple form of the client report reads the same');
+  assert.notEqual(key(0, 0, [{ id: 1, top: 5, left: 0 }]), key(0, 0, [{ id: 1, top: 6, left: 0 }]), 'a container at another position is another key');
+  assert.notEqual(key(0, 1, []), key(0, 2, []), 'the page position is part of the key');
+  assert.equal(key('x', null, 'nope'), '0,0|[]', 'junk from a client is tolerated');
+  assert.equal(key(0, 0, [null, 5, { top: 1 }]), '0,0|[]', 'entries without an id are left out');
+  assert.ok(server.includes('lastScrollKey = scrollKeyOf(m.x, m.y, m.inner);'), 'the client report is keyed with it');
+  assert.ok(server.includes('const key = scrollKeyOf(st.sx, st.sy, st.scrollers);'), 'the page report is keyed with it');
+  assert.ok(!server.includes('JSON.stringify(st.scrollers || [])') && !server.includes('JSON.stringify(m.inner || [])'), 'the two sides are no longer compared as raw JSON');
+});

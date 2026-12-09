@@ -23,7 +23,8 @@ html,body{margin:0;background:#fff;color:#123} #a{position:absolute;left:20px;to
 </style></head><body><div id="a"></div><p style="margin:200px 20px 0;width:600px;font:16px/1.5 sans-serif">模式切换用例的页面文字</p></body></html>`;
 
 test('v0.166: the mode switch and the fidelity downgrade are the two callers that wait for a deferred full snapshot', () => {
-  assert.equal((source.match(/await startDomMirror\(true\)/g) || []).length, 2, 'exactly the two callers that report the result wait for the deferred snapshot');
+  // v0.178：收 DOM 的 collect 消息是第三个——它也要把“拍成没拍成”告诉采集方
+  assert.equal((source.match(/await startDomMirror\(true\)/g) || []).length, 3, 'the callers that report the result (mode switch, fidelity downgrade, and since v0.178 the collect message) wait for the deferred snapshot');
   assert.ok(/case 'mode': \{[\s\S]{0,1500}await startDomMirror\(true\)\)\) throw new Error\('全量快照未完成'\);\s*sendJson\(\{ type: 'mode', mode \}\);/.test(source), 'the mode switch reports success only after a snapshot really completed');
   assert.ok(source.includes("if (!(await startDomMirror(true))) throw new Error('全量快照未完成'); // v0.166 同上：等推迟的那次"), 'so does the fidelity downgrade');
   assert.ok(source.includes('return wait ? deferred : Promise.resolve();'), 'callers that do not look at the result still return at once inside the debounce window');

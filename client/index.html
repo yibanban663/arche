@@ -835,13 +835,30 @@
   const LAZY_OK = typeof IntersectionObserver === 'function'; // 没有观察器的旧浏览器：不收地址，照旧全取
   let lazyIo = null, lazyMo = null, lazyRaf = 0, lazyDoc = null;
   const lazyHosts = new Set(); // 影子树里查过收着地址的图片的宿主（整页查询进不了影子树，只查这些）
+  const LAZY_SEL = 'img[data-xy-lsrc],img[data-xy-lsrcset]'; // 收着地址的图：收了 src 的、只收了 srcset 的都算（v0.174）
+  // v0.174 <picture> 里的图不能只把 src 拿掉：浏览器做源选择失败，把它判成“加载失败”——加载失败的图只要样式给了宽度
+  // 就画出破图图标，还有 20 像素的自动最小高度（本机 Chrome 156 实验：属性 2560×20 的图条，宽 800 时本该 6.25，成了 20；
+  // 小米首页 5 段通栏图条，镜像比源站高 47 像素）。属性里写了宽高的换成一张同尺寸的透明占位图（内嵌 SVG，不走网络）：
+  // 是“已载入”状态，尺寸按属性比例算、没有图标、图自己的背景照常显示，和源站“正在下载”时一样。
+  // 没写宽高的占不了位，不收——照旧直接取（收了只能进失败状态）。
+  const LAZY_PH = 'data:image/svg+xml,';
+  const lazyDims = (img) => {
+    const w = /^\s*(\d+)\s*$/.exec(img.getAttribute('width') || ''), h = /^\s*(\d+)\s*$/.exec(img.getAttribute('height') || '');
+    return w && h && +w[1] > 0 && +h[1] > 0 ? [+w[1], +h[1]] : null;
+  };
+  const lazyParkable = (el) => !!el && el.tagName === 'IMG' && /^\s*lazy\s*$/i.test(el.getAttribute('loading') || '') && !(el.parentElement && el.parentElement.tagName === 'PICTURE' && !lazyDims(el));
+  const lazyPlaceholder = (img) => { const d = lazyDims(img); return d ? LAZY_PH + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="' + d[0] + '" height="' + d[1] + '"></svg>') : ''; };
   const lazyPark = (el) => {
     if (!LAZY_OK) return;
     try {
-      if (el.tagName === 'IMG' && /^\s*lazy\s*$/i.test(el.getAttribute('loading') || '')) {
+      if (lazyParkable(el)) {
         if (el.hasAttribute('srcset')) { el.setAttribute('data-xy-lsrcset', el.getAttribute('srcset')); el.removeAttribute('srcset'); }
-        if (el.hasAttribute('src')) { el.setAttribute('data-xy-lsrc', el.getAttribute('src')); el.removeAttribute('src'); }
-      } else if (el.tagName === 'SOURCE' && el.hasAttribute('srcset') && el.parentElement && el.parentElement.tagName === 'PICTURE' && el.parentElement.querySelector('img[loading="lazy" i]')) {
+        const inPic = el.parentElement && el.parentElement.tagName === 'PICTURE', ph = inPic ? lazyPlaceholder(el) : '';
+        if (el.hasAttribute('src')) {
+          if (ph) { el.setAttribute('data-xy-lsrc', el.getAttribute('src')); el.setAttribute('src', ph); }
+          else { el.setAttribute('data-xy-lsrc', el.getAttribute('src')); el.removeAttribute('src'); }
+        } else if (ph) el.setAttribute('src', ph); // 只有 srcset 的：没有地址可收，占位图只是不让它进失败状态
+      } else if (el.tagName === 'SOURCE' && el.hasAttribute('srcset') && el.parentElement && el.parentElement.tagName === 'PICTURE' && lazyParkable(el.parentElement.querySelector('img[loading="lazy" i]'))) {
         el.setAttribute('data-xy-lsrcset', el.getAttribute('srcset')); el.removeAttribute('srcset');
       }
     } catch (e) {}
@@ -852,6 +869,7 @@
       if (pic) for (const s of pic.querySelectorAll('source[data-xy-lsrcset]')) { s.setAttribute('srcset', s.getAttribute('data-xy-lsrcset')); s.removeAttribute('data-xy-lsrcset'); }
       if (img.hasAttribute('data-xy-lsrcset')) { img.setAttribute('srcset', img.getAttribute('data-xy-lsrcset')); img.removeAttribute('data-xy-lsrcset'); }
       if (img.hasAttribute('data-xy-lsrc')) { img.setAttribute('src', img.getAttribute('data-xy-lsrc')); img.removeAttribute('data-xy-lsrc'); }
+      else if (String(img.getAttribute('src') || '').startsWith(LAZY_PH)) img.removeAttribute('src'); // v0.174 只收了 srcset 的图：占位图撤掉
     } catch (e) {}
   };
   const lazyObserve = (img) => { if (lazyIo) { try { lazyIo.observe(img); } catch (e) {} lazySchedule(); } };
@@ -859,8 +877,8 @@
   const lazyScan = (node) => {
     if (!lazyIo || !node || (node.nodeType !== 1 && node.nodeType !== 11)) return;
     try {
-      if (node.nodeType === 1 && node.matches('img[data-xy-lsrc]')) lazyObserve(node);
-      node.querySelectorAll('img[data-xy-lsrc]').forEach(lazyObserve);
+      if (node.nodeType === 1 && node.matches(LAZY_SEL)) lazyObserve(node);
+      node.querySelectorAll(LAZY_SEL).forEach(lazyObserve);
       node.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) { lazyHosts.add(el); lazyScan(el.shadowRoot); } });
     } catch (e) {}
   };
@@ -884,10 +902,10 @@
     const vw = w.innerWidth, vh = w.innerHeight, M = LAZY_MARGIN;
     const imgs = [];
     try {
-      for (const im of doc.querySelectorAll('img[data-xy-lsrc]')) imgs.push(im);
+      for (const im of doc.querySelectorAll(LAZY_SEL)) imgs.push(im);
       for (const h of lazyHosts) {
         if (!h.isConnected) { lazyHosts.delete(h); continue; }
-        if (h.shadowRoot) for (const im of h.shadowRoot.querySelectorAll('img[data-xy-lsrc]')) imgs.push(im);
+        if (h.shadowRoot) for (const im of h.shadowRoot.querySelectorAll(LAZY_SEL)) imgs.push(im);
       }
     } catch (e) { return; }
     for (const img of imgs) {
@@ -904,7 +922,7 @@
     if (!LAZY_OK || !mirrorBody) return;
     if (!lazyIo) {
       try {
-        lazyIo = new IntersectionObserver((entries) => { for (const en of entries) if (en.isIntersecting && en.target.hasAttribute('data-xy-lsrc')) { lazyIo.unobserve(en.target); lazyRestore(en.target); } }, { rootMargin: LAZY_MARGIN + 'px' });
+        lazyIo = new IntersectionObserver((entries) => { for (const en of entries) if (en.isIntersecting && en.target.matches(LAZY_SEL)) { lazyIo.unobserve(en.target); lazyRestore(en.target); } }, { rootMargin: LAZY_MARGIN + 'px' });
       } catch (e) { lazyIo = null; return; }
     }
     lazyScan(mirrorBody);
@@ -1229,21 +1247,66 @@ async function replayGlOps(st, ops, reset) {
   } finally { st.busy = false; }
 }
 
-function ensureMirrorDoc() {
+// v0.175 镜像文档的文档类型跟源站走。此前镜像文档一律按 <!DOCTYPE html> 建（v0.98 只解决了 about:blank 没有文档类型这件事），
+// 源站的文档类型从没有带过来。文档类型决定文档模式：标准、有限怪异（XHTML 1.0 Transitional 这一类带系统标识的）、怪异。
+// 同一份内容在不同的模式里排版不同——本机 Chrome 156 实验：一段里只有一张 150×150 的行内图，标准模式这段 159.8 高
+// （给文字的下沿留了位置，serif 字体 160.8），有限怪异与怪异模式 150 高。外部站点实测：阮一峰首页的文档类型是 XHTML 1.0
+// Transitional，页脚里只有一张图的那段镜像比源站高 10.8 像素，首页整页高 968 对 960；版面校验采到这种段落就算不一致，触发整页
+// 重同步（开了保真降级的宿主直接降成像素直出）。访客在镜像里看到的和直接打开源站不一样——是镜像这一侧不对。
+// 文档类型只认 HTML 序列化算法的那一种写法：名字，可选的公共标识（跟在 PUBLIC 后面）与系统标识（双引号；有公共标识时系统标识可以没有）；
+// 空串 = 源站没有文档类型。不合这个写法的（不该有）按 <!DOCTYPE html> 建，和 v0.98 一样；不往镜像文档里写任何别的东西。
+const mirrorDocTypeOk = (t) => typeof t === 'string' && t.length <= 400 && (t === '' || /^<!DOCTYPE [a-z][a-z0-9]*( PUBLIC "[^"<>]*"( "[^"<>]*")?| "[^"<>]*")?>$/.test(t));
+// 一个镜像文档现在的文档类型（同一写法）
+function mirrorDocType(doc) {
+  try { const dt = doc && doc.doctype; return dt ? '<!DOCTYPE ' + dt.name + (dt.publicId ? ' PUBLIC "' + dt.publicId + '"' : '') + (dt.systemId ? ' "' + dt.systemId + '"' : '') + '>' : ''; } catch (e) { return '<!DOCTYPE html>'; }
+}
+// 把一个还空白的镜像文档写成这个文档类型（空串 = 不带文档类型，怪异模式）。
+// 写过之后文档的地址才是入口页的地址（about:blank 文档经 document.open() 写入后，地址变成入口页的）——镜像里没改写过的
+// 相对地址靠它才解析得了，验证脚本也靠“地址不是 about:blank 了”认出镜像已经建好。所以没有文档类型的页面也要写一遍。
+// 记号 __xyBuilt：开头的空白 about:blank 与“写成不带文档类型”的文档看文档类型分不出来，用它分写没写过。
+function writeMirrorDoc(doc, docType) {
+  doc.open(); doc.write((docType || '') + '<html><head></head><body></body></html>'); doc.close();
+  try { doc.__xyBuilt = true; } catch (e) {}
+}
+// 这份快照的文档类型与镜像文档现在的文档类型一致吗（字段缺省 = 老服务端，算一致，不动）
+function mirrorDocTypeIs(docType) {
+  if (docType === undefined) return true;
+  try { const f = document.getElementById('mirrorFrame'); return !!f && mirrorDocType(f.contentDocument) === (mirrorDocTypeOk(docType) ? docType : '<!DOCTYPE html>'); } catch (e) { return false; }
+}
+function ensureMirrorDoc(docType) {
   const frame = document.getElementById('mirrorFrame');
   if (!frame) return null;
   let doc = frame.contentDocument;
-  // v0.98: about:blank 没有 DOCTYPE → 怪异模式(BackCompat)。怪异模式下表格不继承
-  // line-height/字号：项目列表行高 62px（源站 68px）、整表矮 13%，报告中心表头和
-  // 日期被折行。实测把同一份镜像内容放进带 DOCTYPE 的文档，行高/表头/整表高度
-  // 立刻与源站逐像素一致。仅在镜像文档还是空白时换成标准模式空文档；已建好的
-  // 镜像绝不动。
-  try {
-    if (doc && doc.compatMode === 'BackCompat' && doc.head && doc.body && !doc.head.children.length && !doc.body.children.length) {
-      doc.open(); doc.write('<!DOCTYPE html><html><head></head><body></body></html>'); doc.close();
-      doc = frame.contentDocument;
-    }
-  } catch (eD) {}
+  const blank = !!(doc && doc.head && doc.body && !doc.head.children.length && !doc.body.children.length);
+  if (docType === undefined) {
+    // v0.98: about:blank 没有 DOCTYPE → 怪异模式(BackCompat)。怪异模式下表格不继承
+    // line-height/字号：项目列表行高 62px（源站 68px）、整表矮 13%，报告中心表头和
+    // 日期被折行。实测把同一份镜像内容放进带 DOCTYPE 的文档，行高/表头/整表高度
+    // 立刻与源站逐像素一致。仅在镜像文档还是空白时换成标准模式空文档；已建好的
+    // 镜像绝不动。
+    try {
+      if (blank && doc.compatMode === 'BackCompat') { writeMirrorDoc(doc, '<!DOCTYPE html>'); doc = frame.contentDocument; }
+    } catch (eD) {}
+  } else {
+    const want = mirrorDocTypeOk(docType) ? docType : '<!DOCTYPE html>';
+    try {
+      if (blank) {
+        // 还空白：按源站的文档类型建。源站没有文档类型的也写一遍（不带文档类型的空文档，同样是怪异模式），理由见 writeMirrorDoc
+        if (!doc.__xyBuilt || mirrorDocType(doc) !== want) { writeMirrorDoc(doc, want); doc = frame.contentDocument; }
+      } else if (mirrorDocType(doc) !== want) {
+        // v0.175 已建好的镜像文档是另一种文档类型（同一会话里从标准模式的页面走到了有限怪异/怪异的页面，或反过来）：
+        // 不在原文档上用 document.open() 换。本机 Chrome 156 实验：换完文档对象和 window 还是原来那两个，监听却全没了
+        // （文档上的、元素上的、window 上的都收不到事件），文档对象上的自定义属性还在（__xyWired 还是 true，接线会被
+        // 当成已经做过）——哪些要重挂得一处一处数，漏一处就是某种输入不再转发。换一个 iframe：连文档带 window 都是新的，
+        // 下面的重建和接线照第一次的样子再走一遍（mirrorWired 放开，监听只挂在新文档上；旧文档连同它的监听一起丢弃）。
+        const fresh = frame.cloneNode(false);
+        frame.replaceWith(fresh);
+        mirrorWired = false;
+        doc = fresh.contentDocument;
+        try { writeMirrorDoc(doc, want); doc = fresh.contentDocument; } catch (eW) {}
+      }
+    } catch (eD) {}
+  }
   if (!doc || !doc.documentElement || !doc.head || !doc.body) return null;
   mirrorRoot = doc;
   // v0.171 镜像文档不做滚动锚定：*{overflow-anchor:none}（这个属性不继承，滚动容器只看自己身上的值——只在 html 上设，
@@ -1409,8 +1472,8 @@ function installMirrorStyles(doc, css) {
     doc.head.appendChild(st);
   }
 }
-function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docStyle, bodyClass, bodyAttrs, bodyStyleAttr) {
-    const doc = ensureMirrorDoc();
+function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType) {
+    const doc = ensureMirrorDoc(docType); // v0.175 按源站的文档类型建（缺省 = 老服务端，照 v0.98）；类型变了这里换的是另一个文档
     if (!doc) return;
     // 镜像是无脚本 iframe 里的真实文档。html/:root/body、position:fixed、100vh
     // 按源站样式生效，不再塞进 position:relative 的 .xy-body。
@@ -1640,6 +1703,23 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docSty
         // 把滚轮转发给源站——缩放/轮播/地图/节点图这类靠滚轮交互的组件此前在镜像里完全收不到
         // 滚轮（React Flow 缩放失效，实测 8 次滚轮 scale 不变）。本地能滚的一律不拦：原生滚动
         // 零延迟、不双滚。监听是 passive 的，不阻塞浏览器在合成器线程上开始滚动。
+        // v0.179 本地滚得动的滚轮：先给“本地滚动活跃”标记（见 noteLocalScroll）打一个临时值（300 毫秒）。真有滚动事件跟上来，
+        // 滚动监听里换成正式的；没有跟上来（判断错了、页面已经在边上）就退回原来的值，不影响服务端自己的滚动同步过来。
+        // 此前只在滚动事件里打：从位置真的变了、到滚动事件派发到监听之间（正常一帧；访客页面正忙着打补丁时更久），
+        // 镜像里已经是新位置、这里还不知道——服务端每秒一次的兜底位置上报正好落在这一段里时带的是旧位置，镜像被拽回旧位置
+        // （实测：刚打开的页面滚到底部马上去点，镜像被拽回页顶，点到的是留白块）。
+        // 只在本地会滚时打：转给源站的滚轮（缩放、轮播、地图、节点图）之后是源站页面自己滚，那正是要同步过来的，不能挡
+        let armTimer = 0;
+        const armLocalScroll = () => {
+          try {
+            const m = document.getElementById('mirrorScroll');
+            if (!m) return;
+            const t0 = Date.now(), was = m.__xyLocalAt;
+            m.__xyLocalAt = t0;
+            if (armTimer) clearTimeout(armTimer);
+            armTimer = setTimeout(() => { armTimer = 0; if (m.__xyLocalAt === t0) m.__xyLocalAt = was; }, 300);
+          } catch (e) {}
+        };
         const forwardWheel = (doc) => {
           doc.addEventListener('wheel', (e) => {
             if (frameMode) return;
@@ -1662,6 +1742,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docSty
               if (scrolls(n, dy, true, false) || scrolls(n, dx, false, false)) { hit = true; break; }
             }
             if (!hit && (scrolls(root, dy, true, true) || scrolls(root, dx, false, true))) hit = true;
+            if (hit) armLocalScroll(); // v0.179 这一下会本地滚动：滚动事件派发之前先把标记打上（见上）
             if (hit) return;
             const k = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? (root.clientHeight || 800) : 1);
             send({ type: 'mouse', action: 'wheel', x: e.clientX, y: e.clientY, dx: Math.round(dx * k), dy: Math.round(dy * k) });
@@ -2166,7 +2247,7 @@ function buildMirror(css, html, docClass, docAttrs, newBodyId, bodyStyle, docSty
     if (a.nodeType === 3) { if (a.nodeValue !== b.nodeValue) a.nodeValue = b.nodeValue; return; }
     if (a.nodeType !== 1 || b.nodeType !== 1 || a.tagName !== b.tagName) return false;
     morphAttrs(a, b);
-    if (a.hasAttribute('data-xy-lsrc')) lazyObserve(a); // v0.161 合并后地址换了（重新收起来）的图片：重新交给观察器，没有节点增删、观察器自己看不到
+    if (a.hasAttribute('data-xy-lsrc') || a.hasAttribute('data-xy-lsrcset')) lazyObserve(a); // v0.161 合并后地址换了（重新收起来）的图片：重新交给观察器，没有节点增删、观察器自己看不到
     // 影子/模板结构变化不可原地合并：交给上层整体替换
     // v0.167 closed 宿主也算：旧的有没有影子根查不出来、新的声明式模板解析时已被消费，靠解析时打的记号认（isShadowHost）
     if (isShadowHost(a) || isShadowHost(b)) return false;
@@ -2910,7 +2991,7 @@ el.style.color = 'transparent'; el.style.textShadow = 'none';
             // 来源）。css+html 与上一次已应用快照一致时跳过重建，仅跟随滚动/标题。
             // v0.17 带宽：cssSame=true 时用缓存 css（服务端仅 html 变化的重拍不重发 css）
             const css = (j.css !== undefined && j.css !== null) ? j.css : lastCss;
-            const snapKey = css + '\u0000' + j.html;
+            const snapKey = css + '\u0000' + j.html + '\u0000' + (j.docType === undefined ? '' : j.docType); // v0.175 文档类型也算进“同一份内容”：内容一样、文档类型不同的两页不能当成同一份快照跳过
             if (!j.frame && !frameMode && lastSnapKey === snapKey && mirrorBody) {
               pageScrollTo(j.sx || 0, j.sy || 0); // v0.137 只跟随滚动/标题：写到镜像文档自己的滚动器
               if (j.title != null && document.title !== j.title) document.title = j.title;
@@ -2963,8 +3044,8 @@ el.style.color = 'transparent'; el.style.textShadow = 'none';
               // v0.93: 已有镜像且同路径 → 原地 morph（元素身份保留，CSS 过渡/动画
               // 不被整树重建打断）；首次构建或 morph 不适用才整树重建
               let morphed = false;
-               try { if (samePath) morphed = morphMirror(css, j.html, j.docClass, j.docAttrs, j.bodyId, j.bodyStyle, j.docStyle, j.bodyClass, j.bodyAttrs, j.bodyStyleAttr); } catch (eM) { morphed = false; }
-               if (!morphed) buildMirror(css, j.html, j.docClass, j.docAttrs, j.bodyId, j.bodyStyle, j.docStyle, j.bodyClass, j.bodyAttrs, j.bodyStyleAttr);
+               try { if (samePath && mirrorDocTypeIs(j.docType)) morphed = morphMirror(css, j.html, j.docClass, j.docAttrs, j.bodyId, j.bodyStyle, j.docStyle, j.bodyClass, j.bodyAttrs, j.bodyStyleAttr); } catch (eM) { morphed = false; } // v0.175 同路径但文档类型不同（罕见）的快照不走原地合并：文档换不成另一种模式
+               if (!morphed) buildMirror(css, j.html, j.docClass, j.docAttrs, j.bodyId, j.bodyStyle, j.docStyle, j.bodyClass, j.bodyAttrs, j.bodyStyleAttr, j.docType);
               // v0.75 语义恢复：快照就绪=镜像已构建，online/交互通道立即恢复。
               // v0.76 首版曾把 import 等待插在 snapshotReady 之前——慢环境下
               // availability 迟迟不置位，期间 send() 静默丢弃一切输入（实测
@@ -2987,7 +3068,7 @@ el.style.color = 'transparent'; el.style.textShadow = 'none';
               lastSnapAppliedAt = Date.now();
               // v0.53 F5 缓存：节流 1.5s 存最后快照；pagehide 兜底即时存。
               // 刷新时新文档首帧同步重建，消除「旧页销毁→WS 快照到达」的纯底色空窗
-              lastSnapData = { path: location.pathname + location.search, key: snapKey, css, html: j.html, docClass: j.docClass || '', docAttrs: j.docAttrs || '', bodyId: j.bodyId, bodyStyle: j.bodyStyle || '', bodyClass: j.bodyClass, bodyAttrs: j.bodyAttrs, bodyStyleAttr: j.bodyStyleAttr, docStyle: j.docStyle, title: j.title, sx: j.sx || 0, sy: j.sy || 0 };
+              lastSnapData = { path: location.pathname + location.search, key: snapKey, css, html: j.html, docClass: j.docClass || '', docAttrs: j.docAttrs || '', bodyId: j.bodyId, bodyStyle: j.bodyStyle || '', bodyClass: j.bodyClass, bodyAttrs: j.bodyAttrs, bodyStyleAttr: j.bodyStyleAttr, docType: j.docType, docStyle: j.docStyle, title: j.title, sx: j.sx || 0, sy: j.sy || 0 };
               const nowSnapSave = Date.now();
               if (nowSnapSave - lastSnapSaveAt > 1500) {
                 lastSnapSaveAt = nowSnapSave;
@@ -3439,7 +3520,7 @@ el.style.color = 'transparent'; el.style.textShadow = 'none';
       lastSnapKey = cachedSnap.key;
       snapshotReady = true; // 缓存内容已上屏，首帧即视为同步就绪（快照确认到达时走去重闭环）
       setMode('dom');
-      buildMirror(cachedSnap.css, cachedSnap.html, cachedSnap.docClass, cachedSnap.docAttrs, cachedSnap.bodyId, cachedSnap.bodyStyle, cachedSnap.docStyle, cachedSnap.bodyClass, cachedSnap.bodyAttrs, cachedSnap.bodyStyleAttr);
+      buildMirror(cachedSnap.css, cachedSnap.html, cachedSnap.docClass, cachedSnap.docAttrs, cachedSnap.bodyId, cachedSnap.bodyStyle, cachedSnap.docStyle, cachedSnap.bodyClass, cachedSnap.bodyAttrs, cachedSnap.bodyStyleAttr, cachedSnap.docType);
       if (cachedSnap.title) document.title = cachedSnap.title;
     }
   } catch (e) {}

@@ -48,7 +48,7 @@ const PAGE = '<!doctype html><html><head><meta charset="utf-8"><style>'
   + '</script></body></html>';
 
 test('v0.171: the mirror document carries a constructed sheet that switches scroll anchoring off, outside the DOM', () => {
-  const at = client.indexOf('function ensureMirrorDoc() {');
+  const at = client.indexOf('function ensureMirrorDoc(docType) {'); // v0.175 起带文档类型参数（镜像文档按源站的文档类型建）
   assert.ok(at > 0, 'ensureMirrorDoc exists');
   const body = client.slice(at, client.indexOf('\n}\n', at));
   assert.ok(body.includes("sh.replaceSync('*{overflow-anchor:none}');"), 'the rule reaches every element — the property is not inherited, so each scroll container of the mirror document has to carry it');

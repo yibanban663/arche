@@ -33,6 +33,7 @@ flowchart LR
 - **Short reconnects:** the same page can resume its in-memory browser session after a brief WebSocket interruption. Commands are never automatically replayed.
 - **Explicit ownership:** importing the package starts no listeners or browsers. The host creates instances and closes them explicitly.
 - **Optional font obfuscation:** available with a separately built font pool; it is not encryption.
+- **Collect mode** (host option `collector`): the instance faces no visitors — the page's data requests are answered by the host instead of going to the origin, and the host takes script-less full-page DOM when it needs one; credentials stay with the host. Off by default; see the [API docs](docs/API.md).
 
 ## Embed the library
 

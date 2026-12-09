@@ -25,6 +25,34 @@ export interface SharedPageQuery {
   path: string;
 }
 
+/** v0.178 collect mode: what `sessionData` returns for one session. */
+export interface CollectorSession {
+  /** Written into localStorage before the page's scripts run, on the session's origin only. Values are strings (numbers and booleans are stringified). */
+  storage?: Record<string, string>;
+  /**
+   * Answers one data request of the page. `call` is `{ method, url, headers, type, body }` with `type` one of
+   * 'xhr' | 'fetch' | 'eventsource' | 'websocket' and `body` a string or null. Resolve with `{ status, headers?, body? }`
+   * (set-cookie and encoding / length headers are dropped before the page sees them), with null to deny (403), or reject (502).
+   */
+  data: (call: { method: string; url: string; headers: Record<string, string>; type: string; body: string | null }) =>
+    Promise<{ status: number; headers?: Record<string, string>; body?: string | Buffer } | null>;
+}
+
+/** v0.178 collect mode. Off unless `collector` is given; cannot be combined with warm pages or shared viewing. */
+export interface CollectorOptions {
+  /**
+   * Asked once per session with the visitor's `hello` (5 s to answer): returns the localStorage entries to seed and the `data` hook.
+   * Null, undefined, a throw or a result without `data` refuses the session before anything is loaded (`COLLECTOR_DENIED`).
+   */
+  sessionData: (hello: Record<string, unknown>) => CollectorSession | null | undefined;
+  /** The page's data traffic and its DOM must each have been quiet for this long before a snapshot is taken; both windows count from their own last activity. Default 300 ms. */
+  quietMs?: number;
+  /** Longest a `collect` waits for a quiet page; past it the snapshot is taken as the page is (`settled: 'timeout'`). Default 8000 ms. */
+  maxWaitMs?: number;
+  /** How long the engine waits for `data` to answer one request; past it the page gets 504. Default 15000 ms. */
+  bridgeTimeoutMs?: number;
+}
+
 export interface MirrorOptions {
   /** Required; one fixed HTTP(S) source per instance. */
   originUrl: string;
@@ -181,6 +209,13 @@ export interface MirrorOptions {
   pageMemReserveMb?: number;
   /** When memory runs out and a session is waiting, the online page that has gone this long without input gives way and is rebuilt on its visitor's next action. 0 (default) = never. */
   pageIdleYieldMs?: number;
+  /**
+   * Collect mode: this engine instance faces no visitors. A host service connects only to take script-less full-page DOM snapshots.
+   * The page's data requests (fetch / xhr / SSE / WebSocket) never reach the origin: each one is handed to `sessionData(...).data(call)`,
+   * which answers with status, headers and body; the browser only holds what the host seeded into localStorage. The `collect` message
+   * waits for the page to settle and answers with one full snapshot (`collect-done`). Off by default.
+   */
+  collector?: CollectorOptions;
   /**
    * KEY=VALUE file whose entries override the capacity settings above (and MAX_SESSIONS, CHROME_TENANTS, BROWSER_POOL, …) at start,
    * so that limits can be changed by editing a file and restarting instead of recreating the container. Invalid lines are ignored and reported in the log.

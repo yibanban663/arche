@@ -66,8 +66,12 @@ run_client trap trap
 # 引擎侧日志断言（消息级断言在 cjs 内）；容器 stdout 刷进 docker log store
 # 有秒级时滞，带重试
 log_wait() { # $1 容器  $2 模式
+  local logs
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    if docker logs "$1" 2>&1 | grep -aq "$2"; then return 0; fi
+    # 先把日志整个取下来再匹配。不能写成 docker logs … | grep -q：grep 一命中就退出并关掉管道，
+    # 日志比已经写进管道的多时 docker logs 被 SIGPIPE 打断，上面的 pipefail 就把整条管道算成失败——机器忙时日志刷得慢，这一步会偶发红
+    logs=$(docker logs "$1" 2>&1) || true
+    if [[ "$logs" =~ $2 ]]; then return 0; fi
     sleep 1
   done
   echo "FAIL: $1 无匹配日志: $2"; docker logs "$1" 2>&1 | grep -a fidelity | tail -5; return 1

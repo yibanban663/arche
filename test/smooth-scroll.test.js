@@ -174,9 +174,13 @@ test('v0.155: the mirror’s own write is still not reported back as a scroll', 
   if (!h) return;
   const a = await h.open();
   await ready(a);
+  const reportedAt = Date.now() - a.t0;
   a.ws.send(JSON.stringify({ type: 'scroll', x: 0, y: 1200 })); // 访客滚轮滚动后的上报：服务端页面跟过去
   await sleep(700);
-  assert.equal(a.scrolls().length, 0, 'nothing comes back for the position the visitor reported itself' + h.tail());
+  // 只数上报之后到达的、位置等于这次写进去的位置的。页面起来约 1 秒后引擎会补报一次初始位置（页顶）：平时它落在这次上报
+  // 之后，页面已经不在页顶，被去重吞掉；机器慢时它抢在上报之前发出来（实测导航 453ms 的那一次）。那是初始位置，不是这次写入的回声
+  const echoed = a.scrolls().filter((s) => s.at > reportedAt && s.sy === 1200);
+  assert.equal(echoed.length, 0, 'nothing comes back for the position the visitor reported itself' + h.tail());
   a.stop();
 });
 
@@ -191,7 +195,10 @@ test('v0.155: a container the page scrolls smoothly is reported frame by frame t
   assert.ok(go > 0 && box > 0, 'the link and the scrolling box are in the snapshot' + h.tail());
   a.ws.send(JSON.stringify({ type: 'scroll', x: 0, y: 0, inner: [{ id: box, top: 100, left: 0 }] })); // 访客滚动过这个容器后的上报
   await sleep(500);
-  assert.equal(a.scrolls().length, 0, 'the mirror’s write into the container is not echoed' + h.tail());
+  // 同上一条：引擎在页面起来约 1 秒后会补报一次初始位置，机器慢时它落在这 500ms 里（镜像里整套用例一起跑时每十几回遇到一回）。
+  // 那是初始位置，不是这次写入的回声——只数“容器还在写进去的那个位置”的上报
+  const echoed = a.scrolls().filter((s) => s.scrolls.some((c) => Number(c.id) === box && Math.abs(Number(c.top) - 100) <= 1));
+  assert.equal(echoed.length, 0, 'the mirror’s write into the container is not echoed' + h.tail());
   // 访客刚滚完这个容器（上报）马上点目录：站点自己发起的平滑滚动不能跟着被回声窗口吞掉
   a.ws.send(JSON.stringify({ type: 'scroll', x: 0, y: 0, inner: [{ id: box, top: 200, left: 0 }] }));
   click(a, go, 100, 15, 0, 0); // 目录点的是容器里的目标

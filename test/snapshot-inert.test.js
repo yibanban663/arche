@@ -150,7 +150,7 @@ test('v0.157: the snapshot clone is built in an inert document — nodes there d
   const h = rd('lib/page-helpers.js');
   assert.ok(h.includes("if (!xyInert) { try { xyInert = document.implementation.createHTMLDocument(''); } catch (e) { xyInert = document; } }"), 'an inert document is created for the clones, and the page’s own document is the fallback');
   assert.ok(h.includes('try { return d.importNode(node, true); } catch (e) { return node.cloneNode(true); }'), 'nodes are imported into it');
-  const at = h.indexOf('function sanitizeClone(root) {');
+  const at = h.indexOf('function sanitizeClone(root, base) {'); // v0.176 起带 base 参数（节点所在文档的地址）
   assert.ok(at > 0, 'sanitizeClone is there');
   const head = h.slice(at, at + 900);
   assert.ok(head.includes('? (() => { const f = inertDoc().createDocumentFragment(); for (const c of root.childNodes) f.appendChild(cloneInto(c)); return f; })()'), 'a shadow root is cloned child by child into a fragment of the inert document');

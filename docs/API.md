@@ -98,6 +98,26 @@ const mirror = createMirror({
 
 共看的页面不携带任何访客自己的状态；退出路径不会成为共用页。交接票据只能兑换一次，日志里只记次数，不记 Cookie 或票据的值。
 
+## 收 DOM 模式
+
+`collector` 打开时这个引擎实例不对人：宿主一侧的服务自己接访客的连接，需要某一页的 DOM 时才连进来，收一份去掉脚本的整页快照（`collect` 消息，见[协议](PROTOCOL.md)）。缺省关，由宿主显式打开。
+
+| 参数 | 默认值 | 含义 |
+|---|---|---|
+| `collector.sessionData` | 必填 | 每个会话建立时带着访客的 `hello` 问宿主一次（5 秒内作答）。返回 `{ storage, data }`：`storage` 在页面脚本运行之前写进 localStorage（只写原样的键值，数字、布尔值按字符串写）；`data` 答复页面发出的每一个数据请求。返回空值、抛错或没给 `data`，会话不建立（`COLLECTOR_DENIED`），这时页面什么都还没打开 |
+| `collector.quietMs` | `300` | 数据不再来、DOM 不再变，各满这么久才算页面静止。两个窗口从各自的最后一次动静起同时计 |
+| `collector.maxWaitMs` | `8000` | 一次快照最多等页面静止多久，过了就按当时的样子拍（`collect-done.settled` 为 `timeout`）。不得小于 `quietMs` |
+| `collector.bridgeTimeoutMs` | `15000` | `data` 多久不答复，页面得到 504 |
+
+开着时的行为：
+
+- 页面里的数据请求（`fetch` / `xhr` / `EventSource` / `WebSocket`）一律不发给源站，逐个交给 `data(call)`，`call` 是 `{ method, url, headers, type, body }`。答复 `{ status, headers, body }` 原样喂回页面（`set-cookie` 与压缩、长度、连接控制一类的头去掉）；返回 `null` 页面得到 403，抛错 502；请求体超过 1 MiB 得到 413。跨源请求的预检（`OPTIONS`）由引擎自己放行——发不发出去仍由宿主决定；WebSocket 直接断开。
+- 凭证不进浏览器：页面脚本读到的只有 `storage` 里预置的内容，真凭证由宿主在答复时自己加上。
+- 页面不经服务工作线程发请求（工作线程里发出的请求不在拦截范围内）。`collect` 消息 = 等页面静止再拍一张全量快照，回 `collect-done`（`ok` 拍成与否、`settled` 为 `quiet` 或 `timeout`、`path` 页面此刻的地址）；可带 `wait`（毫秒）要求至少等这么久。首拍之前同样等页面静止——单页应用先是骨架，数据回灌回来才上屏。正在收的页面不按闲置让出。收 DOM 的会话每张快照都带样式。
+- 不能与预热页（`sessionWarmup`）、共看（`sharedPage`）同开，同时给了就报错。
+
+哪些数据请求放行、答复里带什么，由宿主在 `data` 里决定；这个选项不是访问控制。
+
 ## 镜像里的懒加载
 
 镜像建在一个不带 `allow-scripts` 的沙箱 iframe 里（镜像里的脚本不运行）。浏览器把这种文档当作“脚本禁用”来处理，页面上 `<img loading="lazy">` 的原生懒加载因此不生效。访客端自己补上这一层：进镜像之前把这类图片的地址先收起来，装进镜像之后按离视口的远近放回（提前量 1250 像素，与浏览器原生在快速网络上一致），`<picture>` 的 `<source>` 同样处理。访客只会取到视口附近的图；沙箱不变。

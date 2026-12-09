@@ -782,6 +782,11 @@ const OBF_ON = config.obfuscate;
 // → 观测模式重同步循环反复重建镜像（重建窗口补丁 miss 只是表象）——
 // cssProxyRewrite 已补 FONT_ALIGN 同款归一，Vikunja 直通回归转绿
 const CSS_PASS = process.env.XY_CSS_PASSTHROUGH === '1' && !OBF_ON;
+// v0.178 收 DOM 模式：页面发出的数据请求类型。这些请求不发给源站，交给宿主答复（见请求拦截里的 bridgeAnswer）
+const COLLECT_DATA_TYPES = new Set(['xhr', 'fetch', 'eventsource', 'websocket']);
+const COLLECT_BODY_MAX = 1024 * 1024; // 交给宿主的请求体上限（字符）：超出的不转，页面收到 413
+// 宿主答复里不给页面的响应头：编码与长度对不上（宿主给的是解开的正文），Cookie 不进浏览器（浏览器里不放真凭证）
+const COLLECT_SKIP_HEADERS = new Set(['content-encoding', 'content-length', 'transfer-encoding', 'connection', 'keep-alive', 'upgrade', 'te', 'trailer', 'set-cookie']);
 const OBF_POOL_DIR = path.join(__dirname, 'assets', 'obf');
 const OBF_FAMILIES = ['PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', 'Source Han Sans SC'];
 const obfPool = [];
@@ -1835,6 +1840,7 @@ async function runSession(ws, req, lifecycle) {
     // v0.134 页面还没建出来（会话仍在排队等名额）：保留期定时器不能在这里空转掉——继续等，页面建出来后的下一拍再释放
     if (!page) { if (reason === 'retain') armRetainEvict(); return; }
     if (evicting) { if (reason === 'idle') armIdleEvict(); return; }
+    if (reason === 'idle' && collecting) { armIdleEvict(); return; } // v0.178 收 DOM 进行中：页面正在被收，收完再计闲置
     if ((reason === 'idle' || reason === 'hidden') && ws.readyState !== 1) return;
     if (reason === 'idle' && Date.now() - lastInputAt < config.sessionIdleEvictMs) { armIdleEvict(); return; }
     if (reason !== 'cap' && (sessionDownloads.size > 0 || sessionUploads.hasPending())) { if (reason === 'hidden') return; if (reason === 'idle') armIdleEvict(); else armRetainEvict(); return; } // 在途传输安全门(hidden: 下一拍再试)
@@ -1914,8 +1920,14 @@ async function runSession(ws, req, lifecycle) {
       await cdp.send('Emulation.setDeviceMetricsOverride', { width: viewW, height: viewH, deviceScaleFactor: DPR, mobile: false }).catch(() => {});
       // v0.114：重建的页面沿用会话的访客颜色偏好（媒体仿真绑定在页面实例上，新页面要重设）
       if (visitorScheme) await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: visitorScheme }] }).catch(() => {});
-      await gotoDoc(page, ev.url).catch(() => {});
-      try { await page.evaluate((x, y) => window.scrollTo(x, y), ev.sx, ev.sy); } catch (e) {}
+      // v0.177 新文档一开头就在页顶，页面辅助脚本却是文档一开始就装上的（attachPageRuntime 里的 evaluateOnNewDocument）：每秒一次的
+      // 兜底上报落在“文档已经开始、还没滚回原位置”之间就把页顶报给访客——访客的镜像先被拽到页顶、紧接着被拽回来。平时这段只有
+      // 几十毫秒（导航到 DOMContentLoaded 的时长），机器慢时几百毫秒。这期间的上报扣住；滚回原位置之后再报，位置与去重键相同，照旧不下发
+      scrollHold++;
+      try {
+        await gotoDoc(page, ev.url).catch(() => {});
+        try { await page.evaluate((x, y) => window.scrollTo(x, y), ev.sx, ev.sy); } catch (e) {}
+      } finally { scrollHold--; }
       if (mode === 'dl') startDlMirror(); else if (mode === 'dom' || mode === 'frame') await startDomMirror().catch(() => {});
       pageReady = true; pageReadyAt = Date.now(); // v0.110
       try { if (activeRendererTracker) activeRendererTracker.identifyLater(page); } catch (e) {} // v0.143 复活出来的页面同样要认
@@ -2206,7 +2218,22 @@ async function runSession(ws, req, lifecycle) {
   const lastPatchSent = new Map();
   let lastScrollKey = '';
   let lastClientScrollAt = 0; let scrollEchoKeys = []; // v0.120 回声过滤：客户端最近上报过的位置键
+  // v0.179 位置键的写法两边统一：访客端上报的 inner 条目是 {id, top, left}、只带这次滚的那个容器，页面上报的 scrollers 条目还带 path、
+  // 按文档序列出所有滚过的容器——此前两边直接比 JSON，内部有滚动容器的页面上永远对不上，每秒一次的兜底上报每秒都往下发；
+  // 它带着旧位置落到“镜像已经动了、滚动事件还没派发到访客端监听”的那一段里，镜像就被拽回去。只比页面位置和各容器的编号与位置
+  const scrollKeyOf = (x, y, list) => {
+    const out = [];
+    for (const s of (Array.isArray(list) ? list : [])) {
+      const tuple = Array.isArray(s);
+      const id = tuple ? s[0] : (s && typeof s === 'object' ? (s.id !== undefined ? s.id : s.path) : undefined);
+      if (id === undefined || id === null) continue;
+      out.push([id, Math.round(Number(tuple ? s[1] : s.top) || 0), Math.round(Number(tuple ? s[2] : s.left) || 0)]);
+    }
+    out.sort((a, b) => (a[0] > b[0] ? 1 : a[0] < b[0] ? -1 : a[1] - b[1] || a[2] - b[2]));
+    return (Number(x) || 0) + ',' + (Number(y) || 0) + '|' + JSON.stringify(out);
+  };
   let lastScrollPos = { sx: 0, sy: 0 }; // v0.143 最近一次同步过的窗口滚动位置（页面滚动钩子与客户端上报都记）：名额淘汰不读页面，恢复时回到这里
+  let scrollHold = 0; // v0.177 大于 0：让出后重建的页面还没滚回访客的位置（见 revivePage），这期间页面上的滚动上报不下发
   let navOrigins = null; // v0.30 伪路由：requestOrigins 构建后回填（作用域桥接）
   let pendingNav = null; // v0.99: 握手深链导航的在途 Promise——resume 链先等它落地再发 meta/快照
   // v0.99 切页稳定门：导航/路由切换后等源站 DOM 短暂静止再拍全量快照（最多 maxMs），
@@ -2225,6 +2252,99 @@ async function runSession(ws, req, lifecycle) {
       }
     } catch (e) {}
     return 'timeout';
+  };
+  // v0.178 收 DOM 模式（options.collector）：这个引擎实例不对人，宿主（采集服务）连接进来只为收一份去掉脚本的整页 DOM。
+  //   collector  宿主为这个会话给的东西（见下面等 hello 之后那处）：{ storage, data }；宿主不放行的会话不建立
+  //   页面里的数据请求不发给源站：fetch / xhr / SSE / WebSocket 一律交给宿主的 data 答复（宿主拿真凭证去取，把结果喂回来），
+  //   浏览器里只有 storage 里预置的替身凭证。collect 消息 = 等页面静止再拍一张全量快照（见 handleCommand）
+  let collector = null;
+  let bridgeIn = 0, bridgeSeq = 0, bridgeLastAt = 0; // 在途的回灌数、累计次数、最近一次回灌开始或结束的时刻
+  let collecting = false; // 正在收（等页面静止 + 拍快照）：这期间页面不按闲置让出（见 evictIdlePage）
+  // 收 DOM 的页面开场前的两件事：① 页面自己的网络请求不经过服务工作线程（工作线程里发出的请求不在拦截范围里，会绕过宿主直接去源站）；
+  // ② 页面脚本开始跑之前把宿主给的本地存储写好（按页面登记 evaluateOnNewDocument，新页面要再做一次；只在会话源站的文档里写）。
+  // 首次装配时宿主还没给数据，这次调用发生在等 hello 之后；重建页面时在装配里再调一次
+  const seedStorage = async () => {
+    if (!collector || !page) return;
+    if (cdp) { try { await cdp.send('Network.setBypassServiceWorker', { bypass: true }); } catch (e) {} }
+    if (typeof page.evaluateOnNewDocument !== 'function') return;
+    const entries = collector.storage;
+    if (!entries || !Object.keys(entries).length) return;
+    try {
+      await withTimeout(page.evaluateOnNewDocument((org, kv) => {
+        try { if (location.origin !== org) return; for (const k of Object.keys(kv)) localStorage.setItem(k, kv[k]); } catch (e) {}
+      }, new URL(sessionOrigin).origin, entries), 3000, 'seed');
+    } catch (e) { logger.log('[collect] storage not seeded: ' + String(e && e.message).slice(0, 80)); }
+  };
+  const bridgeIsPreflight = (r) => { try { return r.method() === 'OPTIONS' && !!r.headers()['access-control-request-method']; } catch (e) { return false; } };
+  // 页面发来的数据请求交给宿主答复。跨源接口的预检（OPTIONS）由引擎自己回：放行只是让浏览器把实际请求发出来，
+  // 发不发给源站仍由宿主决定。WebSocket 没法“答复”，直接断开（收 DOM 的页面里没有流）
+  const bridgeAnswer = (r) => {
+    let headers = {};
+    try { headers = r.headers() || {}; } catch (e) {}
+    const type = r.resourceType();
+    if (type === 'websocket') { logger.log('[collect] websocket refused ' + mirrorSafeUrl(r.url())); try { r.abort('blockedbyclient').catch(() => {}); } catch (e) {} return; }
+    if (bridgeIsPreflight(r)) {
+      try {
+        r.respond({ status: 204, headers: {
+          'access-control-allow-origin': headers.origin || '*',
+          'access-control-allow-methods': String(headers['access-control-request-method']).slice(0, 100),
+          'access-control-allow-headers': String(headers['access-control-request-headers'] || '').slice(0, 400),
+          ...(headers['access-control-request-private-network'] ? { 'access-control-allow-private-network': 'true' } : {}),
+          'access-control-max-age': '600',
+        } }).catch(() => {});
+      } catch (e) {}
+      return;
+    }
+    // 跨源的接口：页面要读得到答复，响应得带跨源头。请求能到宿主就是宿主放行的，带页面的源没问题
+    const cors = headers.origin ? { 'access-control-allow-origin': headers.origin, vary: 'Origin', 'access-control-allow-credentials': 'true' } : {};
+    const reply = (status, body, extra) => {
+      try { r.respond({ status, headers: Object.assign({ 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }, cors, extra || {}), body }); }
+      catch (e) { try { r.abort('failed').catch(() => {}); } catch (e2) {} }
+    };
+    let body = null;
+    try { body = r.postData(); } catch (e) {}
+    if (typeof body === 'string' && body.length > COLLECT_BODY_MAX) { reply(413, ''); return; }
+    const call = { method: r.method(), url: r.url(), headers, type, body: typeof body === 'string' ? body : null };
+    bridgeIn++; bridgeSeq++; bridgeLastAt = Date.now();
+    const t0 = Date.now();
+    let outcome = 'error';
+    const finish = () => { bridgeIn--; bridgeLastAt = Date.now(); try { logger.log('[collect] ' + call.method + ' ' + mirrorSafeUrl(call.url) + ' -> ' + outcome + ' +' + (Date.now() - t0) + 'ms'); } catch (e) {} };
+    Promise.resolve().then(() => withTimeout(Promise.resolve(collector.data(call)), config.collector.bridgeTimeoutMs, 'bridge'))
+      .then((res) => {
+        if (!res || typeof res !== 'object') { outcome = 'denied'; reply(403, ''); return; }
+        outcome = 'answered';
+        const h = {};
+        for (const [k, v] of Object.entries(res.headers || {})) {
+          if (COLLECT_SKIP_HEADERS.has(String(k).toLowerCase())) continue;
+          h[k] = v;
+        }
+        let b = res.body;
+        if (b !== undefined && b !== null && typeof b !== 'string' && !Buffer.isBuffer(b)) b = JSON.stringify(b);
+        reply(Number(res.status) || 200, b === undefined || b === null ? '' : b, h);
+      }, (e) => {
+        outcome = e && /timeout/.test(String(e && e.message)) ? 'timeout' : 'failed';
+        reply(outcome === 'timeout' ? 504 : 502, '');
+      })
+      .then(finish, () => { outcome = 'error'; reply(502, ''); finish(); }); // 上面两步里不会再抛；真抛了也不让它成为没人接的拒绝
+  };
+  // 等页面静止：在途的数据回灌都回来了、最近 quietMs 没有新的回灌、DOM 也 quietMs 没变。页面一直不静止时最多等 maxWaitMs。
+  // 两个窗口从各自的最后一次动静起同时计（数据回来 DOM 才会动，分先后各等一遍是白等一遍）。
+  // 返回 'quiet'（静止了）或 'timeout'（等满了）
+  const collectorSettle = async (quiet) => {
+    const want = Math.min(config.collector.maxWaitMs, Math.max(config.collector.quietMs, Number.isFinite(quiet) ? Math.round(quiet) : 0));
+    const t0 = Date.now();
+    let lastKey = null, lastCh = t0, how = 'timeout';
+    while (Date.now() - t0 < config.collector.maxWaitMs) {
+      const sig = await withTimeout(quickDomSig(page), 400, 'settle').catch(() => null);
+      const now = Date.now();
+      const key = sig ? sig.url + '|' + sig.els + '|' + sig.len + '|' + sig.vals : null;
+      if (key !== lastKey) { lastKey = key; lastCh = now; }
+      if (bridgeIn === 0 && now - lastCh >= want && now - bridgeLastAt >= want) { how = 'quiet'; break; } // 还有回灌没回来、或它刚回来：不算静止
+      const gap = Math.max(lastCh, bridgeLastAt) + want - now;
+      await new Promise((r2) => setTimeout(r2, Math.max(15, Math.min(60, bridgeIn > 0 ? 60 : gap, config.collector.maxWaitMs - (now - t0)))));
+    }
+    logger.log('[collect] settle ' + how + ' ' + (Date.now() - t0) + 'ms (quiet ' + want + 'ms, data calls ' + bridgeSeq + ')');
+    return how;
   };
   // v0.103 访客环境模拟：服务端页面的语言区域、界面语言、时区跟随访客。访客 hello 带上
   // lang/langs/tz；返回 true 表示本会话首次或发生了变化（调用方据此决定是否让页面重新引导）
@@ -2637,6 +2757,21 @@ async function runSession(ws, req, lifecycle) {
             } catch (e) {}
             break;
           }
+          case 'collect': {
+            // v0.178 收 DOM 模式：访客的操作已经转给页面了（dom / key / mouse / scroll …），现在要这一刻的整页 DOM。
+            // 先等页面静止（在途的数据回灌都回来了、DOM 一阵不变；m.wait = 至少等这么久，页面隔一会儿才发请求时用），
+            // 再拍一张全量快照（dom-snapshot，带样式），最后回 collect-done。不是收 DOM 的会话没有这张快照可收：回错误，什么都不做
+            if (!collector) { sendJson({ type: 'error', code: 'NOT_COLLECTOR', msg: '这个会话不收 DOM' }); break; }
+            noteInput();
+            collecting = true;
+            let settled = 'timeout', shot;
+            try {
+              settled = await collectorSettle(m.wait);
+              shot = await startDomMirror(true);
+            } finally { collecting = false; }
+            sendJson({ type: 'collect-done', id: m.id, ok: shot === true, settled, path: page ? mirrorSafeUrl(page.url(), true) : '' });
+            break;
+          }
           case 'key':
             noteInput();
             await input.key(cdp, m);
@@ -2769,7 +2904,7 @@ async function runSession(ws, req, lifecycle) {
             await input.scroll(page, m).catch(() => {});
             // 键同步：服务端镜像后的页面滚动钩子会产出同位置 ping，
             // 去重键先记为本次上报值，避免 RTT 后回拽
-            lastScrollKey = (m.x || 0) + ',' + (m.y || 0) + ',' + JSON.stringify(m.inner || []);
+            lastScrollKey = scrollKeyOf(m.x, m.y, m.inner); // v0.179 与页面上报同一个写法
             lastScrollPos = { sx: Number(m.x) | 0, sy: Number(m.y) | 0 }; // v0.143
             // v0.120 记下这条上报：2s 内同位置的 ping 一律视为回声
             lastClientScrollAt = Date.now();
@@ -3285,7 +3420,8 @@ async function runSession(ws, req, lifecycle) {
           try {
             await withTimeout(page.exposeFunction('__xyScrollPing', (st) => {
               if (!domActive || ws.readyState !== 1 || mode !== 'dom') return;
-              const key = st.sx + ',' + st.sy + ',' + JSON.stringify(st.scrollers || []);
+              if (scrollHold) return; // v0.177 重建的页面还在页顶、没滚回访客的位置：这时候的“位置”不是访客该在的地方
+              const key = scrollKeyOf(st.sx, st.sy, st.scrollers);
               if (key === lastScrollKey) return;
               // v0.120 回声过滤：多帧滚动动画里较早的上报晚到时，ping 与最新键不同但仍是回声，
               // 2s 内客户端上报过的任何位置都不回推；每秒一次的兜底强制 ping 在客户端刚滚动过
@@ -3527,7 +3663,9 @@ async function runSession(ws, req, lifecycle) {
         await withTimeout(page.evaluate((b64) => { window.__xyFrameShot = b64; }, shotF.data), 8000, 'frameshot');
       } catch (e) { await withTimeout(page.evaluate(() => { window.__xyFrameShot = null; }), 4000, 'frameshotClr').catch(() => {}); }
     }
-    const snap = await withTimeout(page.evaluate((wf, pt) => window.__xy.snapshotReal(wf, pt), mode === 'frame', CSS_PASS), 10000, 'snapshot');
+    // v0.178 收 DOM 的会话样式表走直通（快照里是 /m 引用，由采集方去源站取）：内联路径要靠页面里的脚本 fetch 样式表文本，
+    // 而收 DOM 模式下页面的 fetch 是数据请求、都交给宿主答复——样式表文本取不到，快照里的样式就成了空的
+    const snap = await withTimeout(page.evaluate((wf, pt) => window.__xy.snapshotReal(wf, pt), mode === 'frame', collector ? true : CSS_PASS), 10000, 'snapshot');
     tSnapB = Date.now(); // 页内 snapshotReal（CSS 采集 + 整树 sanitizeClone + 锚点）完成
     // v0.139 这两条只是写日志的诊断，原先却不带超时地排在快照下发之前：主线程一卡，拍好的快照也发不出去
     try {
@@ -3575,10 +3713,10 @@ async function runSession(ws, req, lifecycle) {
     // v0.17 带宽：css 与上次快照相同（SPA 路由切换常态）则不再重发——导航兜底
     // 重拍的快照从 ~css+html 缩到 ~html；hello（含断线恢复）后重置必发全量
     const cssFixed = snap.css + obfCssBlock;
-    const cssSame = (lastCssSent !== null && lastCssSent === cssFixed);
+    const cssSame = !collector && (lastCssSent !== null && lastCssSent === cssFixed); // v0.178 收 DOM 的会话每张快照都带样式：采集方不留会话状态，每张都要能用
     if (!cssSame) lastCssSent = cssFixed;
     let snapPath0 = ''; try { snapPath0 = mirrorSafeUrl(page.url()); } catch (eP) {}
-    const payload = JSON.stringify(Object.assign({ type: 'dom-snapshot', ep: snapEpoch + 1, path: snapPath0, css: cssSame ? undefined : cssFixed, cssSame: cssSame || undefined, html: snap.html, title: snap.title, w: viewW, h: viewH, tiles: snap.tiles || [], frame: snap.frame || null, docClass: snap.docClass || '', docAttrs: snap.docAttrs || '', bodyStyle: snap.bodyStyle || '', bodyClass: snap.bodyClass || '', bodyAttrs: snap.bodyAttrs || '', bodyStyleAttr: snap.bodyStyleAttr === undefined ? null : snap.bodyStyleAttr, sx: snap.sx || 0, sy: snap.sy || 0, scrollers: snap.scrollers || [], bodyId: snap.bodyId, docStyle: snap.docStyle }));
+    const payload = JSON.stringify(Object.assign({ type: 'dom-snapshot', ep: snapEpoch + 1, path: snapPath0, css: cssSame ? undefined : cssFixed, cssSame: cssSame || undefined, html: snap.html, title: snap.title, w: viewW, h: viewH, tiles: snap.tiles || [], frame: snap.frame || null, docClass: snap.docClass || '', docAttrs: snap.docAttrs || '', bodyStyle: snap.bodyStyle || '', bodyClass: snap.bodyClass || '', bodyAttrs: snap.bodyAttrs || '', bodyStyleAttr: snap.bodyStyleAttr === undefined ? null : snap.bodyStyleAttr, sx: snap.sx || 0, sy: snap.sy || 0, scrollers: snap.scrollers || [], bodyId: snap.bodyId, docStyle: snap.docStyle, docType: snap.docType })); // v0.175 docType：源站的文档类型；快照里没有这个字段（undefined）时 JSON 里不出现，客户端照旧按 <!DOCTYPE html> 建
     ws.send(payload);
     ws._bytes = (ws._bytes || 0) + payload.length;
     ws._chunks = (ws._chunks || 0) + 1;
@@ -4699,11 +4837,15 @@ async function runSession(ws, req, lifecycle) {
       // 脚本自带幂等守卫，双注无害
       if (typeof page.evaluateOnNewDocument === 'function') { try { await page.evaluateOnNewDocument(sessHelpers); } catch (eH) {} }
       try { await page.evaluate(winOpenOverride); } catch (e) {}
+      if (collector) await seedStorage(); // v0.178 重建的页面（首次装配时宿主还没给数据，见下面等 hello 之后那处）
       page.on('request', (r) => {
         // v0.159 页面已经让出去了才到的请求（会话结束时的逐出：先记下 page = null，再关页面，这中间页面还在发的请求照样进这里）：
         // 没有页面可归属，直接取消。此前接着往下走，到下面读 page.mainFrame() 时 page 已是 null，抛出来成了一条没人接的异步错误
         // （外部站点实测：微软首页的会话结束时，页面里的框架还在往被策略拦下的地址跳）
         if (!page) { try { r.abort('aborted').catch(() => {}); } catch (e) {} return; }
+        // v0.178 收 DOM 模式：页面发的数据请求（fetch / xhr / SSE / WebSocket，连同跨源接口的预检）不发给源站——先于白名单，
+        // 白名单里的源也拿不到。宿主答复的给页面，宿主不转的页面收到 403（见 bridgeAnswer）
+        if (collector && (COLLECT_DATA_TYPES.has(r.resourceType()) || bridgeIsPreflight(r))) { bridgeAnswer(r); return; }
         // v0.150 退出到直连：主框架要去登录这类路径——请求在这里取消（页面留在原处，什么都没发给源站，表单提交也是），
         // 改由访客自己的浏览器直接打开站点的这个地址（见 leaveMirror）
         try { if (EXIT_PATHS.length && r.isNavigationRequest() && r.frame() === page.mainFrame() && leaveMirror(r.url(), r.method())) { r.abort('aborted').catch(() => {}); return; } } catch (e) {}
@@ -5046,6 +5188,26 @@ async function runSession(ws, req, lifecycle) {
     });
     const tConnHello = Date.now();
     if (dead) return;
+    // v0.178 收 DOM 模式：宿主按 hello 决定这个会话建不建、页面里预置什么（替身凭证）、数据请求交给谁答复。
+    // 宿主不放行（返回空值或抛错）：会话到此为止，页面还没有打开任何东西
+    if (config.collector) {
+      let given = null;
+      try { given = await withTimeout(Promise.resolve(config.collector.sessionData(hello)), 5000, 'collector'); }
+      catch (e) { logger.log('[collect] session data error: ' + String(e && e.message).slice(0, 80)); }
+      if (!given || typeof given.data !== 'function') {
+        logger.log('[collect] session refused by host' + (given ? ' (no data hook)' : '') + ' ' + mirrorSafeUrl(String(hello.path || '/')));
+        sendJson({ type: 'error', code: 'COLLECTOR_DENIED', terminal: true, msg: '会话未获准建立' });
+        try { await cleanup(); } catch (e) {}
+        try { ws.close(1008, 'collector denied'); } catch (e) {}
+        return;
+      }
+      const seed = {};
+      for (const [k, v] of Object.entries(given.storage && typeof given.storage === 'object' ? given.storage : {})) {
+        if (k && (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')) seed[k] = String(v); // 只要原样的键值
+      }
+      collector = { data: given.data, storage: seed };
+      await seedStorage(); // 赶在首跳导航之前：页面脚本一开始跑就能读到
+    }
     DPR = Math.max(1, Math.min(3, parseFloat(hello.dpr) || 1));
     // 首次 hello 同时带回访客视口：服务端按访客真实视口渲染，镜像才与直连构图一致
     if (hello.w) viewW = Math.max(320, Math.min(2560, parseInt(hello.w, 10) || viewW));
@@ -5126,6 +5288,8 @@ async function runSession(ws, req, lifecycle) {
       } catch (e) {}
     }
     if (mode === 'dom' || mode === 'frame') {
+      // v0.178 收 DOM 的会话：首拍之前同样等页面静止——单页应用先是骨架，数据经宿主回灌回来才上屏
+      if (collector && mode === 'dom') await collectorSettle();
       // v0.142 首帧快照没拍成，先在本会话内重试：重页刚加载完主线程最忙，首拍超限（snapshotReal 上限 10s）
       // 不代表这个页面拍不出来——隔 1.5s 再拍，页面多半已经安静。此前首拍一超时整个会话直接判建立失败，
       // 访客端重连、新会话从导航重来，重页在高负载下会一直循环在这里。两次重试都不行才走建立失败

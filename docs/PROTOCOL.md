@@ -31,6 +31,7 @@
 | `release` | 无 | 立即结束当前逻辑会话并关闭浏览器；关闭 WS 则进入保留期 |
 | `navigate` | `url` | v0.30：地址栏跳转。只允许会话源站白名单内的目标；相对地址按当前页解析，裸主机名自动补 `http://` |
 | `repair` | `ids` | 客户端发现补丁点名的节点在镜像里找不到时，请服务端重发这些节点的整段；父级过大时服务端回落整页重拍 |
+| `collect` | `id?,wait?` | v0.178：只在宿主开了 `collector` 的实例上有（否则回 `NOT_COLLECTOR`）。等页面静止——在途的数据回灌都回来了、数据与 DOM 各自安静了 `quietMs`（或 `wait` 指定的更长时间，至多 `maxWaitMs`）——再拍一张全量快照，回 `collect-done` |
 | `fp` | `seq,samples,dh` | v0.75：布局对账的回执。samples 为 `[{id,w,h}]`（镜像元素此刻的渲染尺寸），dh 为镜像文档高度；seq 与 `fp-req` 对应，过期的回执作废 |
 
 ## 服务端 → 客户端
@@ -58,7 +59,8 @@
 | `download-end` | `id,ok,name?,size?,error?` | 下载完成（客户端 Blob + a[download] 保存）或失败/取消 |
 | `canvas-ops` | `batches` | 2D 指令流（0.14.0）：batches 为 `[{id,reset?,ops}]`；ops 为 `[方法,...参数]` / `['$属性',值]` / `['__ac',渐变idx,offset,color]`；渐变引用 `'@g<idx>'`，图像 `{__img:src}`，ImageData `{__imgd:{w,h,b64}}`。客户端在镜像 canvas 上同序重放 |
 | `pong` | `t` | 回显 ping 时间戳 |
-| `error` | `msg,code?,terminal?` | 会话建立、事件处理或通道错误 |
+| `collect-done` | `id,ok,settled,path` | v0.178：`collect` 的答复。`ok` 快照拍成与否；`settled` 为 `quiet`（页面静止了）或 `timeout`（等满了，按当时的样子拍的）；`path` 页面此刻的地址（路径与查询串，不带源站主机名） |
+| `error` | `msg,code?,terminal?` | 会话建立、事件处理或通道错误。开了 `collector` 的实例上，宿主不放行的连接回 `COLLECTOR_DENIED`（terminal，页面什么都还没打开） |
 | `location` | `url,hist?` | 服务端页面的地址变了（导航、单页应用在前端切地址）：url 只含路径、查询串与锚点，不带源站主机名；hist 为栈的变化方式 `push` / `replace` / `pop`（v0.104） |
 | `title` | `title` | 页面标题变了 |
 | `bg` | `bg` | 源站页面的底色；首帧之后才取到时补发 |
