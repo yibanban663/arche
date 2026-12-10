@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="docs/assets/logo.png" width="144" alt="dom-mirror 标志">
+  <img src="docs/assets/logo.png" width="144" alt="原刻">
 </p>
-<h1 align="center">dom-mirror</h1>
-<p align="center">页面运行在服务端，DOM 镜像呈现在浏览器。</p>
+<h1 align="center">原刻 Arche</h1>
+<p align="center">源站脚本只在引擎里跑。访客拿到的是没有脚本的 DOM。连接和使用跟源站一样。</p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
-供宿主应用嵌入的 **Node.js 远程浏览器 DOM 镜像包**。每个会话运行独立 Chromium；客户端接收 DOM/CSS 快照和增量更新，在本地渲染并回传交互。仓库附带独立 Demo，用于体验与回归验证。
+原刻是虚影里的页面引擎，代号 Arche。源站脚本只在引擎里执行。边缘对人，连接和使用跟源站一样：认人、转发数据，不按人留浏览器。引擎把结果收成没有脚本的 DOM 再发出去。DOM 是防护，不是四通道演示。
 
 **源码版本：0.29.0 · Node.js ≥ 22.12 · Apache-2.0**
 
@@ -39,8 +39,8 @@ flowchart LR
 先从当前源码构建可安装的 tarball：
 
 ```bash
-git clone https://github.com/yibanban663/dom-mirror.git
-cd dom-mirror
+git clone https://github.com/yibanban663/arche.git
+cd arche
 PUPPETEER_SKIP_DOWNLOAD=true npm ci
 npm pack
 ```
