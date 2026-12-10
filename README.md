@@ -8,6 +8,7 @@
 原刻是虚影里的页面引擎，代号 Arche。源站脚本只在引擎里执行。边缘对人，连接和使用跟源站一样：认人、转发数据，不按人留浏览器。引擎把结果收成没有脚本的 DOM 再发出去。DOM 是防护，不是四通道演示。
 
 The next piece of work is [one page shape per role after login](docs/role-shape.md). The per-session browser later in this file is how the library used to be embedded, not this task.
+What to do in this pass is in [the next twelve hours](docs/twelve-hours.md).
 
 **Source version: 0.29.0 · Node.js ≥ 22.12 · Apache-2.0**
 
