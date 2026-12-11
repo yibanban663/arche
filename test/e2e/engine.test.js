@@ -142,15 +142,17 @@ test('engine', { timeout: 240000 }, async (t) => {
           textareaValue: Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set, selectValue: Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set,
           optionSelected: Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected').set,
         }[k])),
-        hooks: ['__xyNavHook', '__xyPropQ', '__xyScrollHooked', '__xyScrollPingNow', '__xyPixelGate', '__xyRafWrapped', '__xyShadowPatched', '__xyIframeHooked', '__xyPauseInfinite', '__xyBlobTouched'].filter((k) => k in window),
-        gone: ['patchOf', 'patchesOf', 'repairNodes', 'restamp', 'observeShadows', 'observeIframes', 'allDeep', 'fpMeasure'].filter((k) => k in xy),
-        kept: ['snapshotReal', 'setPaint', 'find', 'cssSig'].filter((k) => typeof xy[k] === 'function'),
+        hooks: ['__xyNavHook', '__xyPropQ', '__xyScrollHooked', '__xyScrollPingNow', '__xyPixelGate', '__xyRafWrapped', '__xyShadowPatched', '__xyIframeHooked', '__xyPauseInfinite', '__xyBlobTouched', '__xyCssDiag', '__xyDpr'].filter((k) => k in window),
+        gone: ['patchOf', 'patchesOf', 'repairNodes', 'restamp', 'observeShadows', 'observeIframes', 'allDeep', 'fpMeasure', 'cssSig', 'scrollers', 'sanitizeClone', 'pathOf'].filter((k) => k in xy),
+        kept: ['snapshotReal', 'setPaint', 'find'].filter((k) => typeof xy[k] === 'function'),
+        exposed: Object.keys(xy).sort(),
       };
     });
     assert.deepEqual(st.notNative, [], 'the page’s own functions are the browser’s');
     assert.deepEqual(st.hooks, [], 'nothing of the mirror’s reporting is installed');
     assert.deepEqual(st.gone, [], 'the methods only the mirror server called are gone');
-    assert.deepEqual(st.kept, ['snapshotReal', 'setPaint', 'find', 'cssSig'], 'what the capture needs is there');
+    assert.deepEqual(st.kept, ['snapshotReal', 'setPaint', 'find'], 'what the capture needs is there');
+    assert.deepEqual(st.exposed, ['find', 'idOf', 'setPaint', 'snapshotReal'], 'and the page’s window gets nothing else from the script (idOf: the canvas part names its canvases by id)');
     const doc = await sess.snapshot();
     assert.ok(doc.html.includes('Alpha'), 'the document is still taken');
   });
