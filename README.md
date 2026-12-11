@@ -40,11 +40,17 @@ Shapes are kept per role and page shape, not per account. A lower role does not 
 
 ## Where it stands
 
-Shapes are in place for the project list, reports, users, skills, and campaigns. The dashboard shape is a shell and does not forward that page's own data. The assistant shape has no data slots. The beacon page has no shape: one capture of its map has thousands of points and the other has none, so that page is still captured per person.
+The method is general. The origin used now is only the check. Page names and field names do not belong in the rules. Another origin changes only the edge configuration: address, login, the role field, and which paths are shells.
 
-Before those shapes existed, a burst of people opening the project list each took a capture. About 80 concurrent opens all received a page; beyond that, people who waited out the queue did not. That number is not a connection-count limit, and it is not a measurement of the shaped pages. People who already have a page do not hold a capture slot.
+List pages whose cells point back at API fields open without a browser per person. Some pages are shells. Some shapes have no slots. A region that does not match an API, and that differs wildly between two captures, is still captured per person.
 
-Clicks and typing are not on the shape path yet. The shared shape is still extracted from a capture, not from a separate template account. See [keep going](docs/standing.md). The method is general. This origin is only the check. The rules for a shape are in [one shape per role](docs/role-shape.md).
+A click that only opens another page which already has a shape can be remembered as from-here to there. The next person of the same role fills that page with their own credential and does not open a browser. Typing, staying on the same page, and landing on an address that contains an id are still captured per person.
+
+Before shapes existed, about 80 people opening one page at once, each taking a capture, could all receive it inside the queue limit. That is not a connection-count cap, and it is not the number for pages that now have a shape. After a shape exists, dozens of people can open the same page with zero new captures. That measurement used one login, not two different accounts.
+
+The route to done, and the checks, are in [keep going](docs/standing.md). The order is: two different accounts must match the main list, or stop; only then keep learning clicks that merely open another shaped page, by the same general rule; fix missing graphics and clicks on graphics without putting scripts or foreign addresses back, or write down which cell points at no API field and stays empty; regions that cannot be matched stay per person; an origin version change recaptures once per role.
+
+Done means all of these at once: each account's slots equal only that account's fields, and the rules name no origin; a second list page passes the same checks; a learned jump needs zero new captures for the second person, and the data is theirs; typing and id-bearing landings stay per person. Then stop. Do not add vector replay. Do not add a browser per person.
 
 ## DOM is not vector replay
 
