@@ -119,6 +119,42 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.equal(engine.stats().browser, false);
   });
 
+  await t.test('the page script the engine injects leaves the page’s own functions alone: nothing of the mirror’s reporting, and what the capture needs is there', async (t) => {
+    const engine = createEngine(opts(origin.url + '/'));
+    t.after(() => engine.close());
+    const token = await login(origin.url, 'admin1');
+    const sess = await engine.open({ path: '/projects', storage: storage('admin1'), data: forwarder(origin.url, token, []) });
+    t.after(() => sess.close().catch(() => {}));
+    await sess.goto();
+    await sess.settle();
+    const st = await sess.page.evaluate(() => {
+      const native = (f) => typeof f === 'function' && /\{\s*\[native code\]\s*\}/.test(String(f));
+      const xy = window.__xy || {};
+      return {
+        // attachShadow 不在其中：收页自己要给闭合的影子根登记（lib/capture.js 开头那一段），那一个补丁留着
+        notNative: [
+          'requestAnimationFrame', 'pushState', 'replaceState', 'drawImage', 'createImageBitmap',
+          'inputValue', 'inputChecked', 'textareaValue', 'selectValue', 'optionSelected',
+        ].filter((k) => !native({
+          requestAnimationFrame: window.requestAnimationFrame, pushState: history.pushState, replaceState: history.replaceState,
+          drawImage: CanvasRenderingContext2D.prototype.drawImage, createImageBitmap: window.createImageBitmap,
+          inputValue: Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set, inputChecked: Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').set,
+          textareaValue: Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set, selectValue: Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set,
+          optionSelected: Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected').set,
+        }[k])),
+        hooks: ['__xyNavHook', '__xyPropQ', '__xyScrollHooked', '__xyScrollPingNow', '__xyPixelGate', '__xyRafWrapped', '__xyShadowPatched', '__xyIframeHooked', '__xyPauseInfinite', '__xyBlobTouched'].filter((k) => k in window),
+        gone: ['patchOf', 'patchesOf', 'repairNodes', 'restamp', 'observeShadows', 'observeIframes', 'allDeep', 'fpMeasure'].filter((k) => k in xy),
+        kept: ['snapshotReal', 'setPaint', 'find', 'cssSig'].filter((k) => typeof xy[k] === 'function'),
+      };
+    });
+    assert.deepEqual(st.notNative, [], 'the page’s own functions are the browser’s');
+    assert.deepEqual(st.hooks, [], 'nothing of the mirror’s reporting is installed');
+    assert.deepEqual(st.gone, [], 'the methods only the mirror server called are gone');
+    assert.deepEqual(st.kept, ['snapshotReal', 'setPaint', 'find', 'cssSig'], 'what the capture needs is there');
+    const doc = await sess.snapshot();
+    assert.ok(doc.html.includes('Alpha'), 'the document is still taken');
+  });
+
   await t.test('a data call the host does not answer reaches the page as 403; the page never fetches it by itself', async (t) => {
     const engine = createEngine(opts(origin.url + '/'));
     t.after(() => engine.close());
