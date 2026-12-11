@@ -1,0 +1,94 @@
+'use strict';
+// 一次收页的对话（收 DOM 的服务这一边；另一边在边缘 edge/edge.js 的 collect 里）。
+// 边缘要一页 → 这里开一页、等页面静止、拍第一张 → 边缘转来访客的操作，这里重放、再拍一张 → 边缘放手，这一页关掉。
+//   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）
+//                 dom { kind, path | id, value } / key { key, text, action }                  一次操作
+//                 collect { id, wait }                                                        等页面静止（至少 wait 毫秒）再拍一张
+//                 release                                                                    放手
+//   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType }
+//                 sync-ready   collect-done { id, ok, settled, path }   error { code }
+// 页面里的数据请求不发给源站，交给 answer(job, page, call)：宿主拿真凭证去取，把答复喂回来；返回空值页面就收到 403。
+// 这一层不碰网络：消息都是对象，边缘把引擎开在自己进程里的时候直接调 message()。
+const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType'];
+
+class CaptureChannel {
+  constructor(engine, answer, log) {
+    this.engine = engine;
+    this.answer = answer;
+    this.log = log || (() => {});
+    this.onmessage = null; // (message)
+    this.onclose = null; // 这一边收掉了（边缘放了手、连接断了、收页失败）
+    this.sess = null;
+    this.closed = false;
+    this.busy = Promise.resolve();
+  }
+
+  // 一条消息。同一连接上的按来的先后处理（操作要先于后面那一次拍）
+  message(m) {
+    const run = () => this.handle(m);
+    this.busy = this.busy.then(run, run);
+    return this.busy;
+  }
+
+  async handle(m) {
+    if (this.closed || !m || typeof m !== 'object') return;
+    try {
+      if (m.type === 'hello') return await this.hello(m);
+      if (!this.sess) return;
+      if (m.type === 'dom' || m.type === 'key') { await this.sess.act(m); return; }
+      if (m.type === 'collect') return await this.collect(m);
+      if (m.type === 'release') return await this.close();
+    } catch (e) {
+      const code = e && e.code ? String(e.code) : 'CAPTURE_FAILED';
+      this.log('[collect] ' + code + ' ' + this.page + ': ' + String((e && e.message) || e).slice(0, 120));
+      this.emit({ type: 'error', code });
+      await this.close();
+    }
+  }
+
+  async hello(m) {
+    const c = m.collector || {};
+    // 边缘没给够东西（任务号、会话号、存储）的不开页：这个引擎里没有“普通访客”
+    if (typeof c.job !== 'string' || !c.job || typeof c.sid !== 'string' || !c.sid || !c.storage || typeof c.storage !== 'object' || Array.isArray(c.storage)) {
+      this.emit({ type: 'error', code: 'COLLECTOR_DENIED', terminal: true });
+      return this.close();
+    }
+    this.page = String(m.path || '/');
+    const page = this.page;
+    this.sess = await this.engine.open({
+      path: page, storage: c.storage, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
+      data: (call) => this.answer(c.job, page, call),
+    });
+    if (this.closed) return; // 等着开页的时候边缘已经放手了
+    await this.sess.goto();
+    await this.sess.settle(); // 单页应用先是骨架，数据经宿主喂回来才上屏
+    const shot = await this.sess.firstSnapshot();
+    if (this.closed) return;
+    this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));
+    this.emit({ type: 'sync-ready' });
+  }
+
+  async collect(m) {
+    const settled = await this.sess.settle(m.wait);
+    const shot = await this.sess.snapshot();
+    if (this.closed) return;
+    this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));
+    this.emit({ type: 'collect-done', id: m.id, ok: true, settled, path: shot.path });
+  }
+
+  emit(message) { if (this.onmessage) this.onmessage(message); }
+
+  // 收掉：这一页连同它的上下文关掉，什么都不留。幂等
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    const sess = this.sess;
+    this.sess = null;
+    if (sess) { try { await sess.close(); } catch (e) {} }
+    if (this.onclose) { const f = this.onclose; this.onclose = null; try { f(); } catch (e) {} }
+  }
+}
+
+function pick(shot) { const m = {}; for (const k of SHOT_FIELDS) m[k] = shot[k]; return m; }
+
+module.exports = { CaptureChannel };

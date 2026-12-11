@@ -1,47 +1,44 @@
 {
   "name": "@lizhen-xxaq/dom-mirror",
-  "version": "0.29.0",
-  "description": "Remote browser DOM/CSS mirroring with a PNG frame fallback and optional font obfuscation.",
+  "version": "0.30.0",
+  "description": "Arche: the page engine an edge calls to capture one page without origin scripts. The edge and the collector service are in this repository.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/lizhen-xxaq/dom-mirror.git"
+    "url": "https://github.com/yibanban663/arche.git"
   },
   "main": "index.js",
+  "types": "index.d.ts",
   "files": [
     "index.js",
     "index.d.ts",
-    "demo/",
-    "docker/",
-    "README.demo.md",
-    "server.js",
-    "client/",
-    "protected/",
-    "assets/",
+    "lib/",
+    "service/",
+    "edge/",
     "docs/",
-    "test/fixtures/",
+    "docker/",
+    "examples/",
     "README.md",
     "README.zh-CN.md",
-    "LICENSE",
-    "lib/",
-    "tools/",
     "CHANGELOG.md",
-    "examples/"
+    "LICENSE"
   ],
   "keywords": [
     "remote-browser-isolation",
     "rbi",
-    "dom-mirror",
+    "arche",
     "anti-scraping",
     "chromium",
     "cdp",
     "puppeteer"
   ],
   "scripts": {
-    "start": "node demo/server.js",
-    "check": "node --check index.js && node --check server.js && node --check demo/server.js && node --check lib/options.js && node --check lib/static.js && node --check lib/timers.js && node --check lib/policy.js && node --check lib/page-helpers.js && node --check lib/input.js && node --check lib/xframe.js && node --check lib/canvas.js && node tools/check.js",
-    "test": "node --test --test-force-exit",
-    "demo": "node demo/server.js"
+    "start": "node service/collector.js",
+    "edge": "node edge/edge.js",
+    "check": "node tools/check.js",
+    "test": "npm run test:unit && npm run test:e2e",
+    "test:unit": "node --test --test-force-exit \"test/unit/*.test.js\"",
+    "test:e2e": "node --test --test-force-exit --test-concurrency=1 \"test/e2e/*.test.js\""
   },
   "engines": {
     "node": ">=22.12.0"
@@ -51,8 +48,6 @@
   },
   "dependencies": {
     "puppeteer": "25.16.0",
-    "sharp": "0.35.5",
     "ws": "8.22.0"
-  },
-  "types": "index.d.ts"
+  }
 }

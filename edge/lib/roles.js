@@ -1,0 +1,495 @@
+'use strict';
+// 登录后按角色留样子（docs/role-shape.md）。
+// 样子的键 = 角色 + 路径形态，全场一份，不按人分。访客打开一个“样子已经有了”的页面时（没有点击、输入要重放）：
+// 不找引擎要新的一页、不占同时收页的名额——边缘按样子记下的接口，用这个访客自己的凭证向源站取，把槽填进样子。
+// 样子从两份收下来的页里抠出来：同一角色的两个账号各收一次（pair）；或者只有一个账号时用新的浏览器上下文再收一次（single），
+// 第二次收的时候交给页面的数据是换过的（见 lib/perturb.js）。
+// 抠不干净的页面不共用，退回现在的按人收页：带着口令或正文的；样子里还留着业务原文的；一边的主区域没画出来的（这一对作废，
+// 很快再收一对，不进冷却）；对不上的字占了大半的。对不上的一个字、只在一边有的一块、对不上数组的表不再否决整页（见 lib/shape.js）。
+// 这里不记业务原文：日志、统计里只有角色名、路径形态、结构位置、接口名、个数、毫秒。真正干活的函数都由边缘交进来。
+const shapeLib = require('./shape');
+const MAX_PAGES = 60; // 预收时每个角色最多走多少页
+const SETTLE_AGAIN = 1500; // 一边没画完、重收一对时：两边都多等一会儿页面静止（毫秒；引擎那边最长等它自己的上限）
+const MAX_GO = 2000; // 记下的“这一页上这么点 = 去那一页”最多多少条；多了丢最旧的
+// 重收的那一对，真实的那一份（头一份也是它）元素还不到头一份的八成：它也还没画完。两份都没画完时两边结构一样，对照不出问题来——
+// 这样的一对同样作废，不拿它发布一个没有列表的样子
+const drawnEnough = (again, first) => shapeLib.weight(again.page && again.page.html) >= shapeLib.weight(first.page && first.page.html) * 0.8;
+
+module.exports = function createRoleShapes(deps) {
+  const D = deps;
+  const retryMs = Number(deps.retryMs) > 0 ? Number(deps.retryMs) : 600000;
+  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false };
+  const key = (role, sp) => String(role || '') + '\u0000' + sp;
+  const name = (k) => String(k).replace('\u0000', ' ');
+  const roleOf = (actor) => String((actor && actor.user && actor.user.role) || '');
+  const spOf = (full) => D.shape(String(full || '/').split('?')[0]);
+  // 打开方式的键：路径形态 + 查询。编号不同、查询相同是同一种（编号取访客自己地址里的那一段）；
+  // 样子里只记这个键，不记收样子那一次的完整地址（那是那个账号的东西）
+  const vkey = (full) => { const parts = String(full || '/').split('?'); return D.shape(parts[0]) + (parts.length > 1 ? '?' + parts.slice(1).join('?') : ''); };
+  const opt = (sp) => ({ shape: D.shape, apiName: (pn) => 'GET ' + D.shape(pn), pathShape: sp, tzMin: D.tzMin || 0 });
+  const sameAccount = (a, b) => {
+    const name = (x) => String((x && x.user && x.user.username) || '');
+    return !a || !b || a === b || String(a.token || '') === String(b.token || '') || (!!name(a) && name(a) === name(b));
+  };
+
+  // ---------- 小工具 ----------
+  function noteLinks(role, list) {
+    const set = S.links.get(role) || new Set();
+    let grew = false;
+    for (const sp of list || []) if (!set.has(sp)) { set.add(sp); grew = true; }
+    if (grew) { S.links.set(role, set); D.changed(); }
+    return grew;
+  }
+  // 一份收下来的页面里的站内链接；再加上这一页本身（他看过的页，下次直接输地址来也给）
+  const pageLinks = (htmlText, landed) => hrefs(htmlText).map(D.shape).concat(landed ? [spOf(landed)] : []);
+  function hrefs(htmlText) {
+    const out = [];
+    const re = /href="([^"]*)"/g;
+    let m;
+    while ((m = re.exec(String(htmlText || ''))) && out.length < 3000) {
+      let h = m[1];
+      try { h = decodeURIComponent(shapeLib.unescape(h)); } catch (e) { h = shapeLib.unescape(h); }
+      if (h.startsWith('/') && !h.startsWith('//') && !/[\\\s]/.test(h)) out.push(h.split('#')[0]);
+    }
+    return out;
+  }
+  // 抠不出来：这一页退回按人收，过一阵再试（wait = 过多久）。
+  //   一边没画完（unfinished）：不是这一页抠不了，是这一对没收好——不进那一段冷却，很快就再收一对；连着几回都是这样才越等越久
+  //   已经有能用的样子时（多半是带着操作之后落地的那一份没抠成）：不动它
+  const PAIR_TROUBLE = new Set(['unfinished', 'css', 'api-url', 'apis']); // 这一对没收集好：一边没画完；样式两边不一样、接口的个数或地址对不上（多半是连着收、收得太早，样式和请求还没齐）。不是这一页抠不了
+  function fail(skey, e) {
+    const reason = e && e.reason ? String(e.reason) : 'error';
+    const prev = S.shapes.get(skey);
+    let wait = retryMs;
+    const pair = PAIR_TROUBLE.has(reason);
+    if (pair) { const n = Math.min(7, (S.again.get(skey) || 0) + 1); S.again.set(skey, n); wait = Math.min(retryMs, 5000 * Math.pow(3, n - 1)); } // 5 秒、15 秒、45 秒……最长跟别的重试一样
+    else S.again.delete(skey);
+    S.stats.rejected++;
+    S.stats.reasons[reason] = (S.stats.reasons[reason] || 0) + 1;
+    const line = [reason === 'unfinished' ? 'shape unfinished (another pair will be collected):' : pair ? 'shape rejected (the pair was not collected well; another pair will be collected):' : 'shape rejected:', name(skey), 'reason=' + reason, 'at=' + String((e && e.at) || '-').slice(0, 80), e && e.ms !== undefined ? 'ms=' + e.ms : '', e && e.info ? String(e.info).slice(0, 700) : '-', e && e.api !== undefined ? 'api=' + String(e.api).slice(0, 120) : '', pair ? 'again-in=' + Math.round(wait / 1000) + 's' : ''].filter(Boolean).join(' ');
+    if (prev && prev.ok) { D.log('shape kept (a later pair did not work):', line); return; }
+    D.log(line);
+    for (const more of (e && e.more) || []) D.log(more.slice(0, 700));
+    S.shapes.set(skey, { fail: { reason, at: Date.now(), wait }, at: Date.now() });
+    D.changed();
+  }
+  function ok(skey, sh) {
+    sh.at = Date.now();
+    S.shapes.set(skey, { ok: true, shape: sh, at: Date.now() });
+    S.stats.built++;
+    S.again.delete(skey);
+    noteLinks(sh.role, sh.links);
+    D.log('shape ready:', name(skey), 'slots=' + sh.stats.slots, 'lists=' + sh.stats.lists, 'dropped=' + sh.stats.dropped, 'clocks=' + (sh.stats.clocks || 0), 'cuts=' + (sh.stats.cuts || 0), 'dates=' + (sh.stats.dates || 0), 'blank=' + (sh.stats.blanked || 0), 'tables=' + (sh.stats.tables || 0), 'apis=' + sh.apis.length, 'ms=' + (sh.ms || 0));
+    D.changed();
+  }
+  // 一份收下来的页 → 抠样子用的记录。登录结果当成最后一个“接口”：导航上的显示名取不到「当前用户」接口时，绑到这里
+  function mkRecord(actor, got, role) {
+    const user = (actor && actor.user) || {};
+    return shapeLib.makeRecord({ role: role !== undefined ? role : roleOf(actor), path: got.landed, page: got.page, star: D.star,
+      calls: (got.record || []).concat([{ url: shapeLib.LOGIN_API, body: JSON.stringify(got.login || { display_name: String(user.display_name || ''), username: String(user.username || ''), role: String(user.role || '') }) }]) }); // got.login：换了数据收的那一份里，登录结果的假值
+  }
+  // 两份的接口按先后对齐（同一个接口：路径形态、查询里参数的名字都相同）。换了数据的那一份自己多取的接口（它那边起的轮询、预取）
+  // 去掉。真实的这一份取了、另一份没取的：多半是那一页没画完——照旧对不上（见 lib/shape.js 的 recipeOf），很快再收一对
+  function trimCalls(A, B) {
+    const ra = A.record || [], rb = B.record || [];
+    if (ra.length === rb.length || !ra.length || !rb.length || ra.length * rb.length > 40000) return B;
+    const idOf = (c, landed) => (c.url === shapeLib.LOGIN_API ? shapeLib.LOGIN_API : shapeLib.apiIdentity(shapeLib.urlTpl(c.url, landed, D.star)));
+    const ia = ra.map((c) => idOf(c, A.landed)), ib = rb.map((c) => idOf(c, B.landed));
+    const n = ia.length, m = ib.length, W = m + 1, L = new Uint32Array((n + 1) * W); // 最长的公共次序
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i * W + j] = ia[i] === ib[j] ? L[(i + 1) * W + j + 1] + 1 : Math.max(L[(i + 1) * W + j], L[i * W + j + 1]);
+    if (L[0] !== n) return B; // 真实的这一份有接口另一份没取
+    const keep = [];
+    for (let i = 0, j = 0; i < n && j < m;) { if (ia[i] === ib[j]) { keep.push(j); i++; j++; } else j++; } // 整份都在另一份里：另一份多出来的跳过去
+    if (keep.length === m) return B;
+    D.log('shape: the collection with other data fetched ' + (m - keep.length) + ' more API(s) on its own, dropped:', spOf(A.landed).slice(0, 60));
+    return Object.assign({}, B, { record: keep.map((j) => rb[j]) });
+  }
+  // 两份 → 样子。这一份的接口地址按这一次记下（recipes）
+  function fromPair(actorA, A, actorB, B, mode, sp, role) {
+    const a = mkRecord(actorA, A, role), b = mkRecord(actorB, trimCalls(A, B), role);
+    if (mode === 'pair' && sameAccount(actorA, actorB)) throw Object.assign(new Error('two accounts needed'), { reason: 'accounts' }); // 两个账号的做法：两份得真是两个账号的
+    if (mode === 'single' && !B.perturbed) throw Object.assign(new Error('second collection was not collected with other data'), { reason: 'unperturbed' });
+    const opts = mode === 'single' ? Object.assign(opt(sp), { perturbed: true }) : opt(sp);
+    let sh;
+    const t0 = Date.now();
+    try { sh = shapeLib.extract(a, b, mode, opts); sh.ms = Date.now() - t0; }
+    catch (e) { // 抠不出来：把这一页还有哪几处拦着一并找出来（只记结构位置和元数据），页照样不共用
+      if (e) e.ms = Date.now() - t0;
+      // 行里对不上的（real）：抹掉哪一处也还是它，不重复抠；占得太久的（slow）也是
+      if (e && e.reason && e.reason !== 'accounts' && e.reason !== 'unperturbed' && e.reason !== 'unfinished' && e.reason !== 'blank' && e.reason !== 'slow' && !e.real) { try { e.more = shapeLib.probe(a, b, mode, opts).slice(1, 5).map((x) => '  also: ' + x.reason + ' @' + String(x.at || '-').slice(0, 60) + ' ' + String(x.info || '')); } catch (e2) {} }
+      if (D.profile) D.profile(() => shapeLib.extract(a, b, mode, opts), sp); // 排查用：放在性能剖析器里再跑一遍，只记哪些函数用了多少毫秒
+      throw e;
+    }
+    if (D.profile) D.profile(() => shapeLib.extract(a, b, mode, opts), sp);
+    sh.recipe = { key: vkey(a.path) };
+    sh.recipes = {};
+    sh.recipes[sh.recipe.key] = sh.apis.map((x) => x);
+    return sh;
+  }
+  // 这一次的接口地址能不能挂在已有的样子上：接口要一样（路径、查询的名字都相同），只是查询的值不同
+  function addVariant(sh, got) {
+    if (sh.apis.some(shapeLib.hasAcct)) return false; // 接口地址里嵌着账号编号的样子：别的地址不接
+    const seen = new Map();
+    for (const c of got.record || []) if (!seen.has(c.url)) seen.set(c.url, c);
+    const urls = [...seen.keys()];
+    if (urls.length !== sh.apis.length) return false;
+    const tpl = urls.map((u) => shapeLib.urlTpl(u, got.landed, D.star));
+    if (!tpl.every((t, i) => shapeLib.apiIdentity(t) === shapeLib.apiIdentity(sh.apis[i]))) return false;
+    sh.recipes[vkey(got.landed)] = tpl;
+    D.changed();
+    return true;
+  }
+
+  // ---------- 填 ----------
+  // json[k] = 这个访客自己的凭证取回的第 k 个接口答复。接口地址里的槽要先取到别的接口，所以可能要走几遍
+  async function fill(actor, full, sh, held) {
+    const t0 = Date.now();
+    const pathSegs = shapeLib.segsOf(full);
+    const json = [];
+    const recipes = sh.recipes[vkey(full)] || [];
+    const missing = (tpl) => tpl.some((s) => s && typeof s === 'object' && s.k !== undefined && [s.k, ...(s.alt || []).map((x) => x[0])].some((k) => json[k] === undefined));
+    let pending = sh.needed.filter((k) => recipes[k]); // 这一页的接口地址里没有的接口：不取，它的槽留空
+    for (let pass = 0; pending.length && pass < 5; pass++) {
+      const ready = pending.filter((k) => !missing(recipes[k])); // 这一轮能取的：接口地址里要用到的答复都已经有了
+      if (!ready.length) break;
+      for (const k of ready) pending.splice(pending.indexOf(k), 1);
+      await Promise.all(ready.map(async (k) => {
+        if (recipes[k].length === 1 && recipes[k][0] === shapeLib.LOGIN_API) { json[k] = D.loginJson(actor); return; }
+        const url = shapeLib.resolveUrl(recipes[k], pathSegs, json);
+        if (url === null) return; // 取不到地址：这个接口不取，它的槽留空
+        S.stats.fillCalls++; // 填样子时向源站取了一次数据（核对用：过了短缓存再打开，新收是 0、这个数要涨）
+        json[k] = await D.fetch(actor, url, held);
+      }));
+    }
+    const page = shapeLib.fillShape(sh, { json, pathSegs, scrub: D.scrub });
+    if (page.unbound) throw Object.assign(new Error('slots cannot be filled for this person'), { reason: 'unbound' }); // 这个人的数据说不清怎么填进样子：不留一张缺字的页
+    S.stats.fill++;
+    S.stats.fillMs += Date.now() - t0;
+    return Object.assign(page, { ok: true, path: full, held: !!held, filled: true });
+  }
+
+  // ---------- 访客要某一页（没有点击、输入要重放）----------
+  //   deps.perPerson(rec)   按人收页（现在的做法），rec.job 交回这一次的任务
+  //   deps.filled(make)     填好的页，按人短时间留着
+  // 返回的就是这两个给的（带缓存的那一份）
+  async function page(actor, full, held, d) {
+    const role = roleOf(actor), sp = spOf(full), skey = key(role, sp);
+    for (let round = 0; round < 3; round++) {
+      const st = S.shapes.get(skey);
+      if (st && st.redirect) return d.perPerson(); // 源站把这一页带到别处（别的页、登录页）：这一页没有自己的样子
+      if (st && st.ok) {
+        if (st.shape.recipes[vkey(full)]) return d.filled(() => fill(actor, full, st.shape, held).catch((e) => { if (e && e.reason === 'unbound') return d.direct(); throw e; })); // 绑不上：退回按人收页
+        // 样子有了，这次地址（查询不同）的接口地址还没记：为他收一次，顺手记下
+        const rec = {};
+        const first = d.perPerson(rec);
+        first.then(() => { if (rec.job && rec.job.page) addVariant(st.shape, { landed: rec.job.landed || full, record: rec.job.record ? [...rec.job.record.values()] : [] }); }, () => {});
+        return first;
+      }
+      if (st && st.pending) { await st.pending.then(() => null, () => null); continue; } // 同角色同页正在收样子：等这一次，不各自再占名额
+      if (st && st.fail && Date.now() - st.fail.at < (st.fail.wait || retryMs)) return d.perPerson(); // 抠不干净、或者上一对没画完：退回按人收页，过一阵再试
+      // 这个角色、这一页还没有样子：第一个来的人照常为他收一页；同时起一次收样子，别人等这一次
+      const rec = {};
+      const entry = { pending: null, at: Date.now() };
+      const first = d.perPerson(rec);
+      entry.pending = first.then(() => {
+        if (!rec.job || !rec.job.page) return null;
+        if (spOf(rec.job.landed || full) !== sp) { S.shapes.set(skey, { redirect: spOf(rec.job.landed), at: Date.now() }); return null; } // 样子只记它真正收下来的那一页
+        return build(actor, skey, sp, { landed: rec.job.landed || full, page: rec.job.page, record: rec.job.record ? [...rec.job.record.values()] : [] });
+      }).then((sh) => { if (sh) ok(skey, sh); else if (!(S.shapes.get(skey) || {}).redirect) fail(skey, { reason: 'nothing' }); }, (e) => fail(skey, e));
+      S.shapes.set(skey, entry);
+      return first;
+    }
+    return d.perPerson();
+  }
+
+  // 只有一个账号：用新的浏览器上下文再收一次（每次收页都是新上下文，收完即关），两份对照着抠
+  async function build(actor, skey, sp, A) {
+    const a = mkRecord(actor, A);
+    noteLinks(roleOf(actor), pageLinks(A.page.html, A.landed));
+    let B;
+    if (a.stars.length) {
+      // 带编号的路径：要另一个编号、同一形态的页面做对照（两次都是同一个编号，分不清哪些是数据、哪些是这一页固定的）
+      const mine = A.landed.split('?')[0];
+      const other = hrefs(A.page.html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine);
+      if (!other) throw Object.assign(new Error('no second page of this shape'), { reason: 'no-second' });
+      B = await D.collect(actor, other, [], true);
+      return fromPair(actor, A, actor, B, 'single', sp);
+    }
+    B = await D.collect(actor, A.landed, [], true);
+    try { return fromPair(actor, A, actor, B, 'single', sp); }
+    catch (e) {
+      if (!e || e.reason !== 'unfinished') throw e;
+      // 一边没画完（多半是数据还没回来就拍了）：这一对作废，同样地再收一对，两边都多等一会儿页面静止
+      const A2 = await D.collect(actor, A.landed, [], false, { settle: SETTLE_AGAIN });
+      if (spOf(A2.landed) !== sp || !drawnEnough(A2, A)) throw e; // 再收的这一份也还没画完：这一对同样作废
+      const B2 = await D.collect(actor, A2.landed, [], true, { settle: SETTLE_AGAIN });
+      D.log('shape: one side was not drawn yet, collected another pair:', name(skey));
+      return fromPair(actor, A2, actor, B2, 'single', sp);
+    }
+  }
+
+  // ---------- 这个人操作之后落地的一页（只给他看的整页）----------
+  // 骨架和已有样子相同：不把这张整页留下当样子。骨架不同，或者这个角色还没有这一页的样子：另找时间收一次来抠，不挡他。
+  // 点了还在这页、页面上多了一块的（对话框、下拉）：这一页本身没变，不拿开着那一块的页面当这一页的样子（见下）
+  function noteAction(actor, job) {
+    if (!job || !job.page || !job.landed) return;
+    const role = roleOf(actor), sp = spOf(job.landed), skey = key(role, sp);
+    if (sp === D.shape(D.SITE.loginPath)) return;
+    noteGo(actor, job); // 这个操作只是去了另一页：记下来（见下）
+    noteLinks(role, pageLinks(job.page.html, job.landed));
+    const st = S.shapes.get(skey);
+    const got = { landed: job.landed, page: job.page, record: job.record ? [...job.record.values()] : [] };
+    if (st && st.ok) {
+      if (!st.shape.recipes[vkey(job.landed)]) addVariant(st.shape, got);
+      if (shapeLib.skelOfHtml(job.page.html) === shapeLib.skelOfShape(st.shape)) return;
+    }
+    // 点了还在这页，人手上是填好的页面、点之前对过骨架（对上了才重放的）：这一页本身没变，是他点开了页面上的一块。什么都不做
+    const samePage = sp === spOf(job.pagePath);
+    if (st && st.ok && samePage && job.precheck && !job.drop) return;
+    const last = S.lastBuild.get(skey);
+    if (last && Date.now() - last < 60000) return;
+    S.lastBuild.set(skey, Date.now());
+    const base = job.pagePath, actions = job.actions || [], A2 = got;
+    // 带编号的路径：同一个编号的两份分不清，找另一个编号的页面来对照（不用再走一遍操作）
+    const starred = shapeLib.segsOf(A2.landed.split('?')[0]).some(D.star);
+    const mine = A2.landed.split('?')[0];
+    const other = starred ? hrefs(A2.page.html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine) : null;
+    if (starred && !other) return;
+    Promise.resolve()
+      // 落在别的页：再走一遍他刚才的操作，收第二份（换了数据）。还在这页、又没对过骨架（或者对不上：这一页本身变了）：
+      // 不带着他的操作收，收两份干净的页面来对照——对不上时给他的那一张真实页面就是其中的一份
+      .then(async () => {
+        if (!samePage) return { A: A2, B: await D.collect(actor, starred ? other : base, starred ? [] : actions, true) };
+        const A = job.drop ? A2 : await D.collect(actor, base, [], false);
+        return { A, B: await D.collect(actor, base, [], true) };
+      })
+      .then(({ A, B }) => {
+        if (spOf(B.landed) !== sp) throw Object.assign(new Error('landed elsewhere on replay'), { reason: 'replay' });
+        const sh = fromPair(actor, A, actor, B, 'single', sp);
+        if (samePage && st && st.ok && shapeLib.skelOfShape(sh) === shapeLib.skelOfShape(st.shape)) { D.log('shape kept (the page itself did not change; the click only opened something on it):', name(skey)); return; } // 两份干净的跟手里的样子骨架一样：页面没变
+        if (st && st.ok) { sh.recipes = Object.assign({}, st.shape.recipes, sh.recipes); } // 别的地址记下的接口地址留着
+        ok(skey, sh);
+      })
+      .catch((e) => fail(skey, e));
+  }
+
+  // ---------- 这个操作只是去了另一页（引擎仓库 docs/next.md “验收过了再改点击”）----------
+  // 骨架的指纹：两段 32 位加长度。只用来比“是不是同一个骨架”，不存骨架本身
+  function skelId(skel) {
+    const s = String(skel || '');
+    let h1 = 0x811c9dc5, h2 = 0x01000193;
+    for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = ((h1 ^ c) * 16777619) >>> 0; h2 = (h2 * 31 + c) >>> 0; }
+    return h1.toString(16) + '-' + h2.toString(16) + '-' + s.length.toString(16);
+  }
+  // 一串操作的名字：只有点按（按结构位置）、按键。带了输入的值的不记——那是访客打的字，可能是业务内容
+  function goSig(list) {
+    if (!Array.isArray(list) || !list.length || list.length > 8) return null;
+    const parts = [];
+    for (const a of list) {
+      if (!a || a.value !== undefined) return null;
+      if (a.kind === 'key') parts.push('k' + String(a.key || '').slice(0, 12));
+      else if (a.kind === 'click' && typeof a.path === 'string') parts.push('c' + a.path.slice(0, 120));
+      else return null;
+    }
+    return parts.join('|');
+  }
+  const goKey = (role, base, sig) => role + '\u0000' + spOf(base) + '\u0000' + sig;
+  // 记：他重放之后落在另一页，那一页已有样子，落地页的骨架跟样子的一样（操作没改骨架），过程中没有写接口（调用处已经看过）。
+  // 再用换了数据的那一份把同样的操作走一遍（只读）：还落在同一页、骨架还是那样，才说明去哪儿不随数据变。记下这一条
+  function noteGo(actor, job) {
+    const base = job.pagePath, to = job.landed, role = roleOf(actor);
+    const no = (why) => { if (D.debug) D.log('click not learnable:', why, typeof base === 'string' ? name(key(role, spOf(base))).slice(0, 80) : '-'); };
+    if (typeof to !== 'string' || !to || !job.precheck || job.drop || to === base || typeof base !== 'string') { no(to === base ? 'stays on the page' : !job.precheck ? 'not on a filled page' : 'no landing page'); return; } // 没换页；他手上的不是填好的页面；操作没重放
+    if (to.length > 300 || to.length > 0 && shapeLib.segsOf(to.split('?')[0]).some(D.star)) { no('number in the landing path'); return; } // 带编号的落地页：编号多半来自他点的那一行，因人而异
+    const sig = goSig(job.actions);
+    if (!sig) { no('typed text in it, or no structural position'); return; }
+    const gk = goKey(role, base, sig);
+    if (S.go.has(gk) || S.goBusy.has(gk)) return;
+    const lt = S.shapes.get(key(role, spOf(to)));
+    if (!(lt && lt.ok && lt.shape.recipes[vkey(to)])) { no('the landing page has no usable shape yet'); return; } // 落地的那一页还没有能用的样子：照旧按人收
+    const skel = shapeLib.skelOfShape(lt.shape);
+    if (shapeLib.skelOfHtml(job.page.html) !== skel) { no('the click changed the skeleton'); return; }
+    const hs = skelId(job.precheck);
+    S.goBusy.add(gk);
+    Promise.resolve()
+      .then(() => D.collect(actor, base, job.actions, true))
+      .then((B) => {
+        if (!B || B.landed !== to || shapeLib.skelOfHtml(B.page.html) !== skel) { // 换了数据就不去那儿了（或者去了别处、骨架不一样）：不记
+          D.log('click not learned (with other data it did not only open that page):', name(key(role, spOf(base))).slice(0, 80), B ? 'landed=' + spOf(B.landed).slice(0, 60) + ' same-skeleton=' + (shapeLib.skelOfHtml(B.page.html) === skel) : 'no page');
+          return;
+        }
+        if (S.go.size >= MAX_GO) S.go.delete(S.go.keys().next().value);
+        S.go.set(gk, { to, hs, at: Date.now() });
+        S.stats.goLearned++;
+        D.log('click learned (it only opens a page that has a shape):', name(key(role, spOf(base))), '->', spOf(to).slice(0, 80), 'sig=' + sig.slice(0, 100));
+        D.changed();
+      })
+      .catch(() => { S.stats.goTrouble++; D.log('click not learned (the collection with other data failed):', name(key(role, spOf(base))).slice(0, 80)); })
+      .then(() => S.goBusy.delete(gk));
+  }
+  // 用：同角色的人这么点。他手上那一页的骨架跟记下时的不一样（这一页的样子重新抠过）：这一条作废，照旧为他重放。
+  // 去的那一页现在没有能用的样子：也不拦，照旧为他重放（那一条留着）
+  function whereTo(actor, full, list, pre) {
+    const sig = goSig(list);
+    if (!sig || !pre) return null;
+    const gk = goKey(roleOf(actor), full, sig), g = S.go.get(gk);
+    if (!g) return null;
+    if (skelId(pre) !== g.hs) { S.go.delete(gk); S.stats.goDropped++; D.changed(); return null; }
+    const lt = S.shapes.get(key(roleOf(actor), spOf(g.to)));
+    if (!(lt && lt.ok && lt.shape.recipes[vkey(g.to)])) return null;
+    S.stats.goHit++;
+    return g.to;
+  }
+
+  // ---------- 给不给这一页 ----------
+  // 先看这个角色：有这一页的样子，或者从自己的页面上走得到（链接在已收过、已填好的页面上）；再看清单（调用方看）
+  function reachable(role, sp) {
+    if (S.shapes.has(key(role, sp))) return true;
+    const set = S.links.get(String(role || ''));
+    return !!(set && set.has(sp));
+  }
+
+  // ---------- 配了模板账号的角色：有人来之前收一遍 ----------
+  // 模板账号由边缘进程的环境变量提供，一对角色一组。边缘自己向源站换凭证，收完放手；凭证、账号都不进日志、清单、样子
+  async function precollect() {
+    if (S.busy || !S.templates) return 0;
+    S.busy = true;
+    let done = 0;
+    try {
+      for (const [role, accounts] of Object.entries(S.templates)) {
+        const todo = (sp) => { const st = S.shapes.get(key(role, sp)); return !(st && (st.ok || st.pending || (st.fail && Date.now() - st.fail.at < (st.fail.wait || retryMs)))); };
+        const start = D.pagesFor(role).map(D.shape).filter((sp) => sp !== D.shape(D.SITE.loginPath));
+        if (!start.some(todo)) continue; // 这个角色的页都有了：不去换凭证
+        const actors = [];
+        for (const acct of (Array.isArray(accounts) ? accounts.slice(0, 2) : [])) {
+          const a = await D.templateLogin(role, acct);
+          if (a) actors.push(a);
+        }
+        if (!actors.length) { D.log('template role skipped (login did not give this role):', role.slice(0, 40)); continue; }
+        const both = (sp, A, B) => (actors[1] ? fromPair(actors[0], A, actors[1], B, 'pair', sp, role) : fromPair(actors[0], A, actors[0], B, 'single', sp, role));
+        // 一对里有一边没画完：这一对作废，再收一对（两边同样等页面静止，都多等一会儿）。再收的一对还是没画完才交出去
+        const pairAgain = async (sp, first, A, B, pB) => {
+          try { return await both(sp, A, B); }
+          catch (e) { if (!e || e.reason !== 'unfinished') throw e; }
+          const slow = { settle: SETTLE_AGAIN };
+          const A2 = await collect(actors[0], first, 'A', false, slow);
+          if (spOf(A2.landed) !== sp) return { redirect: spOf(A2.landed) };
+          if (!drawnEnough(A2, A)) throw e; // 再收的这一份也还没画完：这一对同样作废
+          const B2 = await collect(actors[1] || actors[0], pB, 'B', !actors[1], slow);
+          D.log('shape: one side was not drawn yet, collected another pair:', name(key(role, sp)));
+          return both(sp, A2, B2);
+        };
+        const found = new Map(); // 带编号的形态 → 这次收下来的页面上指向它的链接（甲、乙各一组）
+        // 接下来要收的页：只从这个角色自己的页面上走得到的地方来（清单里有的），和访客能走到的一致。
+        // 清单是照着别的角色学出来的，不能拿它当这个角色的页面清单
+        const queue = [], queued = new Set();
+        const add = (sp) => { if (!queued.has(sp) && sp !== D.shape(D.SITE.loginPath)) { queued.add(sp); queue.push(sp); } };
+        const collect = async (actor, p, who, perturb, opts) => {
+          const got = await D.collect(actor, p, [], !!perturb, opts);
+          for (const h of hrefs(got.page.html)) {
+            const clean = h.split('?')[0], sp = D.shape(clean);
+            if (sp.includes('*')) { const g = found.get(sp) || { A: [], B: [] }; if (!g[who].includes(clean) && g[who].length < 20) g[who].push(clean); found.set(sp, g); }
+            else if (D.offered(sp)) add(sp);
+          }
+          return got;
+        };
+        for (const sp of start) add(sp);
+        for (let budget = MAX_PAGES; queue.length && budget > 0; budget--) {
+          const sp = queue.shift(), skey = key(role, sp);
+          if (!todo(sp)) continue;
+          const entry = { pending: null, at: Date.now() };
+          S.shapes.set(skey, entry);
+          entry.pending = (async () => {
+            const A = await collect(actors[0], sp, 'A');
+            if (spOf(A.landed) !== sp) return { redirect: spOf(A.landed) }; // 源站把这一页带到了别处（多半是登录页：凭证没被页面认）：这一页没有自己的样子
+            let B;
+            try { B = await collect(actors[1] || actors[0], sp, 'B', !actors[1]); } catch (e) { throw Object.assign(e instanceof Error ? e : new Error('collect failed'), { reason: (e && e.reason) || 'collect' }); }
+            return pairAgain(sp, sp, A, B, sp);
+          })().then((sh) => { if (sh.redirect) S.shapes.set(skey, { redirect: sh.redirect, at: Date.now() }); else ok(skey, sh); }, (e) => fail(skey, e));
+          await entry.pending;
+          done++;
+        }
+        for (const sp of D.starPages()) { // 带编号的形态：从各自收下来的链接里各找一个，两个编号要不同
+          const skey = key(role, sp);
+          if (!todo(sp)) continue;
+          const g = found.get(sp);
+          const a = g && g.A[0];
+          const b = g && (g.B.find((x) => x !== a) || g.A.find((x) => x !== a));
+          if (!a || !b) continue;
+          const entry = { pending: null, at: Date.now() };
+          S.shapes.set(skey, entry);
+          entry.pending = (async () => {
+            const A = await collect(actors[0], a, 'A');
+            if (spOf(A.landed) !== sp) return { redirect: spOf(A.landed) }; // 带到了别的形态的页：同上
+            const B = await collect(actors[1] || actors[0], b, 'B', !actors[1]);
+            return pairAgain(sp, a, A, B, b);
+          })().then((sh) => { if (sh.redirect) S.shapes.set(skey, { redirect: sh.redirect, at: Date.now() }); else ok(skey, sh); }, (e) => fail(skey, e));
+          await entry.pending;
+          done++;
+        }
+      }
+    } finally { S.busy = false; }
+    S.stats.precollected += done;
+    D.log('precollect done:', done, 'page(s)');
+    return done;
+  }
+
+  // 配了模板账号的角色，有人来之前收一遍。出错只记日志（不让它变成没人接的拒绝）
+  const start = () => { const p = precollect(); if (p && p.catch) p.catch((e) => D.log('precollect failed:', String((e && e.message) || e).slice(0, 120))); };
+
+  return {
+    page, noteAction, whereTo, reachable, precollect,
+    // 一份收下来的页面（不管抠不抠样子）：记下这个角色从它上面走得到哪些页
+    // 一份收下来的页面（不管抠不抠样子）：记下这个角色从它上面走得到哪些页。他看过的这一页本身也记下——重启以后也记得。
+    // （清单里的页、这个角色却哪都没有链接通到它：原来只在这一次运行里记得，重启之后就成了 404）
+    notePage: (actor, job) => { if (job && job.page && job.page.html) noteLinks(roleOf(actor), pageLinks(job.page.html, job.landed)); },
+    noteLinks: (role, list) => noteLinks(String(role || ''), list || []),
+    setTemplates: (map) => { S.templates = map && typeof map === 'object' ? map : null; },
+    // 源站外壳的资源文件名变了：所有角色的样子都作废（每个角色、每一页重新收一次，不是每个账号收一次）
+    setShell: (fp, saved) => {
+      if (!fp) return;
+      if (!S.shell) {
+        S.shell = fp;
+        if (saved && saved.shell === fp) load(saved);
+        return start(); // 配了模板账号的角色，有人来之前收一遍
+      }
+      if (fp === S.shell) { S.shellNext = ''; return; }
+      if (S.shellNext !== fp) { S.shellNext = fp; return; } // 连着两次看到同一个新的才算换版本：源站偶尔回一张不一样的页面，不至于把所有样子作废
+      S.shellNext = '';
+      S.shell = fp;
+      S.shapes.clear(); S.links.clear(); S.go.clear(); S.lastBuild.clear(); S.stats.dropped++;
+      D.log('origin shell changed: all shapes dropped');
+      D.changed();
+      start();
+    },
+    dropAll: (why) => { S.shapes.clear(); S.links.clear(); S.go.clear(); S.lastBuild.clear(); S.stats.dropped++; D.log('shapes dropped:', String(why || '').slice(0, 40)); D.changed(); start(); },
+    // 存下来的这一份：v 是文件的版本。2：样子里的样式带着样式表正文（1：那时边缘不会去源站取，样式是空的）
+    dump: () => ({ v: 2, shell: S.shell, shapes: [...S.shapes].filter(([, v]) => v.ok).map(([k, v]) => [k, v.shape]), links: [...S.links].map(([k, v]) => [k, [...v]]), go: [...S.go].map(([k, v]) => [k, v.to, v.hs]) }),
+    state: () => {
+      const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell };
+      for (const [role, v] of S.links) out.links[role.slice(0, 40)] = v.size;
+      for (const [k, v] of S.shapes) {
+        if (v.ok) { out.ok++; out.pages.push({ role: v.shape.role.slice(0, 40), page: v.shape.pathShape, slots: v.shape.stats.slots, lists: v.shape.stats.lists, dropped: v.shape.stats.dropped, blanked: v.shape.stats.blanked || 0, tables: v.shape.stats.tables || 0, recipes: Object.keys(v.shape.recipes).length, ageMs: Date.now() - v.shape.at }); }
+        else if (v.pending) out.pending++;
+        else if (v.redirect) { out.failed++; out.pages.push({ role: k.split('\u0000')[0].slice(0, 40), page: k.split('\u0000')[1], failed: 'redirect', ageMs: Date.now() - v.redirect.at }); }
+        else if (v.fail) { out.failed++; out.pages.push({ role: k.split('\u0000')[0].slice(0, 40), page: k.split('\u0000')[1], failed: v.fail.reason, ageMs: Date.now() - v.fail.at }); }
+      }
+      return out;
+    },
+  };
+
+  function load(saved) {
+    try {
+      if (!saved || typeof saved !== 'object' || !Array.isArray(saved.shapes)) return;
+      const old = saved.v !== 2; // 旧版本存下的样子里没有样式表正文：不读，各角色再收一次。学到的链接、核实过的“只是去另一页”不涉及样式，照旧读
+      for (const [k, sh] of (old ? [] : saved.shapes).slice(0, 5000)) {
+        if (typeof k !== 'string' || !sh || sh.v !== 1 || !sh.doc || !Array.isArray(sh.doc.c) || !Array.isArray(sh.apis) || !sh.recipe || !sh.recipes || !Array.isArray(sh.needed)) continue;
+        sh.at = Date.now();
+        S.shapes.set(k, { ok: true, shape: sh, at: Date.now() });
+      }
+      for (const [role, list] of (Array.isArray(saved.links) ? saved.links : [])) if (typeof role === 'string' && Array.isArray(list)) noteLinks(role, list);
+      for (const [k, to, hs] of (Array.isArray(saved.go) ? saved.go : []).slice(0, MAX_GO)) if (typeof k === 'string' && k.length <= 1300 && k.split('\u0000').length === 3 && typeof to === 'string' && to.length > 0 && to.length <= 300 && typeof hs === 'string' && /^[0-9a-f-]{1,40}$/.test(hs)) S.go.set(k, { to, hs, at: Date.now() });
+      D.log(old ? 'shapes saved by an older version were not loaded (they will be collected again); links kept:' : 'shapes loaded:', S.shapes.size);
+    } catch (e) { D.log('shapes not loaded'); }
+  }
+};

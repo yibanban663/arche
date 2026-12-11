@@ -1,0 +1,240 @@
+'use strict';
+// 引擎库对着一个合成源站（真浏览器）：
+//   拿回的文档里没有源站脚本；页面的数据请求交给宿主、由宿主拿真凭证去取，页面手里只有替身令牌，源站接口不会自己收到请求；
+//   每次收页都是新的浏览器上下文（本地存储不留给下一次），浏览器只启动一次；操作可以重放，宿主可以先对一眼再决定重放不重放；
+//   页面只去源站和宿主点名的几个源：跳到别的主机被拒，点名的源可以取图片、样式；预置的本地存储只写在源站的文档里；脚本自己开的弹窗不开新页。
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const { once } = require('node:events');
+const { createEngine, capture } = require('../..');
+const { startOrigin, USERS, pathOfId, findChrome } = require('../support/stack');
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+const quiet = { log() {} };
+const FAKE = 'stand-in-token-for-the-test-only';
+
+async function login(url, name) {
+  const body = JSON.stringify({ username: name, password: USERS[name].pw });
+  return new Promise((resolve, reject) => {
+    const u = new URL(url + '/auth/login');
+    const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (res) => {
+      const ch = [];
+      res.on('data', (c) => ch.push(c));
+      res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(ch).toString('utf8')).token); } catch (e) { reject(e); } });
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+// 宿主怎么答页面的数据请求（边缘就是这么做的）：拿真凭证去源站取。记下每一次的方法、地址、页面带来的凭证
+function forwarder(originUrl, token, seen) {
+  return async (call) => {
+    seen.push({ method: call.method, url: call.url, auth: call.headers.authorization || null, type: call.type, body: call.body });
+    if (!call.url.startsWith(originUrl + '/')) return null; // 别的源的接口不转
+    const u = new URL(call.url);
+    return new Promise((resolve) => {
+      const req = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: call.method, headers: { accept: 'application/json', authorization: 'Bearer ' + token, ...(call.body ? { 'content-type': 'application/json' } : {}) } }, (res) => {
+        const ch = [];
+        res.on('data', (c) => ch.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: { 'content-type': String(res.headers['content-type'] || '') }, body: Buffer.concat(ch) }));
+      });
+      req.on('error', () => resolve(null));
+      req.end(call.body || undefined);
+    });
+  };
+}
+// 一个很小的源站：几页静态页，记下每个路径被要了几次
+async function miniOrigin() {
+  const hits = {};
+  let other = '';
+  const page = (body) => '<!doctype html><html><head><meta charset="utf-8"><title>Mini</title></head><body>' + body + '</body></html>';
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    hits[u.pathname] = (hits[u.pathname] || 0) + 1;
+    const send = (type, body) => { res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
+    if (u.pathname === '/x.png') return send('image/png', PNG);
+    if (u.pathname === '/style.css') return send('text/css', 'body{color:rgb(1,2,3)}');
+    if (u.pathname === '/theme.css') return send('text/css', 'p{color:rgb(4,5,6)}');
+    if (u.pathname === '/away') { res.writeHead(302, { location: 'https://elsewhere.example/x' }); return res.end(); }
+    if (u.pathname === '/away-host') { res.writeHead(302, { location: other + '/page.html' }); return res.end(); }
+    if (u.pathname === '/home') { res.writeHead(302, { location: '/projects' }); return res.end(); }
+    if (u.pathname === '/img.html') return send('text/html; charset=utf-8', page('<img id="i" src="' + other + '/x.png" onload="document.body.setAttribute(\'data-img\',\'ok\')" onerror="document.body.setAttribute(\'data-img\',\'fail\')"><p>picture</p>'));
+    if (u.pathname === '/sheets.html') return send('text/html; charset=utf-8', page('<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="' + other + '/theme.css"><style>h1{font-weight:bold}</style><h1>Sheets</h1>'));
+    if (u.pathname === '/store.html') return send('text/html; charset=utf-8', page('<p id="out"></p><script>document.getElementById("out").textContent = "token:" + (localStorage.getItem("acme-token") || "none") + " seen:" + (localStorage.getItem("seen") || "none"); localStorage.setItem("seen", "yes");</script>'));
+    if (u.pathname === '/pop.html') return send('text/html; charset=utf-8', page('<p id="p">pop</p><script>setTimeout(function () { window.open("/projects"); }, 20);</script>'));
+    if (u.pathname === '/page.html') return send('text/html; charset=utf-8', page('<p id="out"></p><script>document.getElementById("out").textContent = "token:" + (localStorage.getItem("acme-token") || "none");</script>'));
+    if (u.pathname === '/status.html') return send('text/html; charset=utf-8', page('<p id="out">waiting</p><script>fetch("/api/anything").then(function (r) { document.getElementById("out").textContent = "status " + r.status; }, function () { document.getElementById("out").textContent = "no answer"; });</script>')); // 把一个数据请求在页面那边看到的状态码写出来
+    return send('text/html; charset=utf-8', page('<h1>' + u.pathname + '</h1>'));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return { url: 'http://127.0.0.1:' + server.address().port, hits, setOther: (u) => { other = u; }, close: async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)); } };
+}
+
+let chrome = '';
+test('engine', { timeout: 240000 }, async (t) => {
+  chrome = await findChrome();
+  const opts = (originUrl, extra) => Object.assign({ originUrl, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, quietMs: 200, logger: quiet }, extra || {});
+  const storage = (name) => ({ 'acme-token': FAKE, 'acme-role': USERS[name].role });
+  const origin = await startOrigin();
+  t.after(() => origin.close());
+
+  await t.test('a capture returns a document without origin scripts; data calls go to the host, which uses the real credential', async (t) => {
+    const engine = createEngine(opts(origin.url + '/'));
+    t.after(() => engine.close());
+    const token = await login(origin.url, 'admin1'), calls = [];
+    const seen = origin.st.auth.length;
+    const doc = await engine.capture({ path: '/projects', storage: storage('admin1'), data: forwarder(origin.url, token, calls) });
+    assert.equal(doc.path, '/projects');
+    assert.equal(doc.title, 'Acme');
+    assert.equal(doc.w, 1400);
+    assert.equal(doc.h, 900);
+    assert.match(doc.docType, /^<!doctype html>/i);
+    assert.ok(!/<script[\s>]/i.test(doc.html), 'no script in the document');
+    for (const name of ['Alpha', 'Aurora', 'Atlas']) assert.ok(doc.html.includes(name), 'his rows: ' + name);
+    assert.ok(!doc.html.includes('Bravo'), "another account's rows are not here");
+    assert.match(doc.html, /data-seen="none"/, 'a fresh browser context: nothing left from an earlier capture');
+    assert.match(doc.css, /@import\s+url\(["']?\/m\/assets\/app-app-1111\.css["']?\)/, 'the same-origin stylesheet is one @import; the host fetches its text itself');
+    assert.deepEqual(calls.map((c) => c.method + ' ' + c.url.replace(origin.url, '')), ['GET /auth/me', 'GET /api/meta', 'GET /api/projects?offset=0&limit=3']);
+    assert.ok(calls.every((c) => c.auth === 'Bearer ' + FAKE), 'the page only ever holds the stand-in token');
+    assert.ok(calls.every((c) => c.type === 'fetch' && c.body === null));
+    assert.deepEqual(origin.st.auth.slice(seen), ['real', 'real', 'real'], 'the origin API saw the real credential three times (the host fetching) and never the stand-in');
+    assert.equal(engine.stats().done, 1);
+    assert.equal(engine.stats().active, 0);
+  });
+
+  await t.test('every capture is a new browser context; the browser itself starts once and is shared', async (t) => {
+    const engine = createEngine(opts(origin.url + '/'));
+    t.after(() => engine.close());
+    const token = await login(origin.url, 'admin2'), calls = [];
+    const a = await engine.capture({ path: '/projects', storage: storage('admin2'), data: forwarder(origin.url, token, calls) });
+    const b = await engine.capture({ path: '/projects', storage: storage('admin2'), data: forwarder(origin.url, token, calls) });
+    assert.match(a.html, /data-seen="none"/);
+    assert.match(b.html, /data-seen="none"/, 'the marker the first capture wrote is not there the second time');
+    assert.ok(b.html.includes('Bravo'));
+    assert.equal(engine.stats().launches, 1);
+    assert.equal(engine.stats().opened, 2);
+    assert.equal(engine.stats().browser, true);
+    await engine.close();
+    assert.equal(engine.stats().browser, false);
+  });
+
+  await t.test('a data call the host does not answer reaches the page as 403; the page never fetches it by itself', async (t) => {
+    const engine = createEngine(opts(origin.url + '/'));
+    t.after(() => engine.close());
+    const seen = origin.st.auth.length;
+    const doc = await engine.capture({ path: '/projects', storage: storage('admin1'), data: async () => null });
+    assert.ok(doc.html.includes('failed'), 'the page saw its request refused');
+    assert.equal(origin.st.auth.length, seen, 'the origin API was not asked at all: the engine browser does not fetch it by itself');
+    const slow = await createEngine(opts(origin.url + '/', { bridgeTimeoutMs: 1000 }));
+    t.after(() => slow.close());
+    let asked = 0;
+    const waiting = await slow.capture({ path: '/projects', storage: storage('admin1'), data: () => { asked++; return new Promise(() => {}); } }); // 宿主一直不答：等到上限，页面收到 504
+    assert.equal(asked, 1);
+    assert.ok(waiting.html.includes('failed'), 'the page saw its request fail after the wait limit');
+    assert.equal(origin.st.auth.length, seen, 'still nothing reached the origin API');
+  });
+
+  await t.test('a job may replay actions on the page before the document is taken; the host can stop it after the first document', async (t) => {
+    const engine = createEngine(opts(origin.url + '/'));
+    t.after(() => engine.close());
+    const token = await login(origin.url, 'admin1');
+    const data = forwarder(origin.url, token, []);
+    const first = await engine.capture({ path: '/projects', storage: storage('admin1'), data });
+    const more = pathOfId(first.html, 'more');
+    assert.ok(more, 'the "Load more" button is in the document');
+    const clicked = await engine.capture({ path: '/projects', storage: storage('admin1'), data, actions: [{ kind: 'click', path: more }] });
+    assert.equal(clicked.settled, 'quiet');
+    assert.ok(clicked.html.includes('Amber'), 'the row that "Load more" fetches is there after the click');
+    assert.ok(!first.html.includes('Amber'), 'without the action only the first rows are there');
+    let seen = 0;
+    const stopped = await engine.capture({ path: '/projects', storage: storage('admin1'), data, actions: [{ kind: 'click', path: more }], precheck: (doc) => { seen++; return doc.html.indexOf('nothing of this text') >= 0; } });
+    assert.equal(seen, 1);
+    assert.equal(stopped.dropped, true, 'the host said no: the first document is what comes back');
+    assert.ok(!stopped.html.includes('Amber'));
+    const longer = await engine.capture({ path: '/projects', storage: storage('admin1'), data, settle: 900 });
+    assert.ok(longer.settled === 'quiet' || longer.settled === 'timeout');
+  });
+
+  await t.test('a same-origin redirect is followed; leaving for a host that is not listed is refused', async (t) => {
+    const engine = createEngine(opts(origin.url + '/'));
+    t.after(() => engine.close());
+    const token = await login(origin.url, 'admin1');
+    origin.st.redirect = { '/away': 'https://elsewhere.example/x', '/home': '/projects' };
+    t.after(() => { origin.st.redirect = null; });
+    await assert.rejects(engine.capture({ path: '/away', storage: storage('admin1'), data: forwarder(origin.url, token, []) }), (e) => e.code === 'NAVIGATION_BLOCKED');
+    assert.equal(engine.stats().active, 0, 'the refused page is closed');
+    assert.equal(engine.stats().failed, 1);
+    const home = await engine.capture({ path: '/home', storage: storage('admin1'), data: forwarder(origin.url, token, []) });
+    assert.equal(home.path, '/projects');
+    assert.ok(home.html.includes('Alpha'));
+    await assert.rejects(engine.capture({ path: 'https://elsewhere.example/', storage: storage('admin1'), data: () => null }), (e) => e.code === 'BAD_PATH');
+  });
+
+  const mini = await miniOrigin();
+  t.after(() => mini.close());
+  const second = await miniOrigin();
+  t.after(() => second.close());
+  mini.setOther(second.url);
+
+  await t.test('what the page sees of a data call the host does not answer properly: 504 after the wait limit, 502 when the host fails, 403 when it refuses', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { bridgeTimeoutMs: 500 }));
+    t.after(() => engine.close());
+    const status = async (data) => (/status \d+|no answer/.exec((await engine.capture({ path: '/status.html', data })).html) || ['nothing'])[0];
+    assert.equal(await status(() => new Promise(() => {})), 'status 504', 'the host did not answer within the limit');
+    assert.equal(await status(() => Promise.reject(new Error('the host failed'))), 'status 502');
+    assert.equal(await status(async () => null), 'status 403');
+    assert.equal(mini.hits['/api/anything'] || 0, 0, 'none of them reached the origin');
+  });
+
+  await t.test('page requests reach the origin and the extra origins the host lists, nothing else', async (t) => {
+    const plain = createEngine(opts(mini.url + '/'));
+    t.after(() => plain.close());
+    const blocked = await plain.capture({ path: '/img.html', data: async () => null });
+    assert.match(blocked.bodyAttrs, /data-img="fail"/, 'the picture on a host that is not listed does not load');
+    assert.equal(second.hits['/x.png'] || 0, 0);
+    const listed = createEngine(opts(mini.url + '/', { requestOrigins: [second.url + '/anything'] }));
+    t.after(() => listed.close());
+    const loaded = await listed.capture({ path: '/img.html', data: async () => null });
+    assert.match(loaded.bodyAttrs, /data-img="ok"/, 'the host listed that host: the picture loads');
+    assert.equal(second.hits['/x.png'], 1);
+  });
+
+  await t.test('stylesheets: the same-origin one is a plain /m/ path, one on a listed host is written with that host encoded', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { requestOrigins: [second.url] }));
+    t.after(() => engine.close());
+    const doc = await engine.capture({ path: '/sheets.html', data: async () => null });
+    assert.match(doc.css, /\/m\/style\.css/);
+    assert.match(doc.css, new RegExp('/m/o/' + Buffer.from(second.url).toString('base64url') + '/theme\\.css'));
+    assert.match(doc.css, /h1\s*\{\s*font-weight:\s*bold/, 'an inline style block stays inline (as the browser serialises it)');
+    assert.equal(second.hits['/theme.css'], 1);
+  });
+
+  await t.test('the stand-in storage is written before page scripts run, and only into documents of the origin', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { requestOrigins: [second.url] }));
+    t.after(() => engine.close());
+    const own = await engine.capture({ path: '/store.html', storage: { 'acme-token': FAKE, extra: 1, bad: { nested: true } }, data: async () => null });
+    assert.ok(own.html.includes('token:' + FAKE + ' seen:none'), 'the page read the stand-in token, and nothing else was there');
+    const again = await engine.capture({ path: '/store.html', storage: { 'acme-token': FAKE }, data: async () => null });
+    assert.ok(again.html.includes('seen:none'), 'the previous capture left nothing behind');
+    const foreign = await engine.capture({ path: '/away-host', storage: { 'acme-token': FAKE }, data: async () => null });
+    assert.equal(foreign.path, '/page.html', 'a server redirect to a listed host is followed');
+    assert.ok(foreign.html.includes('token:none'), 'the stand-in token is not written into another host\'s document');
+    const unlisted = createEngine(opts(mini.url + '/'));
+    t.after(() => unlisted.close());
+    await assert.rejects(unlisted.capture({ path: '/away-host', storage: { 'acme-token': FAKE }, data: async () => null }), (e) => e.code === 'NAVIGATION_BLOCKED');
+  });
+
+  await t.test('a script that opens a popup does not get a new page; the capture stays where it is', async (t) => {
+    const engine = createEngine(opts(mini.url + '/'));
+    t.after(() => engine.close());
+    const doc = await engine.capture({ path: '/pop.html', data: async () => null, settle: 600 });
+    assert.equal(doc.path, '/pop.html');
+    assert.equal(engine.stats().active, 0);
+  });
+
+  await t.test('the one-call capture closes the engine it made', async () => {
+    const doc = await capture(opts(mini.url + '/'), { path: '/page.html', data: async () => null });
+    assert.equal(doc.path, '/page.html');
+  });
+});
