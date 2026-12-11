@@ -1,6 +1,6 @@
 {
   "name": "@lizhen-xxaq/dom-mirror",
-  "version": "0.32.0",
+  "version": "0.32.1",
   "description": "Arche: the page engine an edge calls to capture one page without origin scripts. The edge and the collector service are in this repository.",
   "license": "Apache-2.0",
   "repository": {

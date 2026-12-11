@@ -25,8 +25,11 @@ jobs:
         run: npm run check
       - name: 单元测试
         run: |
+          # 失败时发两条注解（每条 GitHub 只留四千来个字符）：先是“失败的用例和断言”那一段，再是输出的开头
           timeout 300 npm run test:unit > unit.log 2>&1 || {
+            FAIL=$(awk '/failing tests:/{f=1} f' unit.log | tail -c 3400 | tr '\n' '|')
             TAIL=$(tail -c 2400 unit.log | tr '\n' '|')
+            echo "::error::UNIT-failing: ${FAIL:0:3400}"
             echo "::error::UNIT-tail: ${TAIL:0:2200}"
             exit 1
           }
@@ -56,10 +59,12 @@ jobs:
         run: |
           docker run --security-opt "seccomp=$PWD/docker/seccomp-chromium.json" --rm --shm-size 512m --memory 4g --memory-swap 4g --cpus 3 \
             arche:ci timeout 1800 npm run test:e2e > e2e.log 2>&1 || {
-            TAIL=$(tail -c 6000 e2e.log | tr '\n' '|')
-            echo "::error::E2E-tail: ${TAIL:0:5800}"
-            exit 1
-          }
+              FAIL=$(awk '/failing tests:/{f=1} f' e2e.log | tail -c 3400 | tr '\n' '|')
+              TAIL=$(tail -c 6000 e2e.log | tr '\n' '|')
+              echo "::error::E2E-failing: ${FAIL:0:3400}"
+              echo "::error::E2E-tail: ${TAIL:0:5800}"
+              exit 1
+            }
           echo E2E_OK
       - name: 保存用例输出
         if: always()
