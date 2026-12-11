@@ -70,27 +70,6 @@ The source version does not imply an npm release. This is an experimental librar
 
 ![Illustration of DOM structure and incremental updates becoming a mirrored browser view](docs/assets/mirroring-illustration.png)
 
-## How it works
-
-```mermaid
-flowchart LR
-    Client[Client browser] <-->|Snapshots, patches, input| Host[Your Node.js host + dom-mirror]
-    Host <-->|CDP| Chromium[Chromium per session]
-    Chromium <-->|HTTP / HTTPS| App[Source application]
-    Client -->|Images and fonts via /m/*| Host
-```
-
-| Mode | What happens |
-| --- | --- |
-| **`dom`** — default | Cleaned DOM/CSS is rendered in a client-side Shadow DOM. Mutations become patches; 2D/WebGL canvases replay draw instructions client-side (opt-in, open shadow-root canvases included) or compress to image tiles with animation-aware quality tiers. |
-| **`frame`** — fallback | Chromium-generated PNG tiles provide the page appearance. Mirrored DOM and the interaction pipeline are still present. |
-
-- **Local rendering:** DOM-mode scrolling, CSS hover and animations can run locally; business interactions are sent back to Chromium.
-- **Incremental updates:** structure changes are coalesced into patches. Statistics and heartbeats still generate traffic on an otherwise static page.
-- **Short reconnects:** the same page can resume its in-memory browser session after a brief WebSocket interruption. Commands are never automatically replayed.
-- **Explicit ownership:** importing the package starts no listeners or browsers. The host creates instances and closes them explicitly.
-- **Optional font obfuscation:** available with a separately built font pool; it is not encryption.
-
 ## Embed the library
 
 Build an installable tarball from this checkout:
