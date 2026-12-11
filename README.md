@@ -34,7 +34,7 @@ The edge holds no browser. The engine is not reachable by the visitor. The token
 - Signing in is an exchange at the edge. The real credential stays there.
 - Opening a later page uses that role's shape when one exists. The edge fetches data with that person's credential and fills the shape. No browser is taken.
 - If that role has no shape yet, one capture is made for the role and compared with a second capture. Other people of the same role wait for the stripped shape, then fill it with their own data. They are not given the first person's filled page. If the shape cannot be stripped cleanly, each person gets their own capture, and only that person receives it.
-- A click, input, or key is still replayed in the engine and captured again for that person.
+- A click that only opens another page which already has a shape is filled with that person's data and is not captured again. Typing, staying on the page, and landing on an address that contains an id are still replayed, and only for that person.
 
 Shapes are kept per role and page shape, not per account. A lower role does not read a higher role's shape. Business text from the capture is not left in the shape. Filled text and attributes are HTML-escaped, and links are filled only as same-site paths.
 
