@@ -1,67 +1,133 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Duplex } from 'node:stream';
 import type { LaunchOptions } from 'puppeteer';
 
-export interface TransferOptions {
-  /** Hard per-file cap in bytes. Upload default 8 MiB, download default 32 MiB. */
-  maxBytes?: number;
-  /** Upload only: lowercase extensions accepted for mirrored uploads (default: text/image/office/zip). */
-  extensions?: string[];
-}
-
-export interface UploadOptions extends TransferOptions {
-  /** Session lifetime budget, including completed files; default twice maxBytes. */
-  maxTotalBytes?: number;
-  /** Pending transfers per session; default 2. */
-  maxConcurrent?: number;
-  /** Abandon idle partial transfers after this interval; default 30000 ms. */
-  idleTimeoutMs?: number;
-}
-
-export interface MirrorOptions {
-  /** Required; one fixed HTTP(S) source per instance. */
+export interface EngineOptions {
+  /** Required; the one origin this engine captures pages from. */
   originUrl: string;
-  width?: number;
-  height?: number;
-  maxSessions?: number;
-  sessionGraceMs?: number;
-  allowedOrigins?: string[];
-  /** Explicit origins eligible for Node-side cross-origin iframe fetching; default none. Hosts must also isolate outbound network access. */
-  crossOriginFrameOrigins?: string[];
-  /** Extra origins the server-side browser may request (CDNs, APIs). Everything outside the session origin, crossOriginFrameOrigins and this list is blocked, including navigations and popups. */
+  /** Extra origins the engine's browser may request. Everything outside the origin and this list is blocked, including navigations and popups. Default none. Hosts must also isolate outbound network access. */
   requestOrigins?: string[];
-  defaultMode?: 'dom' | 'frame';
-  /** Defaults to embedded; demo keeps the mode controls and statistics. */
-  presentation?: 'embedded' | 'demo';
-  obfuscate?: boolean;
-  /** Mirror canvases with 2D contexts created after injection as draw-command streams (default true); others fall back to bitmap capture. */
-  canvasStream?: boolean;
+  /** Pages captured at the same time. Further calls reject with code LIMIT. Default 8. */
+  maxConcurrent?: number;
+  /** How long the page must stay still, in milliseconds. Default 300. */
+  quietMs?: number;
+  /** Longest wait for the page to settle, in milliseconds. Default 8000. */
+  maxWaitMs?: number;
+  /** Longest wait for the host to answer one data call, in milliseconds. Default 15000. */
+  bridgeTimeoutMs?: number;
+  /** Longest wait to open the page, in milliseconds. Default 20000. */
+  stepTimeoutMs?: number;
+  /** Longest wait for one snapshot, in milliseconds. Default 10000. */
+  snapshotTimeoutMs?: number;
+  /** Largest request body handed to the host, in characters. Larger ones are not forwarded. Default 1 MiB. */
+  bodyMaxChars?: number;
   /** Keep Chromium's sandbox (default true). Disable only where user namespaces are unavailable; a compromised renderer then runs with the host's privileges. */
   chromiumSandbox?: boolean;
-  /** Input types whose mirrored values are replaced with up to 32 asterisks in snapshots/patches (default off). Interactivity is unaffected. */
-  maskInputTypes?: string[];
-  /** Remove these named attributes from mirrored elements, including html/body metadata. */
-  redactAttributes?: string[];
-  /** Synchronous, trusted host identity. Empty/null/undefined or errors reject the WS upgrade. */
-  getSessionIdentity?: (req: IncomingMessage) => string | null | undefined;
+  /** Default 1400 x 900. */
+  viewport?: { width?: number; height?: number };
   /** Overrides the built-in Puppeteer launch options, including args. */
   launchOptions?: LaunchOptions;
-  /** Mirrored file uploads: size cap plus extension allowlist; temp files live for the session only. */
-  upload?: UploadOptions;
-  /** Mirrored downloads: size cap; files are streamed to the visitor and removed server-side after delivery. */
-  download?: TransferOptions;
   logger?: Pick<Console, 'log'>;
 }
 
-export interface Mirror {
-  handleRequest(req: IncomingMessage, res: ServerResponse): void;
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
-  /** Revoke one active or retained session by its sensitive resume token; await resource cleanup. */
-  revokeSession(token: string): Promise<boolean>;
-  /** Revoke all current sessions and pending WS handshakes for this exact host identity. Returns session count. */
-  revokeIdentity(identity: string): Promise<number>;
-  /** Idempotent; closes package resources, never the host HTTP server. */
+/** One data call the page made. The engine never sends it to the origin itself. */
+export interface DataCall {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  type: string;
+  body: string | null;
+}
+
+/** The host's answer. `null` makes the page receive 403. */
+export interface DataAnswer {
+  status: number;
+  headers?: Record<string, string>;
+  body?: string | Buffer | object;
+}
+
+export type CaptureAction =
+  | { kind: 'click' | 'input' | 'change'; path?: string; id?: number; value?: string }
+  | { kind: 'key'; key: string; text?: string };
+
+export interface CaptureJob {
+  /** Where to open, on the origin. One leading slash. */
+  path: string;
+  /** Written into localStorage before any page script runs. Holds stand-in credentials only. */
+  storage?: Record<string, string>;
+  /** Replayed on the page before the document is taken. */
+  actions?: CaptureAction[];
+  /** Ask for the page to stay still this much longer first, in milliseconds. */
+  settle?: number;
+  /** Answers every data call the page makes. The real credential is added here, never inside the engine. */
+  data: (call: DataCall) => DataAnswer | Promise<DataAnswer | null>;
+  /** Called with the first document. Return false to skip the actions and receive that first document with `dropped`. */
+  precheck?: (first: CapturedDocument) => boolean | Promise<boolean>;
+  dpr?: number;
+  width?: number;
+  height?: number;
+  /** Locale, for example zh-CN. */
+  lang?: string;
+  /** Accept-Language list. */
+  langs?: string;
+  /** Time zone id, for example Asia/Shanghai. */
+  tz?: string;
+}
+
+/** A document without origin scripts. Same-origin stylesheets appear as one @import each; the host fetches their text itself. */
+export interface CapturedDocument {
+  path: string;
+  title: string;
+  html: string;
+  css: string;
+  w: number;
+  h: number;
+  docClass: string;
+  docAttrs: string;
+  docStyle?: string;
+  bodyClass: string;
+  bodyAttrs: string;
+  bodyStyleAttr: string | null;
+  docType?: string;
+  settled?: 'quiet' | 'timeout';
+  dropped?: true;
+}
+
+/** One page being captured. Nothing is kept once it is closed. */
+export interface CaptureSession {
+  /** Opens the page. Resolves with the path it landed on; rejects with code NAVIGATION_BLOCKED when the page (or a redirect) leaves the allowed origins. */
+  goto(): Promise<string>;
+  /** Waits for the page to settle. `quiet` is a minimum stillness in milliseconds. */
+  settle(quiet?: number): Promise<'quiet' | 'timeout'>;
+  /** Takes the document as it is now. */
+  snapshot(): Promise<CapturedDocument>;
+  /** One action: { type: 'dom', kind: 'click' | 'input' | 'change', path?, id?, value? } finds the element by structural path or id; { type: 'key', key, text?, action?: 'down' | 'up' } presses a key. Resolves with whether the element was found. */
+  act(action: object): Promise<boolean>;
+  /** goto, settle, first snapshot, precheck, actions, settle, snapshot. */
+  run(): Promise<CapturedDocument>;
+  /** Idempotent. Closes the page with its browser context. */
   close(): Promise<void>;
 }
 
-export function createMirror(options: MirrorOptions): Mirror;
+export interface EngineStats {
+  opened: number;
+  done: number;
+  failed: number;
+  refused: number;
+  active: number;
+  peak: number;
+  ms: number;
+  launches: number;
+  browser: boolean;
+}
+
+export interface Engine {
+  /** Opens one page. The caller must close the session. Rejects with code LIMIT while `maxConcurrent` pages are open. */
+  open(job: CaptureJob): Promise<CaptureSession>;
+  capture(job: CaptureJob): Promise<CapturedDocument>;
+  /** Idempotent; closes the pages being captured and the browser. */
+  close(): Promise<void>;
+  stats(): EngineStats;
+}
+
+export declare function createEngine(options: EngineOptions): Engine;
+/** Creates an engine, captures one page and closes the engine. */
+export declare function capture(options: EngineOptions, job: CaptureJob): Promise<CapturedDocument>;

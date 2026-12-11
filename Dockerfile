@@ -1,40 +1,33 @@
-# WAF RBI（dom-mirror）——仓库自洽构建
-# 像素流通道（jpeg/webp/h264）已移除：dom（真文本镜像，默认）+ frame（像素直出兜底）。
-# 混淆字体池（assets/obf）不入库——v0.36.1 起构建期自动烘焙（WAF 防抓取默认能力）：
-#   抽 SC 单面（extract_sc_face.py）+ bake_pool.py 烘焙 4 种子池；运行时 OBFUSCATE 即开即用
+# Arche：仓库自洽构建。镜像里带着 Chromium（引擎用）；同一个镜像跑收 DOM 的服务（缺省）或者边缘。
+# 以非 root 运行；Chromium 沙箱需要用户命名空间，运行时挂 docker/seccomp-chromium.json（见 .github/workflows/ci.yml）。
+# NPM_REGISTRY：装依赖用的源（缺省官方的；离官方源远的地方构建时换一个）。
 FROM ghcr.io/puppeteer/puppeteer:25.16.0
+ARG NPM_REGISTRY=https://registry.npmjs.org
 
 USER root
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
  && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-noto-color-emoji fonts-symbola \
-      python3-fonttools python3-brotli \
  && rm -rf /var/lib/apt/lists/*
 
-ENV NODE_PATH=/home/pptruser/node_modules \
-    NODE_ENV=production \
-    PUPPETEER_CACHE_DIR=/home/pptruser/.cache/puppeteer \
+ENV NODE_ENV=production \
     PUPPETEER_SKIP_DOWNLOAD=true
 
 WORKDIR /app
-COPY index.js index.d.ts server.js package.json package-lock.json ./
-COPY demo ./demo
+COPY index.js index.d.ts package.json package-lock.json ./
 COPY lib ./lib
-COPY client ./client
-COPY protected ./protected
-COPY assets ./assets
+COPY service ./service
+COPY edge ./edge
 COPY tools ./tools
-COPY test/fixtures ./test/fixtures
+COPY test ./test
+COPY examples ./examples
+COPY docs ./docs
 
-# v0.36.1 构建期烘焙混淆字体池（~60s）：产物仅在镜像内，仓库不入库
-RUN python3 tools/extract_sc_face.py \
- && cd tools && python3 bake_pool.py 4 ../assets/obf \
- && rm -f NotoSansSC-Reg.ttf NotoSansSC-Bold.ttf
+# 装依赖以 root 跑（代码归 root，运行时的用户改不了它）；自检以运行时的那个用户跑：浏览器在它的缓存目录下
+RUN npm ci --omit=dev --registry="$NPM_REGISTRY" --no-audit --no-fund \
+ && su pptruser -s /bin/sh -c "node tools/deps-check.js"
 
-RUN npm ci --omit=dev \
- && node -e "(async () => {const p=require('puppeteer');require('fs').accessSync(await p.executablePath());require('ws');const s=require('sharp');console.log('deps ok, sharp', s.versions.vips)})().catch(e => {console.error(e.message);process.exit(1)})"
-
-EXPOSE 8088
-# 以非 root 运行；Chromium sandbox 需要 user namespace，运行时挂 docker/seccomp-chromium.json
+# 18135 边缘；18136 收 DOM 的服务（只应挂在内部网络上）
+EXPOSE 18135 18136
 USER pptruser
-CMD ["node", "demo/server.js"]
+CMD ["node", "service/collector.js"]

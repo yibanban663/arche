@@ -1,0 +1,272 @@
+'use strict';
+// 验收用的整套环境（都在本机回环上，测完即拆）：合成源站（support/origin.js）+ 引擎 + 边缘进程。
+// 合成源站照站点配置的约定来：登录接口、登录结果里的 token / username / display_name / role、本地存储里的键名（support/site.js）。
+// 页面是一张单页应用：外壳很短，脚本、样式文件名带版本号；数据都来自接口答复。
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { once } = require('node:events');
+const { spawn } = require('node:child_process');
+const puppeteer = require('puppeteer').default;
+const { createEngine } = require('../../lib/engine');
+const { createCollectorService } = require('../../service/collector');
+const EDGE_DIR = path.join(__dirname, '..', '..', 'edge');
+const SITE_FILE = path.join(__dirname, 'site.js');
+const SECRET = 'test-secret-0123456789abcdef-only-for-tests';
+
+const USERS = {
+  admin1: { pw: 'u1', role: 'admin', display: 'Alice Admin', base: 100, projects: ['Alpha', 'Aurora', 'Atlas', 'Amber'], zone: 'Asia/Shanghai' },
+  admin2: { pw: 'u2', role: 'admin', display: 'Bob Admin', base: 200, projects: ['Bravo', 'Banner', 'Birch', 'Beech'], zone: 'America/New_York' },
+  admin3: { pw: 'u3', role: 'admin', display: 'Carol Admin', base: 300, projects: ['Charlie', 'Charm', 'Chinook', 'Cedar'], zone: 'Asia/Tokyo' },
+  viewer1: { pw: 'v1', role: 'viewer', display: 'Vera Viewer', base: 400, projects: ['Victor', 'Violet', 'Valley'], zone: 'Europe/Berlin' },
+  viewer2: { pw: 'v2', role: 'viewer', display: 'Wendy Viewer', base: 500, projects: ['Willow', 'Winter', 'West'], zone: 'Asia/Kolkata' },
+};
+const projectsOf = (u, offset, limit) => {
+  const all = u.projects.map((name, i) => ({ id: 'proj_' + (u.base + i), name, status: 'active', owner: u.display, desc: 'Description of ' + name, next: 'proj_' + (u.base + ((i + 1) % u.projects.length)) }));
+  return { items: all.slice(offset, offset + limit), total: all.length };
+};
+// 页面脚本：导航（管理员多一项）、各页的内容。“Load more” 再取两行；带 ?n=1 时还取通知数；
+// 每次打开把本地存储里上一次留的记号显示出来（新上下文里应该是 none）；源站说有新功能时页面末尾多一条横幅；
+// 外壳上标了 data-undrawn 的那一次打开，主区域没画出来就停了（数据还没回来就拍了：给“一边没画完”的用例用）；
+// /dirty 页（源站开着 st.dirty 时）带着一整块不该发给访客的东西：脚本标签、事件属性、javascript: 链接、外站图片和框、外站样式地址；
+// /status 页：发一个数据请求，把它在页面那边看到的状态码写出来（宿主一直不答是 504、出错是 502、不转是 403）；
+// go = 导航上多一个不是链接的按钮：点了只去管理页那一页（地址变了、内容换了、骨架跟直接打开管理页一样；给“这个操作只是去了另一页”的测试用）；
+// icon = 项目页上“Load more”旁边多一个按钮，按钮里是一个内嵌图标：点了也是再取两行，并把点按落在哪个元素上记在根元素的属性里
+//      （给“点在内嵌图形上”的测试用：图形元素在后面那一页上没有 click()，固定脚本交回去的应当是外面那个按钮）
+const DIRTY_HTML = '<div class="dirty"><script>window.__dirtyScript = 1;</script><a href="https://elsewhere.example/x" onclick="window.__dirtyClick = 1">off-site</a><img src="https://elsewhere.example/p.png" onerror="window.__dirtyErr = 1"><iframe src="https://elsewhere.example/frame"></iframe><object data="https://elsewhere.example/o"></object><embed src="https://elsewhere.example/e"><img srcset="https://elsewhere.example/a.png 1x"><style>.dirty{background:url(https://elsewhere.example/bg.png)} .dirty em{color:blue}</style><p onclick="window.__dirtyP = 1">text <em>here</em></p><a href="/projects">in site</a><form action="https://elsewhere.example/f"></form><svg><a xlink:href="javascript:window.__dirtySvg = 1"><circle r="3"></circle></a></svg></div>';
+function appJs(dirty, go, icon) {
+  return `(function () {
+  'use strict';
+  var root = document.getElementById('root');
+  if (!root) return;
+  var tok = localStorage.getItem('acme-token') || '';
+  var role = localStorage.getItem('acme-role') || '';
+  var seen = localStorage.getItem('seen-marker');
+  localStorage.setItem('seen-marker', String(Date.now()));
+  var api = function (p) { return fetch(p, { headers: { authorization: 'Bearer ' + tok } }).then(function (r) { return r.json(); }); };
+  var esc = function (s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); };
+  var page = location.pathname, query = location.search, banner = '', extra = '';
+  root.innerHTML = '<nav class="nav"><a href="/projects">Projects</a>' + (role === 'admin' ? '<a href="/admin">Admin</a>' : '') + ${go ? "'<button id=\"toadmin\" class=\"btn\" type=\"button\">Admin page</button>'" : "''"} + '<span class="who"></span><i class="seen" data-seen="' + (seen ? 'old' : 'none') + '"></i><small class="clock"></small><small class="sclock"></small></nav><main><div class="content"></div></main>';
+  var showAdmin = function () { page = '/admin'; return api('/api/admin/stats').then(function (s) { extra = '<h1>Admin</h1><ul class="stats"><li>Users: ' + s.users + '</li><li>Mode: ' + s.mode + '</li></ul>'; render(); }); };
+  var goBtn = root.querySelector('#toadmin'); if (goBtn) goBtn.onclick = function () { history.pushState({}, '', '/admin'); showAdmin().catch(function () {}); }; // 不是链接的按钮：只去另一页
+  var clock = root.querySelector('.clock'), pad = function (n) { return (n < 10 ? '0' : '') + n; }; // 侧栏里的实时时钟：每秒变
+  var drawClock = function () { var d = new Date(); clock.textContent = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
+  drawClock(); setInterval(drawClock, 1000);
+  var sclock = root.querySelector('.sclock');
+  var inZone = function (ms, z) { var o = {}; new Intl.DateTimeFormat('en-US', { timeZone: z, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(ms)).forEach(function (p) { o[p.type] = p.value; }); return o.year + '-' + o.month + '-' + o.day + ' ' + o.hour + ':' + o.minute + ':' + o.second; }; // 某一刻在那个时区的墙上时间
+  var content = root.querySelector('.content'), who = root.querySelector('.who');
+  var render = function () { content.innerHTML = extra + banner; };
+  if (page === '/status') return fetch('/api/anything', { headers: { authorization: 'Bearer ' + tok } }).then(function (r) { extra = '<p class="code">status ' + r.status + '</p>'; render(); }, function () { extra = '<p class="code">no answer</p>'; render(); }); // 这一页只发一个数据请求，把它在页面那边看到的状态码写出来（宿主一直不答是 504、出错是 502、不转是 403）
+  var row = function (it) { return '<tr><td>' + esc(it.name) + '</td><td>' + esc(it.status) + '</td><td><a href="/projects/' + it.id + '">Open</a></td><td class="own">Owner: ' + esc(it.owner) + '</td></tr>'; };
+  var list = function (offset, limit, first) {
+    return api('/api/projects?offset=' + offset + '&limit=' + limit).then(function (r) {
+      if (first) extra = '<h1>Projects</h1><input id="q" class="search" placeholder="Filter"><table class="tbl"><thead><tr><th>Name</th><th>Status</th><th></th><th></th></tr></thead><tbody class="rows"></tbody></table><button id="more" class="btn" type="button">Load more</button>' + ${icon ? "'<button id=\"moreicon\" class=\"btn\" type=\"button\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"></circle></svg></button>'" : "''"} + (/[?&]n=1/.test(query) ? '<span class="count"></span>' : '');
+      var html = '';
+      for (var i = 0; i < r.items.length; i++) html += row(r.items[i]);
+      var rows = function (h) { return h.replace('<tbody class="rows"></tbody>', '<tbody class="rows">' + html + '</tbody>'); };
+      if (first) {
+        extra = rows(extra); render();
+        content.querySelector('#more').onclick = function () { list(3, 2, false); };
+        var mi = content.querySelector('#moreicon'); if (mi) mi.onclick = function (e) { root.setAttribute('data-icon-target', String(e.target && e.target.tagName)); list(3, 2, false); }; // 记下点按落在哪个元素上
+        content.querySelector('#q').oninput = function () { var v = String(this.value || '').toLowerCase(), trs = content.querySelectorAll('.rows tr'); for (var i = 0; i < trs.length; i++) trs[i].hidden = trs[i].cells[0].textContent.toLowerCase().indexOf(v) < 0; }; // 筛选框：边输边筛
+      } else { content.querySelector('.rows').insertAdjacentHTML('beforeend', html); }
+      if (!first) return null;
+      if (!/[?&]n=1/.test(query)) return null;
+      return api('/api/notifications/count').then(function (n) { content.querySelector('.count').textContent = n.count + ' unread'; });
+    });
+  };
+  api('/auth/me').then(function (me) {
+    who.textContent = me.display_name;
+    return api('/api/meta');
+  }).then(function (meta) {
+    if (meta && meta.server_time) { var base = Date.parse(meta.server_time), at = Date.now(), z = meta.time_zone || 'UTC'; var drawServer = function () { sclock.textContent = inZone(base + (Date.now() - at), z); }; drawServer(); setInterval(drawServer, 1000); } // 侧栏里的“服务器时间”：从答复里的服务器时间起走，按设置里的时区写
+    if (meta && meta.notice) banner = '<div class="banner">' + esc(meta.notice) + '</div>';
+    if ((page === '/projects' || page === '/jobs') && root.getAttribute('data-undrawn') === '1') { render(); return null; } // 数据还没回来：主区域没画出来
+    if (page === '/dirty' && ${dirty ? 'true' : 'false'}) { extra = ${JSON.stringify(DIRTY_HTML)}; render(); return null; }
+    if (page === '/projects' || page === '/jobs') return list(0, 3, true);
+    if (page === '/admin') return showAdmin();
+    if (page === '/chat') return api('/api/sessions/7/messages').then(function (m) { extra = '<div class="msg">' + esc(m.content) + '</div>'; render(); });
+    var d = /^\\/projects\\/(proj_\\d+)$/.exec(page);
+    if (d) return api('/api/projects/' + d[1]).then(function (it) { extra = '<h1>' + esc(it.name) + '</h1><p class="desc">' + esc(it.desc) + '</p><a href="/projects/' + it.id + '/edit">Edit</a> <a class="next" href="/projects/' + it.next + '">Next</a>'; render(); });
+    render();
+  }).catch(function () { extra = '<p class="err">failed</p>'; render(); });
+})();`;
+}
+
+async function startOrigin(redirect, go) {
+  const st = { hits: {}, auth: [], logins: [], shellJs: 'app-1111', shellCss: 'app-1111', rich: false, redirect: redirect || null, dirty: false, undrawn: new Set(), go: !!go }; // redirect = 哪些地址源站跳转到别处 { 路径: 地址 }；undrawn = 哪几次打开主区域没画出来（“路径#这是它第几次被打开”）
+  const tokens = new Map();
+  let seq = 0;
+  const hit = (k) => { st.hits[k] = (st.hits[k] || 0) + 1; return st.hits[k]; };
+  const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); };
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || '/', 'http://x');
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      if (u.pathname === '/auth/login') {
+        let j = {};
+        try { j = JSON.parse(body || '{}'); } catch (e) {}
+        const name = String(j.username || '');
+        const user = Object.prototype.hasOwnProperty.call(USERS, name) && USERS[name].pw === String(j.password || '') ? USERS[name] : null;
+        if (!user) { st.logins.push('fail'); return json(res, 401, { detail: 'wrong credentials' }); }
+        const token = 'tok-' + (++seq) + '-' + name;
+        tokens.set(token, name);
+        st.logins.push(name);
+        return json(res, 200, { token, username: name, display_name: user.display, role: user.role });
+      }
+      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon)); return; }
+      if (u.pathname === '/assets/app-' + st.shellCss + '.css') { hit('css'); res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' }); res.end('body{font-family:sans-serif;margin:16px}.nav{display:flex;gap:16px;border-bottom:1px solid #ccc}'); return; }
+      if (/\.[A-Za-z0-9]{1,8}$/.test(u.pathname.split('/').pop())) { res.writeHead(404); res.end('not found'); return; }
+      if (st.redirect && st.redirect[u.pathname]) { res.writeHead(302, { location: st.redirect[u.pathname] }); res.end(); return; }
+      const auth = /^Bearer (.+)$/.exec(String(req.headers.authorization || ''));
+      const name = auth ? tokens.get(auth[1]) : null;
+      const user = name ? USERS[name] : null;
+      if (u.pathname.startsWith('/api/') || u.pathname === '/auth/me') {
+        hit(u.pathname + (u.search || ''));
+        st.auth.push(!auth ? 'none' : user ? 'real' : 'other'); // 这一次接口请求带的是真凭证、别的令牌、还是没带（不记令牌本身）
+        if (!user) return json(res, 401, { detail: 'login required' });
+        if (u.pathname === '/auth/me') return json(res, 200, { id: 'u_' + name, username: name, display_name: user.display, role: user.role });
+        if (u.pathname === '/api/meta') return json(res, 200, { site: 'Acme', version: '1.2.3', server_time: new Date().toISOString(), time_zone: user.zone || 'UTC', ...(st.rich ? { notice: 'New features are available' } : {}) }); // 服务器时间、这个人的时区设置
+        if (u.pathname === '/api/projects') return json(res, 200, projectsOf(user, Number(u.searchParams.get('offset')) || 0, Number(u.searchParams.get('limit')) || 20));
+        const pm = /^\/api\/projects\/(proj_\d+)$/.exec(u.pathname);
+        if (pm) { const it = projectsOf(user, 0, 99).items.find((x) => x.id === pm[1]); return it ? json(res, 200, it) : json(res, 404, { detail: 'no such project' }); }
+        if (u.pathname === '/api/admin/stats') return user.role === 'admin' ? json(res, 200, { users: 42, mode: 'strict' }) : json(res, 403, { detail: 'forbidden' });
+        if (u.pathname === '/api/sessions/7/messages') return json(res, 200, { id: 7, content: 'private answer for ' + user.display });
+        if (u.pathname === '/api/notifications/count') return json(res, 200, { count: 3 });
+        return json(res, 404, { detail: 'not found' });
+      }
+      const count = hit('page:' + u.pathname);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Acme</title><link rel="stylesheet" href="/assets/app-' + st.shellCss + '.css"><script src="/assets/app-' + st.shellJs + '.js" defer></script></head><body><div id="root"' + (st.undrawn.has(u.pathname + '#' + count) ? ' data-undrawn="1"' : '') + '></div></body></html>');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return { url: 'http://127.0.0.1:' + server.address().port, st, close: async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)); } };
+}
+
+// 收 DOM 的服务：与线上的那一个同一份代码（service/collector.js），这里开在本进程里。引擎由这里建，测试用的浏览器不给沙箱
+async function startCollector(origin, edgeUrl, chrome) {
+  const quiet = { log() {} };
+  const engine = createEngine({ originUrl: origin, maxConcurrent: 8, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, logger: quiet });
+  const service = createCollectorService({ engine, secret: SECRET, edgeUrl, maxConcurrent: 8 });
+  const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
+  server.on('upgrade', service.handleUpgrade);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return { port: server.address().port, close: async () => { await service.close().catch(() => {}); server.closeAllConnections(); await new Promise((r) => server.close(r)); } };
+}
+
+function post(url, body, headers) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const data = Buffer.from(JSON.stringify(body));
+    const r = http.request({ hostname: u.hostname, port: u.port, method: 'POST', path: u.pathname, headers: Object.assign({ 'content-type': 'application/json', 'content-length': data.length }, headers || {}) }, (res) => {
+      const ch = [];
+      res.on('data', (c) => ch.push(c));
+      res.on('end', () => { const text = Buffer.concat(ch).toString('utf8'); let json = null; try { json = JSON.parse(text); } catch (e) {} resolve({ status: res.statusCode, headers: res.headers, text, json }); });
+    });
+    r.on('error', reject);
+    r.end(data);
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(check, ms, step) {
+  for (const end = Date.now() + (ms || 30000); Date.now() < end;) {
+    try { const v = await check(); if (v) return v; } catch (e) {}
+    await sleep(step || 200);
+  }
+  return null;
+}
+
+// 起整套。opts.engine = 'local' 时引擎开在边缘进程里；opts.templates = 模板账号（一个角色一组）；opts.manifest = 预先放好的清单；opts.redirect = 源站会跳转到别处的地址 { 路径: 地址 }；
+// opts.go = 合成站点的导航上多一个不是链接的按钮（见上）；origin.st.icon = true 时项目页上多一个带内嵌图标的按钮（见上）
+// 访客浏览器（真实浏览器里跑固定脚本的验收也用它）
+async function findChrome() {
+  let chrome = process.env.XY_TEST_CHROME || '';
+  if (chrome) return chrome;
+  let probe = null;
+  try { probe = await puppeteer.launch({ headless: true, args: ['--disable-gpu', '--disable-dev-shm-usage', '--no-sandbox'] }); } catch (e) { probe = null; }
+  if (probe) { chrome = probe.process().spawnfile; await probe.close().catch(() => {}); }
+  return chrome;
+}
+
+async function startStack(opts) {
+  const o = opts || {};
+  const chrome = await findChrome();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rbi-shapes-'));
+  const state = path.join(dir, 'state');
+  fs.mkdirSync(state);
+  if (o.manifest) fs.writeFileSync(path.join(state, 'manifest.json'), JSON.stringify(o.manifest));
+  const origin = await startOrigin(o.redirect, o.go);
+  const tmp = http.createServer();
+  tmp.listen(0, '127.0.0.1');
+  await once(tmp, 'listening');
+  const eport = tmp.address().port;
+  await new Promise((r) => tmp.close(r));
+  const url = 'http://127.0.0.1:' + eport;
+  // o.engine === 'local'：引擎开在边缘自己的进程里（RBI_ENGINE=local），不另起收 DOM 的服务
+  const local = o.engine === 'local';
+  const engine = local ? { port: 0, close: async () => {} } : await startCollector(origin.url, url, chrome);
+  const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
+    RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', HOME: dir },
+    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {});
+  if (!o.templates) delete env.RBI_TEMPLATE_ACCOUNTS; // 环境里不该带着别的模板账号
+  if (!local) delete env.RBI_ENGINE; // 环境里不该带着别的接法
+  const child = spawn(process.execPath, ['edge.js'], { cwd: EDGE_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const logs = [];
+  child.stdout.on('data', (d) => logs.push(String(d)));
+  child.stderr.on('data', (d) => logs.push(String(d)));
+  const call = (method, p, ro) => new Promise((resolve, reject) => {
+    const data = ro && ro.body !== undefined ? Buffer.from(JSON.stringify(ro.body)) : null;
+    const r = http.request({ hostname: '127.0.0.1', port: eport, method, path: p, headers: Object.assign({}, data ? { 'content-type': 'application/json', 'content-length': data.length } : {}, ro && ro.cookie ? { cookie: ro.cookie } : {}, (ro && ro.headers) || {}) }, (res) => {
+      const ch = [];
+      res.on('data', (c) => ch.push(c));
+      res.on('end', () => { const text = Buffer.concat(ch).toString('utf8'); let json = null; try { json = JSON.parse(text); } catch (e) {} resolve({ status: res.statusCode, headers: res.headers, text, json }); });
+    });
+    r.on('error', reject);
+    if (data) r.end(data); else r.end();
+  });
+  const ready = await until(async () => { try { const r = await call('GET', '/healthz'); return r.status === 200; } catch (e) { return false; } }, 30000, 200);
+  if (!ready) { child.kill(); await engine.close().catch(() => {}); await origin.close().catch(() => {}); throw new Error('edge did not start:\n' + logs.join('').slice(-2000)); }
+  const tail = () => '\n--- edge log (last lines) ---\n' + logs.join('').split('\n').slice(-25).map((l) => l.slice(0, 200)).join('\n');
+  const login = async (name) => {
+    const r = await call('POST', '/rbi/enter', { body: { username: name, password: USERS[name].pw } });
+    if (!r.json || r.json.ok !== true) throw new Error('login failed for ' + name + tail());
+    const m = /rbi_sid=[0-9a-f]+/.exec(String((r.headers['set-cookie'] || [])[0] || ''));
+    return { cookie: m ? m[0] : '', user: USERS[name] };
+  };
+  const admin = (method, p, body) => call(method, p, { headers: { 'x-collect-secret': SECRET }, body });
+  const shapesFile = () => { try { return fs.readFileSync(path.join(state, 'shapes.json'), 'utf8'); } catch (e) { return ''; } };
+  const stop = async () => {
+    // 每一步都限时：哪一个关不掉也不一直等。哪一步超时了打一行，方便找原因
+    const limit = async (p, what) => {
+      let timer = null;
+      const guard = new Promise((r) => { timer = setTimeout(() => r('timeout'), 15000); });
+      const got = await Promise.race([Promise.resolve().then(() => p).then(() => 'ok', () => 'error'), guard]);
+      clearTimeout(timer);
+      if (got !== 'ok') console.log('[harness] stop: ' + what + ' -> ' + got);
+    };
+    if (child.exitCode === null) { child.kill(); await limit(once(child, 'exit').catch(() => {}), 'edge process exit'); }
+    await limit(engine.close().catch(() => {}), 'engine close');
+    await limit(origin.close().catch(() => {}), 'origin close');
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  };
+  return { url, origin, state, logs, tail, req: call, login, admin, shapesFile, until, stop };
+}
+
+// 从 body 往下数子元素的序号（与固定脚本、引擎同一种算法）：页面上某个元素的“结构位置”
+function pathOfId(htmlText, id) {
+  const html = require('../../edge/lib/html');
+  const SKIP = new Set(['script', 'noscript', 'template']);
+  const nodes = html.parse(htmlText);
+  const kids = (el) => (el.c || []).filter((n) => n.tag && !SKIP.has(n.tag.toLowerCase()));
+  let found = null;
+  const walk = (n, p) => { if (found || !n.tag) return; if (html.attr(n, 'id') === id) { found = p; return; } const k = kids(n); k.forEach((c, i) => walk(c, p ? p + '/' + i : String(i))); };
+  nodes.forEach((n, i) => walk(n, String(i)));
+  return found;
+}
+module.exports = { startStack, startOrigin, USERS, pathOfId, until, sleep, findChrome };

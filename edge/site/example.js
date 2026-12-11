@@ -1,0 +1,30 @@
+'use strict';
+// 站点配置的例子。换一个站点就照这样写一个模块，启动边缘时 RBI_SITE 指向它：
+//   RBI_SITE=/path/to/site.js node edge/edge.js
+// 这里只有地址、登录、登录结果里怎么取出角色、空壳路径这几样，不写凭证。站点自己的名字、路径、字段名只出现在这个文件里：
+// 边缘入口和 lib/ 里搜不到它们。
+//   origin        源站地址。环境变量 RBI_ORIGIN 给了就用它（验收时把边缘指向另一层用）
+//   loginPath     没登录的人去的那一页
+//   homePath      登录之后落地的第一页：每个角色都给
+//   loginRequest  替访客向源站换令牌的请求。方法、路径、头、请求体照源站自己的来
+//   loginResult   从源站的答复里取出 { token, user: { username, display_name, role } }；没换到就回 { status, msg }
+//   storage       引擎页面里预置的本地存储（页面脚本一开始就读它）。s.fake 是替身令牌（随机字符串，形态照真令牌），
+//                 s.user 是登录结果里的那几样：这里只放界面要显示的非凭证信息。源站页面认哪些键名，这里就写哪些
+//   held          只留空壳的页面：照常渲染，但页面自己的数据接口一个都不转
+//   shellRules    空壳页面、登录页也放行的接口（“方法 + 路径形态”）：外壳（导航、当前用户、站点信息）要用的
+//   viewport      引擎页面的视口（像素）
+//   locale        引擎页面的语言和时区：页面脚本按它排版、读本地时间。tzOffsetMin 是时区偏移（分钟），不给就按 tz 算
+module.exports = {
+  origin: 'https://example.test/',
+  loginPath: '/login',
+  homePath: '/home',
+  loginRequest: (username, password) => ({ method: 'POST', path: '/api/session', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username, password }) }),
+  loginResult: (status, json) => (status === 200 && json && typeof json.token === 'string' && json.token
+    ? { token: json.token, user: { username: String(json.username || ''), display_name: String(json.display_name || ''), role: String(json.role || '') } }
+    : { status, msg: json && typeof json.message === 'string' ? String(json.message) : '' }),
+  storage: (s) => ({ 'acme-token': s.fake, 'acme-username': s.user.username, 'acme-display-name': s.user.display_name, 'acme-role': s.user.role }),
+  held: ['/settings'],
+  shellRules: ['GET /api/me', 'GET /api/site'],
+  viewport: { w: 1400, h: 900 },
+  locale: { lang: 'en-US', tz: 'UTC' },
+};

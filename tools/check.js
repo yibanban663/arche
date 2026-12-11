@@ -1,28 +1,53 @@
 'use strict';
-
+// 语法与结构检查（npm run check）：
+//   每个脚本 node --check 过；页面辅助脚本里的源站占位还在（引擎按源站填它）；
+//   站点配置里的键名、路径不出现在边缘入口、lib/ 和固定脚本里——站点只出现在配置里；
+//   对话的两边（边缘、收 DOM 的服务）认同一组消息；两个依赖能加载。不改任何东西。
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const vm = require('node:vm');
 const path = require('node:path');
-const root = path.join(__dirname, '..');
-
-for (const name of ['client/index.html', 'protected/index.html', 'test/fixtures/scroll.html', 'test/fixtures/data-boundary.html', 'test/fixtures/node-id.html', 'test/fixtures/longtail-p0.html', 'test/fixtures/shadow.html', 'test/fixtures/iframe.html', 'test/fixtures/iframe-child.html', 'test/fixtures/canvas2d.html', 'test/fixtures/enhance.html', 'test/fixtures/gen-forms.html', 'test/fixtures/gen-editor.html', 'test/fixtures/gen-media-pix.html', 'test/fixtures/gen-layout.html', 'test/fixtures/gen-style.html', 'test/fixtures/gen-canvas-key.html', 'test/fixtures/gen-dnd.html', 'tools/fixtures/capacity.html']) {
-  const html = fs.readFileSync(path.join(root, name), 'utf8');
-  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-    new vm.Script(match[1], { filename: name });
+const ROOT = path.join(__dirname, '..');
+const rel = (p) => path.relative(ROOT, p).split(path.sep).join('/');
+const walk = (dir, out = []) => {
+  for (const f of fs.readdirSync(dir).sort()) {
+    const p = path.join(dir, f);
+    if (fs.statSync(p).isDirectory()) { if (f !== 'site') walk(p, out); } else if (f.endsWith('.js')) out.push(p);
   }
+  return out;
+};
+const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+const fail = (what) => { console.error('CHECK FAILED: ' + what); process.exit(1); };
+
+// ① 语法
+const scripts = ['index.js', ...['lib', 'service', 'edge', 'tools', 'examples'].flatMap((d) => walk(path.join(ROOT, d))).map(rel)];
+for (const f of scripts) execFileSync(process.execPath, ['--check', path.join(ROOT, f)], { stdio: 'inherit', cwd: ROOT });
+console.log('syntax ok: ' + scripts.length + ' files');
+
+// ② 页面辅助脚本里的源站占位
+const helpers = read('lib/page-helpers.js');
+for (const mark of ['__XY_DEFAULT_PREFIX__', '__XY_ORIGIN_PREFIX__']) if (!helpers.includes(mark)) fail('lib/page-helpers.js lost ' + mark);
+
+// ③ 站点只出现在配置里：例子配置里的键名和它自己的接口路径，通用代码里一个都搜不到
+const example = require('../edge/site/example.js');
+const sample = example.storage({ fake: 'x', user: { username: 'u', display_name: 'd', role: 'r' } });
+const siteOnly = [...Object.keys(sample), ...[example.loginRequest('u', 'p').path], ...example.shellRules.map((r) => r.replace(/^GET /, ''))];
+const generic = ['edge/edge.js', 'edge/public/rbi.js', ...walk(path.join(ROOT, 'edge', 'lib')).map(rel)];
+for (const f of generic) {
+  const text = read(f);
+  for (const needle of siteOnly) if (needle.length >= 4 && text.includes(needle)) fail(rel(f) + ' contains "' + needle + '" of the example site configuration');
 }
 
-for (const name of ['tools/capacity-host.cjs', 'tools/capacity-client.cjs', 'tools/summarize-capacity.cjs',
-  'tools/memory-host.cjs', 'tools/memory-client.cjs', 'tools/summarize-memory.cjs', 'tools/verify-frame-baseline.cjs',
-  'tools/summarize-allocator.cjs', 'tools/verify-allocator.cjs', 'tools/verify-select.cjs', 'tools/allocator-business-host.cjs',
-  'tools/memory-trace.cjs', 'tools/analyze-memory-growth.cjs', 'tools/summarize-trace-pair.cjs', 'tools/memory-v8-preload.cjs',
-  'tools/summarize-v8-memory.cjs', 'tools/summarize-v8-pair.cjs', 'tools/prepare-package-business.cjs',
-  'tools/package-business-host.cjs', 'tools/verify-package-lifecycle.cjs', 'tools/verify-package-provenance.cjs',
-  'tools/summarize-package-business.cjs', 'tools/verify-xframe-policy.cjs', 'lib/uploads.js', 'tools/generality-result.cjs', 'tools/verify-generality.cjs', 'tools/verify-chromium-sandbox.cjs', 'tools/verify-request-policy.cjs']) {
-  new vm.Script(fs.readFileSync(path.join(root, name), 'utf8'), { filename: name });
+// ④ 对话两边认同一组消息（docs/PROTOCOL.md）：每一种，发的那一边写 type: 'x'，收的那一边判 type === 'x'，文档里也有
+const channel = read('service/channel.js'), edge = read('edge/edge.js'), protocol = read('docs/PROTOCOL.md');
+for (const type of ['hello', 'dom', 'key', 'collect', 'release', 'dom-snapshot', 'sync-ready', 'collect-done', 'error']) {
+  const known = (text) => text.includes("type: '" + type + "'") || text.includes("type === '" + type + "'");
+  if (!known(channel)) fail('service/channel.js does not know the message type ' + type);
+  if (!known(edge)) fail('edge/edge.js does not know the message type ' + type);
+  if (!protocol.includes('`' + type + '`')) fail('docs/PROTOCOL.md does not list the message type ' + type);
 }
 
-// Compile the actual injected template after evaluating its server-side interpolation.
-const { pageHelpers } = require('../lib/page-helpers');
-new vm.Script(pageHelpers({ redactAttributes: [], maskInputTypes: [], canvasStream: true }), { filename: 'PAGE_HELPERS' });
-console.log('Client, demo and injected scripts compile');
+// ⑤ 依赖
+require('puppeteer');
+require('ws');
+console.log('deps ok');
+console.log('CHECK-OK');

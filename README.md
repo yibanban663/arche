@@ -40,13 +40,15 @@ Shapes are kept per role and page shape, not per account. A lower role does not 
 
 ## Where it stands
 
-The method is general. The origin used now is only the check. Page names and field names do not belong in the rules. Another origin changes only the edge configuration: address, login, the role field, and which paths are shells.
+The method is general. The origin used now is only the check. Page names and field names do not belong in the rules. Another origin changes only the site configuration of the edge: address, login, the role field, and which paths are shells.
 
 List pages whose cells point back at API fields open without a browser per person. Some pages are shells. Some shapes have no slots. A region that does not match an API, and that differs wildly between two captures, is still captured per person.
 
 A click that only opens another page which already has a shape can be remembered as from-here to there. The next person of the same role fills that page with their own credential and does not open a browser. Typing, staying on the same page, and landing on an address that contains an id are still captured per person.
 
-Before shapes existed, about 80 people opening one page at once, each taking a capture, could all receive it inside the queue limit. That is not a connection-count cap, and it is not the number for pages that now have a shape. After a shape exists, dozens of people can open the same page with zero new captures. That measurement used one login, not two different accounts.
+Before shapes existed, about 80 people opening one page at once, each taking a capture, could all receive it inside the queue limit. That is not a connection-count cap, and it is not the number for pages that now have a shape. After a shape exists, dozens of people can open the same page with zero new captures.
+
+Two different accounts of the same role have opened the main list and a second list page at the same time, forty sessions each: zero new captures; every document carried its own account's row values and none of the other account's; the saved shapes carried neither account's values. Cells the page computes from values that point at no API field are left empty. Two other list pages did not pass the same check and stay captured per person.
 
 The route to done, and the checks, are in [keep going](docs/standing.md). The order is: two different accounts must match the main list, or stop; only then keep learning clicks that merely open another shaped page, by the same general rule; fix missing graphics and clicks on graphics without putting scripts or foreign addresses back, or write down which cell points at no API field and stays empty; regions that cannot be matched stay per person; an origin version change recaptures once per role.
 
@@ -60,20 +62,34 @@ Vector replay is a different path. The engine records the already painted result
 
 Both paths keep origin scripts off the visitor. They differ in what the visitor holds: a document, or a picture of one moment.
 
-## Library
+## This repository
 
-The sections below are the embed API of this repository. Importing the package does not listen or start a browser. A host creates an engine instance and closes it. That instance is the engine behind the edge, not a browser kept for each visitor.
+The engine is a library. The edge calls it only when a new page must be captured. Importing the package does not listen or start a browser. A host creates an engine instance and closes it. That instance is the engine behind the edge, not a browser kept for each visitor.
 
-**Source version: 0.29.0 · Node.js ≥ 22.12 · Apache-2.0**
+```
+lib/       the engine: createEngine(options) opens one page and returns a document without origin scripts   docs/API.md
+service/   the collector service: hosts the engine for the edge, on an internal network only                  docs/PROTOCOL.md
+edge/      what people connect to: sign-in, sessions, the real credential, shapes per role, cleaning,
+           the fixed visitor script, and the site configuration                                           docs/EDGE.md
+docs/      standing.md is the route and the checks
+test/      unit tests, and end-to-end tests with a real browser against a synthetic origin                  test/README.md
+```
 
-The source version does not imply an npm release. This is an experimental library, with the compatibility and security boundaries described below.
+**Source version: 0.30.0 · Node.js ≥ 22.12 · Apache-2.0**
+
+```
+RBI_ORIGIN=https://your-site.example RBI_COLLECT_SECRET=<shared secret> node service/collector.js
+RBI_SITE=/path/to/site.js RBI_COLLECT_SECRET=<shared secret> node edge/edge.js
+```
+
+The source version does not imply an npm release. This is an experimental library, with the compatibility and security boundaries described in [API.md](docs/API.md).
+
+0.30.0 removed the per-visitor browser mirror with its canvas and frame channels, uploads, warm pages, shared page and exit handoff, the demo, and the obfuscated fonts, together with their tests and tools. The click fix for inline graphics is included. Details are in the [CHANGELOG](CHANGELOG.md).
 
 ## What this package does now
 
-The edge calls this package only when a new page must be captured. The package runs the origin scripts in a browser, returns a document without those scripts, and closes that browser. People connect only to the edge. This package does not keep a session per visitor, does not ship the page as image strips, and does not replay canvases inside a shadow tree in the visitor.
-
-Importing the package does not listen or start a browser. The host is the edge. The route to done and the checks are in [keep going](docs/standing.md).
+The edge calls this package only when a new page must be captured. The package runs the origin scripts in a browser, returns a document without those scripts, and closes that page. People connect only to the edge. This package does not keep a session per visitor, does not ship the page as image strips, and does not replay canvases inside a shadow tree in the visitor.
 
 ## License
 
-Code: [Apache-2.0](LICENSE). Bundled Noto Sans SC fonts: [SIL OFL 1.1](assets/FONT-OFL-LICENSE.txt). Supplied fonts must have suitable redistribution rights. Logo and illustration sources are documented in [visual asset notes](docs/assets/README.md).
+Code: [Apache-2.0](LICENSE). Logo source is documented in [visual asset notes](docs/assets/README.md).

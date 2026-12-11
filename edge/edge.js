@@ -1,0 +1,1004 @@
+'use strict';
+// 边缘：对人。不开浏览器——访客的连接止在这里，像源站那种服务一样接；
+// 要新的页面 DOM 时找引擎（../lib/engine.js）：缺省经收 DOM 的服务（../service/collector.js，另一个进程，只挂在内部网络上），
+// RBI_ENGINE=local 时引擎就开在本进程里。数据请求由这里拿真凭证去源站取。凭证只在这儿的内存里，不发给任何浏览器。
+//
+// 访客能拿到的只有：去掉脚本的页面 DOM、样式与静态资源（不含源站脚本文件）、一份固定的通用脚本（public/rbi.js，不含任何站点业务）。
+//
+// 清单（manifest）：哪些页面可以给、哪些接口可以转、哪些资源可以给。还没有清单时是侦察模式——照着页面真正发出的请求学出来；
+// 学完关掉（/rbi/admin/learn）之后，清单以外的页面不给、接口不转、资源不给。
+//
+// 登录后按角色留样子（lib/roles.js，见 docs/role-shape.md）：登录之后的页面同一角色大体是同一个样子，不一样的是里面的数据。
+// 同一角色、同一路径形态全场留一份去掉了业务数据的样子；样子已经有了的打开不去收页、不占同时收页的名额——
+// 边缘用这个访客自己的凭证按样子记下的接口取数据，把槽填进样子。抠不干净的页面不共用，退回按人收页。
+//
+// 环境变量（站点专名不在这里，在站点配置里，见 site/example.js 和 docs/EDGE.md）。
+const http = require('node:http');
+const https = require('node:https');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const { WebSocket } = require('ws');
+const { createEngine } = require('../lib/engine');
+const { CaptureChannel } = require('../service/channel');
+const shapeLib = require('./lib/shape');
+const perturbLib = require('./lib/perturb');
+const clean = require('./lib/clean');
+const cssImports = require('./lib/cssimports');
+const createRoleShapes = require('./lib/roles');
+
+// —— 这个站点的几样东西：地址、登录、登录结果里怎么取出角色、空壳路径。在一个配置模块里（RBI_SITE 给它的路径）——
+// 这个文件和 lib/ 里没有站点专名，换站点只换那一个模块
+function siteConfig(s) {
+  const bad = (what) => { throw new Error('site configuration: ' + what); };
+  if (!s || typeof s !== 'object' || Array.isArray(s)) bad('the module must export an object');
+  let origin = null;
+  try { origin = new URL(process.env.RBI_ORIGIN || s.origin); } catch (e) { bad('origin must be an address'); }
+  if ((origin.protocol !== 'http:' && origin.protocol !== 'https:') || origin.username || origin.password) bad('origin must be an http(s) address without credentials');
+  const isPath = (v) => typeof v === 'string' && /^\/[^/\\?#]/.test(v) && !v.includes('://');
+  if (!isPath(s.loginPath)) bad('loginPath must be a path');
+  if (!isPath(s.homePath)) bad('homePath must be a path');
+  for (const k of ['loginRequest', 'loginResult', 'storage']) if (typeof s[k] !== 'function') bad(k + ' must be a function');
+  if (!Array.isArray(s.held) || !s.held.every(isPath)) bad('held must be a list of paths');
+  if (!Array.isArray(s.shellRules) || !s.shellRules.every((r) => typeof r === 'string' && /^GET \//.test(r))) bad('shellRules must be a list like "GET /path"');
+  const v = s.viewport || {};
+  const w = Number(v.w), h = Number(v.h);
+  if (!(Number.isInteger(w) && w >= 320 && w <= 2560) || !(Number.isInteger(h) && h >= 240 && h <= 1600)) bad('viewport must be { w, h } inside 320–2560 x 240–1600');
+  const locale = s.locale || {};
+  const lang = typeof locale.lang === 'string' && locale.lang ? locale.lang : 'en-US';
+  const tz = typeof locale.tz === 'string' && /^[A-Za-z]+(_[A-Za-z0-9+]+)*(\/[A-Za-z0-9_+\-]+){1,2}$/.test(locale.tz) ? locale.tz : 'UTC';
+  let tzMin;
+  if (Number.isInteger(locale.tzOffsetMin)) tzMin = locale.tzOffsetMin;
+  else { // 没给就按这个时区算（边缘启动那一刻的偏移；有夏令时的时区换的时候要重启，或者直接给 tzOffsetMin）
+    try {
+      const at = new Date();
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(at);
+      const g = (t) => Number((parts.find((x) => x.type === t) || {}).value);
+      tzMin = Math.round((Date.UTC(g('year'), g('month') - 1, g('day'), g('hour') % 24, g('minute'), g('second')) - at.getTime()) / 60000);
+    } catch (e) { bad('locale.tz is not a time zone'); }
+  }
+  return { origin: origin.href, loginPath: s.loginPath, homePath: s.homePath, loginRequest: s.loginRequest, loginResult: s.loginResult, storage: s.storage,
+    held: s.held.slice(), shellRules: s.shellRules.slice(), viewport: { w, h }, lang, tz, tzMin };
+}
+let SITE;
+try {
+  if (!process.env.RBI_SITE) throw new Error('RBI_SITE must give the path of the site configuration module (see edge/site/example.js)');
+  SITE = siteConfig(require(path.resolve(process.env.RBI_SITE)));
+} catch (e) { console.error(e && /^site configuration|^RBI_SITE/.test(String(e && e.message)) ? String(e.message) : 'site configuration could not be loaded: ' + String(e && e.code || 'error')); process.exit(2); }
+
+const ORIGIN = new URL(SITE.origin);
+const ENGINE_MODE = process.env.RBI_ENGINE === 'local' ? 'local' : 'remote'; // local：引擎开在本进程里；缺省经收 DOM 的服务
+const COLLECT_URL = process.env.RBI_COLLECT_URL || 'ws://rbi-collector:18136/ws';
+const SECRET = process.env.RBI_COLLECT_SECRET || '';
+const STATE = process.env.RBI_STATE_DIR || '/state';
+const MANIFEST_FILE = path.join(STATE, 'manifest.json');
+const SCRIPT_FILE = path.join(__dirname, 'public', 'rbi.js');
+const int = (name, fallback) => { const v = Number(process.env[name]); return Number.isInteger(v) && v > 0 ? v : fallback; };
+const MAX_PAR = int('RBI_MAX_PAR', 6); // 同时在算的页面上限
+const MAX_QUEUE = int('RBI_MAX_QUEUE', 200);
+const QUEUE_MAX_MS = int('RBI_QUEUE_MAX_MS', 20000); // 排队最多等多久，过了就回“忙”
+const JOB_TIMEOUT_MS = int('RBI_JOB_TIMEOUT_MS', 30000);
+const SESSION_TTL_MS = int('RBI_SESSION_TTL_MS', 7200000);
+const MAX_SESSIONS = int('RBI_MAX_SESSIONS', 2000);
+const UPSTREAM_TIMEOUT_MS = int('RBI_UPSTREAM_TIMEOUT_MS', 15000);
+const PAGE_TTL_MS = int('RBI_PAGE_TTL_MS', 5000); // 收下的页面给多长时间
+const PAGE_CACHE_MAX = int('RBI_PAGE_CACHE_MAX', 200);
+const TEST_SESSIONS = process.env.RBI_TEST_SESSIONS === '1'; // 只在试运行（只绑回环）时有：压测用的会话接口
+const SHAPES = process.env.RBI_SHAPES !== '0'; // 登录后按角色留样子（缺省开）
+const SHAPE_RETRY_MS = int('RBI_SHAPE_RETRY_MS', 600000); // 抠不干净的页面过多久再试
+const SHELL_PATH = process.env.RBI_SHELL_PATH || SITE.loginPath; // 源站外壳：盯它里面带内容哈希的脚本、样式文件名
+const SHELL_CHECK_MS = int('RBI_SHELL_CHECK_MS', 60000);
+const SHAPE_FILE = path.join(STATE, 'shapes.json');
+const SCRUB_ORIGIN = process.env.RBI_SCRUB_ORIGIN !== '0'; // 页面文字里出现的源站地址换成圆点（源站自己的业务数据里也会带着这个地址）。缺省开着；只换标签之间的文字，不碰属性值
+const VIEW = SITE.viewport;
+const PAGE_TZ_MIN = SITE.tzMin; // 引擎页面用的时区偏移（分钟，站点配置里给的）。认页面上的时钟要用
+if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 characters'); process.exit(2); }
+if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
+
+const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, busy: 0, calls: 0, denied: 0, writes: 0, cacheHit: 0, cacheWait: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）
+const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
+class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+
+// 路径里哪一段算编号一类的：纯数字、长标识、字母_数字
+const isStar = (seg) => /^(?:[0-9a-f-]{12,}|\d+|[a-z]+_\d+)$/i.test(seg);
+// 路径的形态：编号一类的段落记成 *（/projects/proj_12 → /projects/*）。清单按形态记
+function shape(p) {
+  const out = [];
+  for (const raw of String(p || '/').split('/')) {
+    if (!raw) continue;
+    let seg = raw;
+    try { seg = decodeURIComponent(raw); } catch (e) {}
+    out.push(isStar(seg) ? '*' : seg);
+  }
+  return '/' + out.join('/');
+}
+// 访客要的页面：只收单个 / 开头、没有反斜杠与协议的路径，连 ?查询 与 #锚点 一起带回
+function safePath(wanted) {
+  const s = String(wanted || '/');
+  if (!s.startsWith('/') || s.startsWith('//') || s.includes('\\') || s.includes('://') || s.length > 600) return null;
+  return s;
+}
+
+// ---------- 清单 ----------
+//   pages  给过的页面（按形态）与它用到的接口；rules  转过的接口（按“方法 + 形态”）；assets  页面、样式里引用到的资源
+//   share  操作员标成“人人相同”的页面：跨账号也给同一份（缺省一个都没有，见 /rbi/admin/share）
+//   perPerson  操作员标成“按人收”的页面形态：有样子也不用，照常为每个人收（两个账号核对不过的页这样退回去，见 /rbi/admin/per-person）
+let manifest = { learn: true, learnedAt: null, pages: {}, rules: {}, assets: {}, share: {}, perPerson: {} };
+let haveManifest = false;
+try {
+  const j = JSON.parse(fs.readFileSync(MANIFEST_FILE, 'utf8'));
+  if (j && typeof j === 'object') {
+    const bag = (k) => (j[k] && typeof j[k] === 'object' && !Array.isArray(j[k]) ? j[k] : {});
+    manifest = { learn: j.learn !== false, learnedAt: j.learnedAt || null, pages: bag('pages'), rules: bag('rules'), assets: bag('assets'), share: bag('share'), perPerson: bag('perPerson') };
+    haveManifest = true;
+  }
+} catch (e) {}
+let saveT = null;
+const saveManifest = () => {
+  if (saveT) return;
+  saveT = setTimeout(() => {
+    saveT = null;
+    try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(MANIFEST_FILE + '.tmp', JSON.stringify(manifest, null, 1)); fs.renameSync(MANIFEST_FILE + '.tmp', MANIFEST_FILE); } catch (e) { log('manifest not saved:', e.message); }
+  }, 500);
+};
+const bump = (bag, key, extra) => { const e = bag[key] || (bag[key] = { n: 0 }); e.n++; if (extra) Object.assign(e, extra); };
+// 给不给这一页。登录之后先看这个角色：有这一页的样子，或者从自己的页面上走得到；再看清单。
+// 清单是用某个角色学出来的，不能因此让别的角色走那一页；没有这个角色的样子就不给，不拿别的角色的样子去填
+function pageAllowed(session, p) {
+  const sp = shape(p);
+  if (SITE.held.includes(sp) || sp === SITE.loginPath || manifest.learn) return true; // 侦察模式：每页都给，照着学
+  if (!manifest.pages[sp]) return false;
+  if (!session || !roles) return true;
+  if (sp === SITE.homePath) return true; // 登录后落地的那一页每个角色都给：照常为他收一页，顺手抠这个角色的样子
+  return roles.reachable(String(session.user.role || ''), sp);
+}
+
+// ---------- 会话（凭证只在这里）----------
+const sessions = new Map();
+const newId = (n) => crypto.randomBytes(n).toString('hex');
+const fakeToken = () => { const hex = (n) => { let s = ''; while (s.length < n) s += crypto.randomBytes(24).toString('hex'); return s.slice(0, n); }; return hex(26) + '.' + hex(71); }; // 形态照真令牌（两段、中间一个点），内容是随机的
+function sessionOf(req) {
+  const m = /(?:^|;\s*)rbi_sid=([0-9a-f]{48})(?:;|$)/.exec(String(req.headers.cookie || ''));
+  if (!m) return null;
+  const s = sessions.get(m[1]);
+  if (!s) return null;
+  if (Date.now() - s.at > SESSION_TTL_MS) { sessions.delete(m[1]); return null; }
+  s.at = Date.now();
+  return s;
+}
+setInterval(() => { const now = Date.now(); for (const [k, s] of sessions) if (now - s.at > SESSION_TTL_MS) sessions.delete(k); }, 60000).unref();
+
+// ---------- 去源站取 ----------
+function upstream(method, pathAndQuery, { headers = {}, body, timeoutMs = UPSTREAM_TIMEOUT_MS, maxBytes = 16 * 1024 * 1024 } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const data = body === undefined || body === null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+    const h = Object.assign({}, headers);
+    if (data) h['content-length'] = data.length;
+    const mod = ORIGIN.protocol === 'https:' ? https : http;
+    const req = mod.request({ hostname: ORIGIN.hostname, port: ORIGIN.port || (ORIGIN.protocol === 'https:' ? 443 : 80), method, path: pathAndQuery, headers: h }, (res) => {
+      const ct = String(res.headers['content-type'] || '');
+      if (/event-stream/i.test(ct)) { res.destroy(); finish({ status: 501, headers: {}, body: Buffer.alloc(0) }); return; } // 流式回答（打字机一类的）这里给不了完整的一份
+      const chunks = [];
+      let size = 0;
+      res.on('data', (c) => { size += c.length; if (size > maxBytes) { res.destroy(); finish(null); } else chunks.push(c); });
+      res.on('end', () => finish({ status: res.statusCode, headers: { 'content-type': ct || 'application/octet-stream', ...(res.headers['cache-control'] ? { 'cache-control': String(res.headers['cache-control']) } : {}) }, body: Buffer.concat(chunks) }));
+      res.on('error', () => finish(null));
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('upstream timeout')));
+    req.on('error', () => finish(null));
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+// ---------- 找引擎要一页 ----------
+const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按任务号找回会话）
+// 引擎开在本进程里时用的那一个（RBI_ENGINE=local）：第一次收页时才启动浏览器。同时在收的页面上限与经服务时一样。
+// RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
+let ownEngine = null;
+function engineHere() {
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) } });
+  return ownEngine;
+}
+// 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
+//   remote（缺省）  引擎在收 DOM 的服务那一头，消息经 WebSocket 走；数据请求由那边经 /rbi/data 转回来
+//   local           引擎在本进程里，消息直接递过去；数据请求直接调 answerData
+// 两种都给回 { send(消息), kill() }
+function channelRemote(onMessage) {
+  const ws = new WebSocket(COLLECT_URL, { headers: { authorization: 'Bearer ' + SECRET } });
+  const waiting = [];
+  ws.on('open', () => { for (const m of waiting.splice(0)) { try { ws.send(JSON.stringify(m)); } catch (e) {} } });
+  ws.on('message', (d) => { let m; try { m = JSON.parse(String(d)); } catch (e) { return; } onMessage(m); });
+  ws.on('error', () => onMessage({ type: 'error', code: 'COLLECTOR_UNREACHABLE' }));
+  ws.on('close', () => onMessage({ type: 'error', code: 'COLLECTOR_CLOSED' }));
+  return {
+    send: (m) => { if (ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify(m)); } catch (e) {} } else waiting.push(m); },
+    kill: () => { try { ws.terminate(); } catch (e) {} },
+  };
+}
+function channelLocal(onMessage) {
+  const ch = new CaptureChannel(engineHere(), async (jobId, page, call) => { const r = await answerData(jobId, call); return r && !r.deny ? r : null; }); // 不转的（deny）在这里就是空值：页面收到 403
+  ch.onmessage = onMessage;
+  return { send: (m) => { ch.message(m).catch(() => {}); }, kill: () => { ch.close().catch(() => {}); } };
+}
+function collect(job) {
+  return new Promise((resolve, reject) => {
+    const id = newId(12);
+    jobs.set(id, job);
+    let chan = null, timer = null, last = null, css = '', finished = false, checked = !job.precheck;
+    const finish = (err, extra) => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      jobs.delete(id);
+      try { chan.send({ type: 'release' }); } catch (e) {} // 放手：这一页关掉
+      setTimeout(() => { try { chan.kill(); } catch (e) {} }, 150);
+      if (err) reject(err); else resolve(Object.assign({}, last, extra || {}));
+    };
+    const sendActions = () => {
+      for (const a of job.actions) {
+        if (a.kind === 'key') { chan.send({ type: 'key', key: a.key, text: a.text }); chan.send({ type: 'key', key: a.key, action: 'up' }); }
+        else chan.send({ type: 'dom', kind: a.kind, path: a.path, id: a.path ? undefined : a.id, value: a.value, html: a.html }); // 有结构位置就用位置，引擎照它找元素
+      }
+      chan.send({ type: 'collect', id: 1, wait: 300 }); // 操作之后等页面静止再拍
+    };
+    const onMessage = (m) => {
+      if (!m || typeof m !== 'object' || finished) return;
+      if (m.type === 'session' || m.type === 'closed') return;
+      if (m.type === 'error') {
+        if (m.code === 'SESSION_RELEASED') return;
+        finish(new Fail(/LIMIT|BUSY/.test(String(m.code)) ? 503 : 502, String(m.code || 'engine error')));
+        return;
+      }
+      if (m.type === 'dom-snapshot') {
+        if (m.css) css = m.css; // 样式没变时引擎不重发，留最近一份
+        last = { path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType };
+        if (!job.actions.length && !job.settle) finish(null); // 没有操作要转：等页面静止后的第一张就是结果（要求多等一会儿的见下面 collect）
+        return;
+      }
+      if (m.type === 'sync-ready') {
+        if (!checked) { chan.send({ type: 'collect', id: 0, wait: 200 }); return; } // 访客手上是填好的页面：先拍一张他真实的，对一对骨架再重放
+        if (job.actions.length) sendActions();
+        else if (job.settle) chan.send({ type: 'collect', id: 1, wait: job.settle }); // 为抠样子重收的那一对：要求引擎多等一会儿页面静止
+        return;
+      }
+      if (m.type === 'collect-done') {
+        if (!checked) {
+          checked = true;
+          if (last && shapeLib.skelOfHtml(last.html) === job.precheck) { if (job.actions.length) sendActions(); return; } // 骨架一样：他点的地方在真实页面上是同一个元素
+          stats.precheck++; // 对不上：他的操作不重放，把真实页面给他（固定脚本收到 drop 就丢掉这些操作）
+          if (process.env.RBI_DEBUG === '1' && last) { const a = shapeLib.skelOfHtml(last.html), b = String(job.precheck || ''); let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; log('precheck mismatch: real ' + a.length + ' visitor ' + b.length + ' first-diff ' + i + ' | real: ' + a.slice(Math.max(0, i - 40), i + 90) + ' | visitor: ' + b.slice(Math.max(0, i - 40), i + 90)); } // 排查用：只有标签
+          return finish(null, { path: last ? last.path : job.page, drop: true });
+        }
+        if (!last) finish(new Fail(502, 'no snapshot')); else finish(null, { path: m.path || last.path, settled: m.settled });
+      }
+    };
+    chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage);
+    timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage } });
+  });
+}
+
+let running = 0;
+const queue = [];
+async function withSlot(fn) {
+  if (running >= MAX_PAR) { // 正在算的页面到上限了：排一小会儿队，队满或等太久就回“忙”，不无限等
+    if (queue.length >= MAX_QUEUE) { stats.busy++; throw new Fail(503, 'busy'); }
+    const got = await new Promise((resolve) => { const w = { resolve }; w.timer = setTimeout(() => { const i = queue.indexOf(w); if (i >= 0) queue.splice(i, 1); resolve(false); }, QUEUE_MAX_MS); queue.push(w); });
+    if (!got) { stats.busy++; throw new Fail(503, 'busy'); }
+  } else running++;
+  try { return await fn(); } finally { const next = queue.shift(); if (next) { clearTimeout(next.timer); next.resolve(true); } else running--; }
+}
+async function render(job) {
+  stats.renders++;
+  const t0 = Date.now();
+  job.rules = new Set();
+  if (process.env.RBI_DEBUG === '1') log('job', job.page, 'held=' + job.held, 'storage=' + Object.keys(job.storage).map((k) => k + ':' + String(job.storage[k]).length).join(','));
+  try {
+    const r = await withSlot(() => collect(job));
+    stats.renderOk++;
+    job.landed = String(r.path || job.page).split('#')[0]; // 落地的页面（操作之后可能不是要的那一页）
+    stats.renderMs += Date.now() - t0;
+    if (!job.held && manifest.learn) learnJob(job, r);
+    learnAssets(r);
+    if (process.env.RBI_DEBUG === '1') log('job done', job.page, '->', r.path, (Date.now() - t0) + 'ms');
+    return r;
+  } catch (e) { stats.renderFail++; throw e; }
+}
+// 侦察：记下这一页转发了哪些接口。页面自己跳到别处去了的（没登录打开根地址、点列表里的行进了详情），记在落地那一页名下
+function learnJob(job, r) {
+  const landed = shape(String(r.path || job.page).split(/[?#]/)[0]);
+  const page = manifest.pages[landed] || (manifest.pages[landed] = { n: 0, rules: {} });
+  if (!page.rules || typeof page.rules !== 'object') page.rules = {}; // 旧清单里的条目可能没有这一项
+  page.n++;
+  page.lastOk = Date.now();
+  for (const key of job.rules) bump(page.rules, key);
+  saveManifest();
+}
+// 页面、样式里引用到的资源（引擎把资源地址改写成 /m/…）记下来：只认属性值、srcset、样式里的 url( )，页面文字里长得像的不算
+function learnAssets(r) {
+  const html = String(r.html || ''), css = String(r.css || '');
+  const refs = new Set();
+  let m;
+  const start = /["'(]\s*(\/m\/[^"'()\s<>\\]+)/g; // 属性值的开头、样式里的 url(
+  while ((m = start.exec(html))) refs.add(m[1]);
+  while ((m = start.exec(css))) refs.add(m[1]);
+  const sets = /srcset="([^"]*)"/g; // 一格几个候选，逗号分开，每个是“地址 空格 倍数”
+  while ((m = sets.exec(html))) for (const cand of m[1].split(',')) { const one = cand.trim().split(/\s+/)[0]; if (/^\/m\//.test(one)) refs.add(one); }
+  let added = 0;
+  for (const ref of refs) {
+    const own = cssImports.ownPath(ref.replace(/&amp;/g, '&').split('#')[0], ORIGIN.origin); // 带源站编码的写法（/m/o/<编码>/<路径>）指回本站源站的，按 /m/<路径> 记
+    const a = own !== null ? '/m' + own.split('?')[0] : ref.replace(/&amp;/g, '&').split('?')[0];
+    if (/^\/m\/[^/\\]/.test(a) && !manifest.assets[a]) { manifest.assets[a] = { n: 0, at: Date.now() }; added++; }
+  }
+  if (added) saveManifest();
+}
+
+// ---------- 最近收过的页面 ----------
+// 同一个人（同一个账号）短时间内再要同一页（带同样的操作）：给已经收下的那一份，不再占浏览器；
+// 正在收的那一份同时有人来要，等同一份。清单里标了“人人相同”的页面（share）跨账号也给同一份。
+// 转过去的写请求成功一次，相关的全部作废。时限 RBI_PAGE_TTL_MS（缺省 5 秒：刷新页面拿到的仍是新数据）
+const pageCache = new Map(); // 键 → { at, promise, got, size }
+let pageCacheBytes = 0;
+const isShared = (sp) => { const sh = manifest.share[sp]; return sh === true || !!(sh && sh.on === true); };
+const perPersonOnly = (sp) => { const o = manifest.perPerson[sp]; return o === true || !!(o && o.on === true); }; // 操作员标了“按人收”的：有样子也不用
+function pageKey(session, full, list) {
+  const shared = !session || isShared(shape(full.split('?')[0])); // 没登录的人只有登录页，人人都一样
+  return (shared ? 's|' : 'u:' + String(session.owner) + '|') + full + (list.length ? '\u0000' + JSON.stringify(list) : '');
+}
+function cacheDrop(key) {
+  const e = pageCache.get(key);
+  if (!e) return;
+  pageCacheBytes -= e.size || 0;
+  pageCache.delete(key);
+}
+function cacheTrim() {
+  while (pageCache.size > PAGE_CACHE_MAX || pageCacheBytes > 64 * 1024 * 1024) {
+    const first = pageCache.keys().next().value;
+    if (first === undefined) break;
+    cacheDrop(first);
+  }
+}
+function cacheInvalidate(owner) {
+  for (const key of [...pageCache.keys()]) if (key.startsWith('s|') || key.startsWith('u:' + owner + '|')) cacheDrop(key);
+}
+function cachedPage(key, make) {
+  const hit = pageCache.get(key);
+  if (hit) {
+    if (!hit.got) { stats.cacheWait++; return hit.promise; } // 正在收：等同一份
+    if (Date.now() - hit.at < PAGE_TTL_MS) { stats.cacheHit++; pageCache.delete(key); pageCache.set(key, hit); return Promise.resolve(hit.got); } // 还新鲜
+    cacheDrop(key);
+  }
+  const entry = { at: 0, promise: null, got: null, size: 0 };
+  entry.promise = make().then((r) => {
+    const text = Buffer.from(JSON.stringify(r));
+    if (pageCache.get(key) === entry) { // 收的过程中有过写操作、这一份被作废了：不留下，只给这一次
+      entry.got = { r, text, gz: null };
+      entry.size = text.length;
+      entry.at = Date.now();
+      pageCacheBytes += entry.size;
+      cacheTrim();
+    }
+    return entry.got || { r, text, gz: null };
+  }, (e) => { cacheDrop(key); throw e; });
+  pageCache.set(key, entry);
+  return entry.promise;
+}
+const gzOf = (buf) => new Promise((resolve) => zlib.gzip(buf, { level: 6 }, (e, out) => resolve(e ? null : out)));
+
+// ---------- 访客能拿到的文档 ----------
+const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+// 根元素上的属性（引擎已经去掉事件属性；这里再只认“名字=值”的对，事件、class、style 另走）
+function attrText(s) {
+  let out = '';
+  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)="([^"]*)"/g;
+  let m;
+  while ((m = re.exec(String(s || '')))) if (!/^on/i.test(m[1]) && m[1] !== 'style' && m[1] !== 'class') out += ' ' + m[1] + '="' + m[2] + '"';
+  return out;
+}
+function stylesOf(css) {
+  return String(css || '').split('/*__xy_css_segment_v76__*/').map((s) => s.trim()).filter(Boolean).map((s) => '<style data-rbi="1">' + s.replace(/<\/style/gi, '<\\/style') + '</style>').join('\n');
+}
+function documentFor(r, mode, held) {
+  if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
+  return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
+    + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '')
+    + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
+    + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
+    + r.html + '</body></html>';
+}
+
+// 页面文字里出现的源站地址换成圆点（源站自己的业务数据里也会带着这个地址）。只换标签之间的文字，不碰属性值
+function scrubText(text) {
+  const host = ORIGIN.hostname;
+  if (!SCRUB_ORIGIN || typeof text !== 'string' || !host || text.indexOf(host) < 0) return text;
+  return text.split(/(<[^>]*>)/).map((part, i) => (i % 2 === 0 ? part.split(host).join('••••••••') : part)).join(''); // 偶数段是标签之间的文字
+}
+// ---------- 样式表正文 ----------
+// 引擎（收 DOM 的模式）对同源的样式表不下发正文，样式里只留一句 @import url(/m/<路径>)，正文由这里去源站取。取回的只当文字用：
+// 不是样式表的回答不要（没登录打开不存在的地址，源站会回一张页面），大小有上限，留 5 分钟。不带谁的凭证：样式表是站上公开的静态文件
+const SHEET_TTL_MS = 300000, SHEET_MAX = 2 * 1024 * 1024, SHEET_CACHE_MAX = 32 * 1024 * 1024;
+const sheetCache = new Map();
+let sheetBytes = 0;
+const sheetLoading = new Map(); // 同一张正在取：后来的一起等这一份
+async function sheetText(p) {
+  const hit = sheetCache.get(p);
+  if (hit && Date.now() - hit.at < SHEET_TTL_MS) { stats.sheets.hit++; return hit.text; }
+  if (sheetLoading.has(p)) return sheetLoading.get(p);
+  const job = (async () => {
+    stats.sheets.miss++;
+    const up = await upstream('GET', p, { timeoutMs: 10000, maxBytes: SHEET_MAX + 1, headers: { accept: 'text/css,*/*;q=0.1' } });
+    const ok = !!up && up.status === 200 && !p.includes('..') && up.body.length <= SHEET_MAX && !/^\s*</.test(up.body.toString('latin1')) && (/text\/css/i.test(up.headers['content-type']) || /\.css$/.test(p.split('?')[0]));
+    if (!ok) { stats.sheets.fail++; return null; }
+    const text = up.body.toString('utf8');
+    for (const [k, v] of sheetCache) { if (Date.now() - v.at >= SHEET_TTL_MS || sheetBytes + text.length > SHEET_CACHE_MAX) { sheetBytes -= v.text.length; sheetCache.delete(k); } }
+    sheetCache.set(p, { at: Date.now(), text });
+    sheetBytes += text.length;
+    stats.sheets.bytes += text.length;
+    return text;
+  })();
+  const done = job.finally(() => sheetLoading.delete(p));
+  sheetLoading.set(p, done);
+  return done;
+}
+// 收下来的一页：样式里指回本站源站的 @import 换成样式表正文（lib/cssimports.js）。取不到的那一句留着，净化会删掉——
+// 这一页就少这一张样式，别的不受影响。样式表正文里引用到的图片、字体记进清单，资源入口才给
+async function withSheets(r) {
+  const css = String(r.css || '');
+  if (css.indexOf('@import') < 0) return r;
+  const out = await cssImports.inline(css, sheetText, ORIGIN.origin);
+  if (out === css) return r;
+  learnAssets({ html: '', css: out });
+  return Object.assign({}, r, { css: out });
+}
+// 发给访客之前先净化（lib/clean.js，引擎仓库 docs/twelve-hours.md 第 6 条）：事件属性、javascript: 一类、外站资源、iframe 这些不留，
+// 文字转义写回；标签之间文字里的源站地址换成圆点（属性值不换）。按人收的整页、样子填好的页、抠样子用的记录都走这一个。
+// 解析不了的抛错：这一页不给
+function tidy(r, extra) {
+  const c = clean.page(r, { scrub: SCRUB_ORIGIN ? (t) => scrubText(t) : null });
+  clean.add(stats.clean, c.cleaned);
+  delete c.cleaned;
+  return Object.assign(c, { ok: true, path: r.path, held: !!r.held }, extra || {});
+}
+const notClean = (e) => (e && e.reason === 'clean' ? new Fail(502, 'page not clean') : e instanceof Fail ? e : new Fail(502, 'page not clean'));
+clean.setOrigin(ORIGIN.origin); // 源站页里写成带源站主机名的绝对地址（源站自己的），发出去时改成只有路径的写法；别的主机名不留
+// 收下来的一页 → 给访客拼文档用的那一份数据（已经净化过）
+async function toPage(r, full) {
+  const landed = shape(String(r.path || full).split(/[?#]/)[0]);
+  try { return tidy(await withSheets(r), { path: r.path || full, held: SITE.held.includes(landed) }); }
+  catch (e) { throw notClean(e); }
+}
+// 按人收页（现在的做法）。rec.job 交回这一次的任务；pre = 访客手上那份填好的页面的骨架（有点击要重放时先对一对）
+async function collectPage(session, full, anonymous, held, list, rec, pre) {
+  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || anonymous, page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
+  if (session && roles) job.record = new Map(); // 转发过的答复留给抠样子用（第一个来的人的那一页就是其中一份；只留在内存里）
+  if (pre && list.length) job.precheck = pre;
+  if (rec) rec.job = job;
+  const r = await render(job);
+  if (session && session.skel) session.skel.delete(full); // 他现在看的是真实页面
+  const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {});
+  job.page = page;
+  if (job.record && roles) { try { roles.notePage(session, job); if (list.length && !job.wrote && !perPersonOnly(shape(String(job.landed || '').split(/[?#]/)[0]))) roles.noteAction(session, job); } catch (e) { log('note for shapes failed:', String(e && e.message || e).slice(0, 120)); } } // 给样子用的收尾出错，不挡访客。操作之后落地的那一页：没带写操作才另找时间重走一遍来抠
+  return page;
+}
+// 记下他现在看的是哪一种页面：是填好的，就记下它的骨架，等他点的时候先对一对
+function noteDoc(session, full, r) {
+  if (!session || !session.skel || !r) return;
+  if (!r.filled) { session.skel.delete(full); return; }
+  if (session.skel.size > 8) session.skel.delete(session.skel.keys().next().value);
+  if (!r.skel) r.skel = shapeLib.skelOfHtml(r.html);
+  session.skel.set(full, r.skel);
+}
+// 访客要某一页（可带一串操作）。session 为空 = 还没登录的人（只有登录页）
+//   没有点击、输入要重放的，走角色样子：样子已经有了就填，不去收页（见 lib/roles.js）
+//   带着点击、输入要重放的：这个操作已经核实过“只是去另一页”（见 lib/roles.js 的 whereTo）、他手上那一页的骨架也对得上，
+//   就直接去那一页——同样走样子、用他自己的凭证填，不再为他开浏览器。其余的照旧按人重放
+async function pageFor(session, wanted, actions, pre) {
+  const p = safePath(wanted);
+  if (!p) throw new Fail(404, 'no such page');
+  const full = p.split('#')[0];
+  const sp = shape(full.split('?')[0]);
+  const held = SITE.held.includes(sp); // 空壳页面：不收操作，页面自己的数据接口一个都不转
+  if (!pageAllowed(session, full.split('?')[0])) throw new Fail(404, 'not offered');
+  const anonymous = !session;
+  if (anonymous && sp !== SITE.loginPath) throw new Fail(401, 'login required');
+  const list = held ? [] : actions || [];
+  const go = list.length && session && roles && pre ? roles.whereTo(session, full, list, pre) : null; // 只是去另一页的操作（核实过的）：不为他重放
+  if (go) return pageFor(session, go, [], null);
+  const key = pageKey(session, full, list);
+  const perPerson = (rec) => cachedPage(key, () => collectPage(session, full, anonymous, held, list, rec, pre));
+  if (anonymous || list.length || !roles || isShared(sp) || perPersonOnly(sp)) return perPerson(); // 操作员标了“人人相同”的照旧；标了“按人收”的不用样子
+  const direct = async () => { const r = await collectPage(session, full, anonymous, held, [], null, pre); return { r, text: Buffer.from(JSON.stringify(r)), gz: null }; }; // 不进缓存直接收：正在填的那一份占着缓存里的位置
+  const polish = async (r) => { try { return tidy(await withSheets(r), { filled: true }); } catch (e) { throw notClean(e); } }; // 填好的页发出去之前同样净化一遍（样子是从盘上读回来的，不假设它干净）
+  return roles.page(session, full, held, { perPerson, direct, filled: (make) => cachedPage(key, async () => polish(await make())) });
+}
+
+// ---------- 登录后按角色留样子 ----------
+// 为抠样子再收一页：用这个人（或模板账号）自己的凭证，不进按人的缓存。每次收页都是引擎里新的浏览器上下文，收完即关
+// perturb = 这一遍换了数据收（只有一个账号、要第二份来对照时用，见 lib/perturb.js）：交给页面的答复、预置的本地存储里“这是谁”都换成假的
+// opts.settle = 要求引擎多等一会儿页面静止（毫秒）：一边没画完、重收一对时用，两次都一样等
+const IDENT_NAME = /display|nick|name/i, IDENT_USER = /user|login|account|email/i;
+async function collectRecorded(actor, full, actions, perturb, opts) {
+  const record = new Map();
+  const user = actor.user || {}, fake = fakeToken(), role = String(user.role || ''), seeded = SITE.storage({ fake, user });
+  const job = { sid: 'shape', session: null, token: actor.token, owner: actor.owner || '', role, held: SITE.held.includes(shape(String(full).split('?')[0])), replay: true, page: full, path: full, pagePath: full, actions: actions || [], storage: seeded, record, denied: 0,
+    settle: opts && Number(opts.settle) > 0 ? Math.min(8000, Math.round(Number(opts.settle))) : 0 };
+  let login;
+  if (perturb) {
+    const p = perturbLib.create();
+    p.keep = role; // 角色不换：换了就是另一个角色的页面
+    p.avoid = PAGE_TZ_MIN;
+    job.perturb = p;
+    let name = '', username = '';
+    job.storage = {};
+    for (const [k, v] of Object.entries(seeded)) {
+      const text = typeof v === 'string' && v !== fake && v !== role;
+      job.storage[k] = !text ? v : IDENT_NAME.test(k) ? (name = name || p.mark()) : IDENT_USER.test(k) ? (username = username || p.mark()) : v;
+    }
+    login = { display_name: name, username, role }; // 这一份里登录结果的假值，对照时用
+  }
+  const r = await render(job);
+  const page = await toPage(r, full);
+  return { landed: String(r.path || full).split('#')[0], page, record: [...record.values()], login, perturbed: !!perturb, denied: job.denied || 0 };
+}
+// 填样子时取数据：用这个访客自己的凭证，只读取；只取清单里允许的（空壳页面只取外壳要用的）。头的限制与转发数据时相同，不带访客的 Cookie
+async function fetchJson(session, url, held) {
+  if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//')) return null;
+  const u = new URL(url, 'http://x');
+  const rule = 'GET ' + shape(u.pathname);
+  if (held && !SITE.shellRules.includes(rule)) return null;
+  if (!manifest.learn && !manifest.rules[rule]) return null;
+  if (manifest.learn) { bump(manifest.rules, rule); saveManifest(); }
+  const up = await upstream('GET', u.pathname + u.search, { headers: { accept: 'application/json, */*', authorization: 'Bearer ' + session.token } });
+  if (!up || up.status !== 200) return null;
+  try { const j = JSON.parse(up.body.toString('utf8')); return j && typeof j === 'object' ? j : null; } catch (e) { return null; }
+}
+// 模板账号：由边缘进程的环境变量提供，一对角色一组 {"<角色>": [{"username": "…", "password": "…"}, {…}]}。
+// 不写进仓库、清单、日志、样子文件或文档；也不拿访客刚提交的密码来当模板
+function templateAccounts() {
+  const raw = String(process.env.RBI_TEMPLATE_ACCOUNTS || '').trim();
+  if (!raw) return null;
+  const j = JSON.parse(raw);
+  const out = {};
+  for (const [role, list] of Object.entries(j && typeof j === 'object' ? j : {})) {
+    if (typeof role !== 'string' || !Array.isArray(list)) continue;
+    const ok = list.slice(0, 2).filter((a) => a && typeof a.username === 'string' && a.username && typeof a.password === 'string' && a.password);
+    if (ok.length) out[role] = ok.map((a) => ({ username: a.username, password: a.password }));
+  }
+  return Object.keys(out).length ? out : null;
+}
+// 边缘自己替模板账号向源站换一次该角色的凭证。换到的角色要和配置的这一组一致，不然这一组不用
+async function templateLogin(role, acct) {
+  const r = SITE.loginRequest(String(acct.username || ''), String(acct.password || ''));
+  const up = await upstream(r.method, r.path, { headers: r.headers, body: r.body });
+  if (!up) return null;
+  let json = null;
+  try { json = JSON.parse(up.body.toString('utf8')); } catch (e) { json = null; }
+  const got = SITE.loginResult(up.status, json);
+  if (!got.token || String(got.user.role || '') !== String(role)) return null;
+  return { token: got.token, user: got.user, owner: 'template' };
+}
+// 源站外壳很短，里面的脚本、样式文件名带内容哈希。文件名变了 = 源站换了版本
+async function shellFingerprint() {
+  const up = await upstream('GET', SHELL_PATH, { headers: { accept: 'text/html' }, timeoutMs: 10000, maxBytes: 1024 * 1024 });
+  if (!up || up.status !== 200) return '';
+  const text = up.body.toString('utf8');
+  const names = [];
+  const re = /<(script|link)\b[^>]*>\s*/gi;
+  let m;
+  while ((m = re.exec(text)) && names.length < 200) {
+    const tag = m[0];
+    const v = /\bsrc\s*=\s*["']([^"'?#]+)/i.exec(tag) || /\bhref\s*=\s*["']([^"'?#]+)/i.exec(tag);
+    if (v && (m[1].toLowerCase() === 'script' || /stylesheet/i.test(tag))) names.push(m[1].toLowerCase() + ':' + v[1]);
+  }
+  return crypto.createHash('sha256').update(names.length ? names.sort().join('\n') : text).digest('hex');
+}
+let shapeSaveT = null;
+const saveShapes = () => {
+  if (!roles || shapeSaveT) return;
+  shapeSaveT = setTimeout(() => {
+    shapeSaveT = null;
+    try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(SHAPE_FILE + '.tmp', JSON.stringify(roles.dump())); fs.renameSync(SHAPE_FILE + '.tmp', SHAPE_FILE); } catch (e) { log('shapes not saved:', e.message); }
+  }, 2000);
+};
+// 排查用（state 目录里放一个名叫 profile 的文件才开）：把抠样子的那一遍放在性能剖析器里再跑一遍，
+// 只记哪些函数用了多少毫秒（函数名、文件名、行号）。不开的时候什么都不做
+const PROFILE_FLAG = path.join(STATE, 'profile');
+function profileWhat(what, sp) {
+  if (!fs.existsSync(PROFILE_FLAG)) return;
+  const inspector = require('node:inspector'), session = new inspector.Session();
+  const post = (m) => new Promise((res, rej) => session.post(m, null, (e, r) => (e ? rej(e) : res(r))));
+  session.connect();
+  post('Profiler.enable').then(() => post('Profiler.start')).then(() => { try { what(); } catch (e) { /* 只是量时间 */ } return post('Profiler.stop'); })
+    .then(({ profile }) => {
+      const byId = new Map(profile.nodes.map((n) => [n.id, n])), self = new Map();
+      let total = 0;
+      profile.samples.forEach((id, i) => { const ms = profile.timeDeltas[i] || 0; total += ms; const f = byId.get(id).callFrame, k = (f.functionName || '(anonymous)') + ' ' + String(f.url || '').split('/').pop() + ':' + (f.lineNumber + 1); self.set(k, (self.get(k) || 0) + ms); });
+      log('profile ' + String(sp).slice(0, 40) + ': total ' + Math.round(total) + 'ms');
+      for (const [k, ms] of [...self.entries()].sort((x, y) => y[1] - x[1]).slice(0, 14)) log('profile ' + String(sp).slice(0, 40) + ': ' + k + ' ' + ms + 'ms');
+    }, (e) => log('profile failed:', String((e && e.message) || e).slice(0, 80)));
+}
+let roles = null;
+if (SHAPES) {
+  roles = createRoleShapes({
+    SITE, shape, retryMs: SHAPE_RETRY_MS, log, tzMin: PAGE_TZ_MIN,
+    star: isStar,
+    scrub: (t) => scrubText(t),
+    collect: (actor, full, actions, perturb, opts) => collectRecorded(actor, full, actions, perturb, opts),
+    debug: process.env.RBI_DEBUG === '1',
+    fetch: (actor, url, held) => fetchJson(actor, url, held),
+    loginJson: (actor) => ({ display_name: String((actor.user && actor.user.display_name) || ''), username: String((actor.user && actor.user.username) || ''), role: String((actor.user && actor.user.role) || '') }),
+    pagesFor: () => [...new Set([SITE.homePath, ...SITE.held])], // 预收的起点：登录后落地的那一页、空壳页面。别的页从这些页上的链接走过去
+    offered: (sp) => manifest.learn || !!manifest.pages[sp], // 清单里有的页才走得过去（同访客）
+    starPages: () => Object.keys(manifest.pages).filter((x) => x.includes('*')),
+    templateLogin,
+    changed: saveShapes,
+    profile: (run, sp) => profileWhat(run, sp),
+  });
+  try { roles.setTemplates(templateAccounts()); } catch (e) { console.error('RBI_TEMPLATE_ACCOUNTS is not valid JSON'); process.exit(2); }
+}
+
+// 登录页谁都一样：收一次，之后的人都给这一份
+let loginCache = { at: 0, buf: null, gz: null, loading: null };
+function loginDocument() {
+  if (loginCache.buf && Date.now() - loginCache.at < 5 * 60000) return Promise.resolve(loginCache);
+  if (!loginCache.loading) { // 过期了重新收一次；同时来的人都等这一次。收不成（后面的服务没起来）就还给旧的那份
+    loginCache.loading = pageFor(null, SITE.loginPath, []).then((got) => {
+      loginCache = { at: Date.now(), buf: Buffer.from(documentFor(got.r, 'login', false), 'utf8'), gz: null, loading: null };
+      return loginCache;
+    }, (e) => { loginCache.loading = null; if (loginCache.buf) return loginCache; throw e; });
+  }
+  return loginCache.loading;
+}
+
+// 操作的形态：只认点按、输入、选择、回车一类的按键这几种，值限长。元素用“结构位置”指（从 body 往下数子元素的序号，固定脚本算的）；没有位置时退回元素编号。
+// 可编辑富文本那一类（往页面里塞一段 HTML）不认：访客不该能往后面那一页里放任意内容
+const KINDS = new Set(['click', 'input', 'change']);
+const KEYS = new Set(['Enter', 'Escape', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Backspace', 'Delete']);
+function cleanActions(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const a of list.slice(0, 40)) {
+    if (!a || typeof a !== 'object') continue;
+    if (a.kind === 'key') { if (KEYS.has(a.key)) out.push({ kind: 'key', key: a.key, text: a.key === 'Enter' ? '\r' : undefined }); continue; }
+    if (!KINDS.has(a.kind)) continue;
+    const one = { kind: a.kind };
+    if (typeof a.path === 'string' && /^\d{1,6}(\/\d{1,6}){0,60}$/.test(a.path)) one.path = a.path;
+    else if (Number.isInteger(a.id) && a.id >= 0 && a.id <= 1e9) one.id = a.id;
+    else continue;
+    if (a.kind !== 'click') one.value = typeof a.value === 'string' ? a.value.slice(0, 65536) : '';
+    out.push(one);
+  }
+  return out;
+}
+
+// ---------- 页面里的一个数据请求：收 DOM 的服务经 /rbi/data 转来的，或者引擎开在本进程里时直接调的 ----------
+// 拿这个人的真凭证去源站取。回 { status, headers, body }；不转的回 { deny: true, why }，任务不在了回空值
+async function answerData(jobId, call) {
+  const job = jobs.get(String(jobId || ''));
+  if (!job) return null;
+  let u;
+  try { u = new URL(String(call && call.url)); } catch (e) { return { deny: true, status: 403 }; }
+  const method = String(call.method || 'GET').toUpperCase();
+  const key = method + ' ' + shape(u.pathname);
+  stats.calls++;
+  counters[key] = (counters[key] || 0) + 1;
+  let why = null;
+  if (u.origin !== ORIGIN.origin) why = 'other origin';
+  else if (job.held && !SITE.shellRules.includes(key)) why = 'held page';
+  else if (job.replay && !/^(GET|HEAD|OPTIONS)$/.test(method)) why = 'replay'; // 给样子重走一遍操作时只读：不替访客再做一次写操作
+  else if (!manifest.learn && !manifest.rules[key]) why = 'not in the manifest';
+  if (why) { stats.denied++; if (job.denied !== undefined) job.denied++; return { deny: true, status: 403, why }; }
+  const ch = (call && call.headers) || {};
+  const headers = { accept: typeof ch.accept === 'string' ? ch.accept.slice(0, 200) : '*/*' };
+  if (typeof ch['content-type'] === 'string') headers['content-type'] = ch['content-type'].slice(0, 120);
+  for (const [k, v] of Object.entries(ch)) if (/^x-/i.test(k) && !/^x-xy-/i.test(k) && typeof v === 'string') headers[k.slice(0, 60)] = v.slice(0, 500);
+  if (job.token) headers.authorization = 'Bearer ' + job.token; // 真凭证只在这里加上；页面带来的凭证、Cookie 一概不带
+  const up = await upstream(method, u.pathname + u.search, { headers, body: call.body == null ? undefined : String(call.body).slice(0, 1024 * 1024) });
+  if (!up) return { deny: true, status: 502, why: 'origin did not answer' };
+  let out = up.body;
+  if (job.perturb && /^(GET|HEAD)$/.test(method) && up.status === 200 && !/^(?:image|font|audio|video|model)\//i.test(String(up.headers['content-type'] || ''))) out = job.perturb.body(out); // 换了数据收的那一遍：交给页面的答复换成假数据，源站那边不变
+  if (process.env.RBI_DEBUG === '1') { let shapeKeys = ''; try { shapeKeys = up.headers['content-type'].includes('json') ? Object.keys(JSON.parse(up.body.toString('utf8'))).join(',').slice(0, 80) : ''; } catch (e) { shapeKeys = 'non-json'; } log('call', key, up.status, up.body.length, shapeKeys); }
+  if (manifest.learn && !job.held) { // 侦察：记下转过的接口
+    bump(manifest.rules, key, { lastStatus: up.status });
+    if (job.rules) job.rules.add(key);
+    saveManifest();
+  }
+  if (job.record && /^(GET|HEAD)$/.test(method) && up.status === 200) { // 这一次转发过的接口和答复正文，留给抠样子用。只留在内存里，用完即丢，不写进清单
+    const k = u.pathname + u.search;
+    if (job.record.has(k)) { const r = job.record.get(k); if (r.more.length < 2 && r.body.length <= 262144 && !r.more.some((b) => b.equals(out))) r.more.push(r.body); r.body = out; } // 同一个地址又取了一次：按最后一次算，前面几次的也留着对照（页面上的字可能是照早的那一次画的）
+    else if (job.record.size < 300) job.record.set(k, { url: k, body: out, more: [] });
+  }
+  if (!/^(GET|HEAD|OPTIONS)$/.test(method) && up.status < 400) { stats.writes++; job.wrote = true; cacheInvalidate(job.owner || ''); } // 写成功了：收下的页面不再作数；带写操作的那一次不重走
+  return { status: up.status, headers: up.headers, body: out };
+}
+// 收 DOM 的服务转来的那一份：正文按 base64 传
+async function onData(req, res, body) {
+  if (req.headers['x-collect-secret'] !== SECRET) return sendJson(res, 403, { deny: true });
+  const r = await answerData(body && body.job, body && body.call);
+  if (!r) return sendJson(res, 410, { deny: true });
+  if (r.deny) return sendJson(res, r.status || 403, { deny: true, why: r.why });
+  sendJson(res, 200, { status: r.status, headers: r.headers, body: r.body.toString('base64'), b64: true });
+}
+
+// ---------- 登录：替访客向源站换令牌 ----------
+const rate = new Map();
+function tooFast(name, key, limit, windowMs) {
+  const now = Date.now();
+  let r = rate.get(name + key);
+  if (!r) { r = []; rate.set(name + key, r); }
+  while (r.length && now - r[0] > windowMs) r.shift();
+  if (r.length >= limit) return true;
+  r.push(now);
+  if (rate.size > 10000) rate.clear();
+  return false;
+}
+async function onEnter(req, res, body) {
+  if (tooFast('enter', String(req.socket.remoteAddress), 600, 60000)) return sendJson(res, 429, { ok: false, msg: '' }); // 只是防误洪；错几次被限流是源站的事，照源站的结果回
+  const username = typeof body.username === 'string' ? body.username.slice(0, 256) : '';
+  const password = typeof body.password === 'string' ? body.password.slice(0, 1024) : '';
+  if (!username || !password) return sendJson(res, 200, { ok: false, status: 400, msg: '' });
+  const r = SITE.loginRequest(username, password);
+  stats.enter++;
+  const up = await upstream(r.method, r.path, { headers: r.headers, body: r.body });
+  if (!up) return sendJson(res, 502, { ok: false, msg: '' });
+  let json = null;
+  try { json = JSON.parse(up.body.toString('utf8')); } catch (e) { json = null; }
+  const got = SITE.loginResult(up.status, json);
+  if (got.token) {
+    if (sessions.size >= MAX_SESSIONS) { let oldest = null; for (const s of sessions.values()) if (!oldest || s.at < oldest.at) oldest = s; if (oldest) sessions.delete(oldest.sid); }
+    const sid = newId(24);
+    sessions.set(sid, { sid, token: got.token, fake: fakeToken(), user: got.user, owner: String(got.user.username || ''), at: Date.now(), skel: new Map() });
+    res.setHeader('set-cookie', 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000));
+    return sendJson(res, 200, { ok: true, to: SITE.homePath, user: { display_name: got.user.display_name, role: got.user.role } }); // 令牌不出边缘
+  }
+  stats.enterFail++;
+  sendJson(res, up.status === 429 ? 429 : 200, { ok: false, status: up.status, msg: String(got.msg || '').slice(0, 200) });
+}
+
+// ---------- 静态资源：样式、图片、字体、媒体。源站脚本文件永远不给（扩展名不在名单上；名单上还得是收过的页面、样式里引用到的）----------
+const ASSET_EXT = new Set(['.css', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.avif', '.woff', '.woff2', '.ttf', '.otf', '.eot', '.mp3', '.mp4', '.webm', '.ogg', '.wav']);
+const assetCache = new Map();
+let assetBytes = 0;
+function sendBytes(res, status, headers, body, head) {
+  res.writeHead(status, headers);
+  res.end(head ? undefined : body);
+}
+async function asset(req, res, pathname) {
+  stats.assets++;
+  let p = pathname;
+  if (p.startsWith('/m/o/')) { // 带源站编码的写法：指回本站源站的按 /m/<路径> 给；别的源站的资源不代理
+    const own = cssImports.ownPath(p, ORIGIN.origin);
+    if (own === null) return sendBytes(res, 404, {}, Buffer.alloc(0), req.method === 'HEAD');
+    p = '/m' + own;
+  }
+  if (p.startsWith('/m/')) p = p.slice(2); // /m/<源站路径>：引擎把资源地址改写成的样子
+  const ext = path.posix.extname(p).toLowerCase();
+  if (!p.startsWith('/') || p.includes('..') || !ASSET_EXT.has(ext)) return sendBytes(res, 404, { 'content-type': 'text/plain' }, Buffer.from('not found'), req.method === 'HEAD');
+  if (!manifest.assets['/m' + p]) { stats.assetDenied++; return sendBytes(res, 404, { 'content-type': 'text/plain' }, Buffer.from('not found'), req.method === 'HEAD'); } // 只给收过的页面、样式里引用到的（页面发下去之前就记下了，所以第一次要也在清单里）；源站脚本文件永远到不了这里
+  const hit = assetCache.get(p);
+  if (hit && Date.now() - hit.at < 300000) return sendBuffer(res, req, 200, hit.body, hit.headers, hit.text ? once(hit) : null); // 文字类的资源压着发，压好的跟着缓存走
+  const up = await upstream('GET', p, { timeoutMs: 10000, maxBytes: 8 * 1024 * 1024 });
+  const ct = up ? up.headers['content-type'] : '';
+  if (!up || up.status !== 200 || !( /^(image\/|font\/|audio\/|video\/|text\/css|application\/(font-woff2?|x-font|vnd\.ms-fontobject)|model\/)/.test(ct))) return sendBytes(res, 404, { 'content-type': 'text/plain' }, Buffer.from('not found'), req.method === 'HEAD');
+  // 资源直接当文档打开时也不许跑脚本（SVG 一类里面可以带脚本）
+  const headers = { 'content-type': ct, 'cache-control': 'public, max-age=300', 'x-content-type-options': 'nosniff', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'", 'access-control-allow-origin': '*', vary: 'Accept-Encoding' }; // 长度由发的时候写
+  if (up.body.length <= 1024 * 1024 && assetBytes + up.body.length <= 64 * 1024 * 1024) {
+    for (const [k, v] of assetCache) { if (Date.now() - v.at >= 300000 || assetBytes + up.body.length > 64 * 1024 * 1024) { assetBytes -= v.body.length; assetCache.delete(k); } }
+    assetCache.set(p, { at: Date.now(), headers, body: up.body, text: /^(?:text\/|image\/svg\+xml)/.test(ct), gz: null });
+    assetBytes += up.body.length;
+  }
+  stats.assetBytes += up.body.length;
+  return sendBuffer(res, req, 200, up.body, headers, /^(?:text\/|image\/svg\+xml)/.test(ct) ? gzOf : null);
+}
+
+// ---------- 应答 ----------
+// 大的回答（页面）访客的浏览器收得下 gzip 就压着发。gz 是“压一次”的函数：收下的页面跟着缓存走，之后的人直接给压好的那份
+function sendBuffer(res, req, status, body, headers, gz) {
+  const head = req.method === 'HEAD';
+  if (gz && body.length >= 2048 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
+    gz(body).then((out) => {
+      if (res.headersSent) return;
+      if (out && out.length < body.length) { res.writeHead(status, { ...headers, 'content-encoding': 'gzip', vary: 'Accept-Encoding', 'content-length': out.length }); res.end(head ? undefined : out); return; }
+      res.writeHead(status, { ...headers, 'content-length': body.length }); res.end(head ? undefined : body);
+    }, () => { if (!res.headersSent) { res.writeHead(status, { ...headers, 'content-length': body.length }); res.end(head ? undefined : body); } });
+    return;
+  }
+  res.writeHead(status, { ...headers, 'content-length': body.length });
+  res.end(head ? undefined : body);
+}
+const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+function sendJson(res, status, obj) {
+  const body = Buffer.from(JSON.stringify(obj));
+  res.writeHead(status, { ...JSON_HEADERS, 'content-length': body.length });
+  res.end(body);
+}
+const CSP = ["default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "font-src 'self' data:", "connect-src 'self'", "media-src 'self'", "object-src 'none'", "frame-src 'none'", "frame-ancestors 'self'", "base-uri 'self'", "form-action 'self'"].join('; ');
+const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': CSP, 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'x-frame-options': 'SAMEORIGIN' };
+function sendHtml(res, req, doc, landed, gz) {
+  return sendBuffer(res, req, 200, doc, { ...HTML_HEADERS, ...(landed ? { 'x-rbi-page': landed } : {}) }, gz || null);
+}
+// 压一次、留着用的函数。缺省压进 holder.gz；要分开放（同一份页面既是接口回答又是文档）就指明字段
+const onceOn = (holder, field) => { const f = (body) => holder[field] || (holder[field] = gzOf(body).then((out) => out, () => { holder[field] = null; return null; })); return f; }; // 没压出来就下次再试
+const once = (holder) => onceOn(holder, 'gz');
+function readJson(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Fail(413, 'too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch (e) { reject(new Fail(400, 'bad json')); } });
+    req.on('error', reject);
+  });
+}
+// 固定脚本：启动时读一次；文件改了（换版本）下一次请求就读新的，不用重启（重启会丢掉所有人的登录）。
+// 文档里写的是按内容编号的地址（/rbi-<编号>.js，编号是内容的摘要）：这一份内容不会再变，浏览器第一次拿了就一直留着，
+// 整页打开不用每次回来核对一遍（原来每次一个来回）。脚本一变编号就变，文档每次都是新出的（no-store），不会配着旧脚本。
+// 不带编号的老地址 /rbi.js 照旧：带校验标记，浏览器带着标记来，没变就回 304
+let script = { mtime: -1, text: fs.readFileSync(SCRIPT_FILE, 'utf8'), etag: '', ver: '', gz: null };
+let scriptServed = ''; // 发出去过的编号。脚本文件在磁盘上换了（不重启）：编号一变，拼好的旧文档都作废
+// （它们写的是旧编号，浏览器手里可能还留着旧脚本）
+const scriptNow = () => {
+  try {
+    const mtime = fs.statSync(SCRIPT_FILE).mtimeMs;
+    if (mtime !== script.mtime) script = { mtime, text: fs.readFileSync(SCRIPT_FILE, 'utf8'), etag: '', ver: '', gz: null };
+  } catch (e) {}
+  if (!script.etag) script.etag = '"' + crypto.createHash('sha256').update(script.text).digest('hex').slice(0, 32) + '"';
+  if (!script.ver) script.ver = script.etag.slice(1, 13);
+  if (scriptServed && scriptServed !== script.ver) { pageCache.clear(); pageCacheBytes = 0; loginCache = { at: 0, buf: null, gz: null, loading: null }; }
+  scriptServed = script.ver;
+  return script;
+};
+const scriptSrc = () => '/rbi-' + scriptNow().ver + '.js';
+
+let testSeq = 0;
+const server = http.createServer(async (req, res) => {
+  try {
+    const u = new URL(req.url, 'http://x');
+    const p = u.pathname;
+    if (req.method === 'POST' && p === '/rbi/data') return await onData(req, res, await readJson(req, 4 * 1024 * 1024));
+    if (p.startsWith('/rbi/admin/')) {
+      if (req.headers['x-collect-secret'] !== SECRET) return sendJson(res, 403, { ok: false });
+      if (p === '/rbi/admin/state' && req.method === 'GET') return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, shapes: roles ? roles.state() : null });
+      if (p === '/rbi/admin/learn' && req.method === 'POST') {
+        const b = await readJson(req, 4096);
+        manifest.learn = b.on === true;
+        if (!manifest.learn) manifest.learnedAt = new Date().toISOString();
+        saveManifest();
+        log(manifest.learn ? 'LEARNING MODE on' : 'learning mode off: only the manifest is offered');
+        return sendJson(res, 200, { ok: true, learn: manifest.learn });
+      }
+      if (p === '/rbi/admin/shell-check' && req.method === 'POST') {
+        if (!roles) return sendJson(res, 404, { ok: false });
+        roles.setShell(await shellFingerprint()); // 源站外壳的资源文件名变了：所有角色的样子作废，配了模板账号的按角色重收
+        return sendJson(res, 200, { ok: true });
+      }
+      if (p === '/rbi/admin/share' && req.method === 'POST') {
+        const b = await readJson(req, 4096);
+        const sp = shape(String(b.page || ''));
+        if (!/^\/[^/]/.test(sp) || sp.length > 200) return sendJson(res, 400, { ok: false });
+        if (b.on === true) manifest.share[sp] = { on: true, at: new Date().toISOString() };
+        else delete manifest.share[sp];
+        pageCache.clear(); pageCacheBytes = 0;
+        saveManifest();
+        log('share ' + (b.on === true ? 'on ' : 'off ') + sp);
+        return sendJson(res, 200, { ok: true, share: manifest.share });
+      }
+      if (p === '/rbi/admin/per-person' && req.method === 'POST') { // 这一页按人收：有样子也不用，也不再去收样子。取消以后照旧用样子
+        const b = await readJson(req, 4096);
+        const sp = shape(String(b.page || ''));
+        if (!/^\/[^/]/.test(sp) || sp.length > 200) return sendJson(res, 400, { ok: false });
+        if (b.on === true) manifest.perPerson[sp] = { on: true, at: new Date().toISOString() };
+        else delete manifest.perPerson[sp];
+        pageCache.clear(); pageCacheBytes = 0;
+        saveManifest();
+        log('per-person ' + (b.on === true ? 'on ' : 'off ') + sp);
+        return sendJson(res, 200, { ok: true, perPerson: manifest.perPerson });
+      }
+      if (p === '/rbi/admin/forget' && req.method === 'POST') {
+        const share = manifest.share, perPerson = manifest.perPerson;
+        manifest = { learn: true, learnedAt: null, pages: {}, rules: {}, assets: {}, share, perPerson };
+        loginCache = { at: 0, buf: null, gz: null, loading: null }; // 登录页引用的样式也在清单里：清单清了，缓存的登录页一起作废，下一回重新收
+        if (roles) roles.dropAll('forget'); // 样子是照着清单收的，一起清
+        saveManifest();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (p === '/rbi/admin/test-sessions' && req.method === 'POST') {
+        if (!TEST_SESSIONS) return sendJson(res, 404, { ok: false }); // 正式对外时没有这个入口
+        const b = await readJson(req, 8192);
+        if (b.drop === true) { let n = 0; for (const [k, s] of sessions) if (s.test) { sessions.delete(k); n++; } return sendJson(res, 200, { ok: true, dropped: n }); }
+        const base = (typeof b.sid === 'string' ? sessions.get(b.sid) : null) || [...sessions.values()].find((s) => !s.test);
+        const count = Math.min(500, Math.max(1, Number(b.count) || 1));
+        if (!base || !base.token) return sendJson(res, 409, { ok: false, msg: 'no session to copy' });
+        const out = [];
+        for (let i = 0; i < count; i++) { const sid = newId(24); sessions.set(sid, { sid, token: base.token, fake: fakeToken(), user: base.user, owner: 'test-' + (++testSeq), test: true, at: Date.now(), skel: new Map() }); out.push(sid); } // 各算各的账号（页面缓存互不相通），凭证是同一个的
+        return sendJson(res, 200, { ok: true, sids: out });
+      }
+      if (p === '/rbi/admin/test-click' && req.method === 'POST') {
+        // 排查用：拿一串操作去只读地重放一遍（换了数据的那种收法，见 collectRecorded；写请求一律不转）。只回结构：
+        // 落在哪一页（形态）、落地页的骨架、取了哪些接口、几个写请求被拒、毫秒。骨架只有标签，没有文字
+        if (!TEST_SESSIONS) return sendJson(res, 404, { ok: false }); // 正式对外时没有这个入口
+        const b = await readJson(req, 256 * 1024);
+        const s = typeof b.sid === 'string' ? sessions.get(b.sid) : null, base = safePath(String(b.base || '')), list = cleanActions(b.actions);
+        if (!s || !s.token || !s.test || !base || !list.length) return sendJson(res, 400, { ok: false });
+        if (!pageAllowed(s, base.split('?')[0])) return sendJson(res, 404, { ok: false, msg: 'not offered' });
+        const t0 = Date.now();
+        const got = await collectRecorded(s, base, list, b.real !== true, {}); // real：用真实数据重放（仍然只读）——真点一个按钮之前，先用它确认这个按钮不发写请求
+        const apis = [];
+        for (const c of got.record) { const k = 'GET ' + shape(new URL(c.url, 'http://x').pathname).slice(0, 80); if (!apis.includes(k) && apis.length < 40) apis.push(k); }
+        return sendJson(res, 200, { ok: true, real: b.real === true, landed: shape(got.landed.split('?')[0]), hasQuery: got.landed.includes('?'), stays: shape(got.landed.split('?')[0]) === shape(base.split('?')[0]) && !got.landed.includes('?'), skel: shapeLib.skelOfHtml(got.page.html), weight: shapeLib.weight(got.page.html), apis, denied: got.denied || 0, ms: Date.now() - t0 });
+      }
+      return sendJson(res, 404, { ok: false });
+    }
+    // 以下都是访客的请求。改状态的请求只认本站发起的
+    if (req.method === 'POST' && req.headers.origin && String(req.headers.origin) !== 'http://' + req.headers.host && String(req.headers.origin) !== 'https://' + req.headers.host) return sendJson(res, 403, { ok: false });
+    if (req.method === 'POST' && p === '/rbi/enter') return await onEnter(req, res, await readJson(req, 8192));
+    if (req.method === 'POST' && p === '/rbi/leave') { const s = sessionOf(req); if (s) sessions.delete(s.sid); res.setHeader('set-cookie', 'rbi_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'); return sendJson(res, 200, { ok: true }); }
+    const numbered = /^\/rbi-([0-9a-f]{12})\.js$/.exec(p); // 带编号的地址：编号对得上，这一份内容就不会再变，让浏览器一直留着
+    if (p === '/rbi.js' || numbered) {
+      const sc = scriptNow();
+      const keep = !!numbered && numbered[1] === sc.ver;
+      const jsHeaders = { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': keep ? 'public, max-age=31536000, immutable' : 'no-cache', 'etag': sc.etag, vary: 'Accept-Encoding', 'x-content-type-options': 'nosniff' };
+      if (String(req.headers['if-none-match'] || '') === sc.etag) { res.writeHead(304, jsHeaders); return res.end(); }
+      return sendBuffer(res, req, 200, Buffer.from(sc.text), jsHeaders, once(sc));
+    }
+    if ((req.method === 'POST' && (p === '/rbi/act' || p === '/rbi/page')) || (req.method === 'GET' && p === '/rbi/page')) {
+      const b = req.method === 'POST' ? await readJson(req, 1024 * 1024) : { path: u.searchParams.get('path') || '/' };
+      if (tooFast('act', String((sessionOf(req) || {}).sid || req.socket.remoteAddress), 240, 60000)) return sendJson(res, 429, { ok: false, msg: 'too many requests' });
+      const session = sessionOf(req);
+      const want = p === '/rbi/page' ? String(b.path || '/') : String(b.base || SITE.loginPath); // 没登录的人只有登录页
+      if (!session && shape(want.split(/[?#]/)[0]) !== SITE.loginPath) return sendJson(res, 401, { ok: false, msg: 'login required' });
+      const actions = p === '/rbi/act' ? cleanActions(b.actions) : [];
+      if (p === '/rbi/act' && session && !pageAllowed(session, want.split(/[?#]/)[0])) return sendJson(res, 404, { ok: false, msg: 'not offered' });
+      // 他手上是边缘填好的页面时，点之前先对骨架：记下的骨架随请求交给收页任务
+      const pre = p === '/rbi/act' && session && session.skel ? (session.skel.get(want) || null) : null;
+      scriptNow(); // 给他的是拼好的文档：脚本文件换了的话，先作废拼好的旧文档
+      const got = await pageFor(session, want, actions, pre);
+      if (session && got && got.r) {
+        if (p === '/rbi/act' && got.r.filled && got.r.path && got.r.path !== want) { if (session.skel) session.skel.delete(want); noteDoc(session, got.r.path, got.r); } // 只是去另一页的操作：他现在看的是落地那一页（填好的），骨架记在它名下；出发那一页的记号作废（他已经不在那一页上了）
+        else noteDoc(session, want, got.r);
+      }
+      return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got));
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { ok: false });
+    if (p === '/favicon.ico') { res.writeHead(204, { 'cache-control': 'public, max-age=604800' }); return res.end(); } // 没有图标：让浏览器记着一个星期，别每次整页打开都来问
+    if (p.startsWith('/m/') || ASSET_EXT.has(path.posix.extname(p).toLowerCase())) return await asset(req, res, p);
+    if (/\.[A-Za-z0-9]{1,8}$/.test(p.split('/').pop())) return sendBytes(res, 404, { 'content-type': 'text/plain' }, Buffer.from('not found'), req.method === 'HEAD'); // 像静态文件的地址：不给（源站的脚本文件在这里）
+    if (p === '/healthz') return sendJson(res, 200, { ok: true, pages: stats.renders, sessions: sessions.size });
+    if (p.startsWith('/rbi/')) return sendJson(res, 404, { ok: false }); // /rbi/ 下只有上面这些入口，其余的从不当成页面
+    // 打开一个页面
+    const session = sessionOf(req);
+    if (p === '/') { res.writeHead(302, { location: session ? SITE.homePath : SITE.loginPath, 'cache-control': 'no-store' }); return res.end(); }
+    if (!session && shape(p) !== SITE.loginPath) { res.writeHead(302, { location: SITE.loginPath, 'cache-control': 'no-store' }); return res.end(); }
+    if (!session) { const lc = await loginDocument(); return sendBuffer(res, req, 200, lc.buf, { ...HTML_HEADERS, 'x-rbi-page': SITE.loginPath }, once(lc)); } // 登录页谁都一样：收一次，之后的人都给这一份
+    const got = await pageFor(session, p + u.search, []);
+    if (got && got.r) noteDoc(session, p + u.search, got.r);
+    if (!got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held), 'utf8'); // 文档跟着缓存的那一份走：只拼一次、只压一次
+    return sendHtml(res, req, got.doc, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docGz'));
+  } catch (e) {
+    const status = e instanceof Fail ? e.status : 500;
+    if (status >= 500) log('request failed:', String(e && e.message || e).slice(0, 160));
+    if (!res.headersSent) sendJson(res, status, { ok: false, msg: status >= 500 ? 'service unavailable' : String(e && e.message || 'failed').slice(0, 80) });
+    else try { res.destroy(); } catch (e2) {}
+  }
+});
+server.keepAliveTimeout = 120000;
+server.headersTimeout = 130000;
+server.requestTimeout = 120000;
+server.on('clientError', (err, socket) => { try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (e) {} });
+server.listen({ port: Number(process.env.RBI_PORT || 18135), host: process.env.RBI_BIND || '0.0.0.0', backlog: 4096 }, () => {
+  log('edge listening on', server.address().port, '| engine', ENGINE_MODE === 'local' ? 'in this process' : 'via the collector service ' + COLLECT_URL, '|', manifest.learn ? 'LEARNING MODE: every page is offered and same-origin data calls are forwarded until /rbi/admin/learn turns it off' : 'offering the manifest only', '| max pages at once', MAX_PAR);
+});
+process.on('unhandledRejection', (e) => { log('unhandled rejection:', String(e && e.message || e).slice(0, 160)); });
+if (roles) {
+  (async () => {
+    let saved = null;
+    try { saved = JSON.parse(fs.readFileSync(SHAPE_FILE, 'utf8')); } catch (e) { saved = null; }
+    roles.setShell(await shellFingerprint(), saved); // 外壳对得上才用留下来的样子
+  })();
+  setInterval(async () => { roles.setShell(await shellFingerprint()); }, SHELL_CHECK_MS).unref(); // 文件名变了：所有角色的样子作废，按角色重收
+}

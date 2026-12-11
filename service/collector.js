@@ -1,0 +1,119 @@
+'use strict';
+// 收 DOM 的服务：不对人，只对边缘开放（只挂在内部网络上，不发布端口；连接要带共享密钥）。它是引擎的宿主——
+// 站点地址、同时在收的页面上限在这里配；页面的数据请求经这里转给边缘 /rbi/data，边缘拿真凭证去源站取，结果原路喂回页面。
+//   边缘为某个人要某一页的 DOM 时连进来（hello 里带 collector: { sid, job, storage }），一次收页的对话在 service/channel.js。
+// 另起进程跑（node service/collector.js）用环境变量：
+//   RBI_ORIGIN           源站地址（必填），例如 https://example.test
+//   RBI_COLLECT_SECRET   与边缘共享的密钥，至少 16 个字符（必填）
+//   RBI_EDGE_URL         边缘的 /rbi/data 在哪（缺省 http://rbi-edge:18135）
+//   RBI_COLLECT_PORT     监听端口（缺省 18136）    RBI_COLLECT_HOST 监听地址（缺省 0.0.0.0）
+//   RBI_MAX_PAGES        同时在收的页面上限 = 正在算的页面数（缺省 16，不等于在线人数）。到了就回绝，排不排队由边缘定
+//   RBI_REQUEST_ORIGINS  页面还可以去的几个源，逗号分开（缺省没有：只许源站）。源站守卫在各自主机上做
+const http = require('node:http');
+const { WebSocketServer } = require('ws');
+const { createEngine } = require('..');
+const { CaptureChannel } = require('./channel');
+
+const quiet = { log() {} };
+
+function createCollectorService(options) {
+  const o = options || {};
+  const secret = String(o.secret || '');
+  if (secret.length < 16) throw new TypeError('secret must be at least 16 characters');
+  const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
+  const dataTimeoutMs = o.dataTimeoutMs || 14000;
+  const logger = o.logger || quiet;
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet });
+  const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
+  const live = new Set();
+
+  // 页面发来的数据请求 → 边缘。边缘不转（403）或不认识这个任务（410）时返回空值：引擎给页面回 403。
+  // 边缘没答上来（连不上、过了 dataTimeoutMs 还没回、回的东西看不懂）抛错：引擎给页面回 502 或 504——这与“不转”是两回事，不记在 denied 里
+  function askEdge(job, page, call) {
+    stats.dataCalls++;
+    const headers = {};
+    for (const [k, v] of Object.entries(call.headers || {})) {
+      if (k === 'content-type' || k === 'accept' || (k.startsWith('x-') && !k.startsWith('x-xy-'))) headers[k] = v; // 内容类型与自定义头带上；Cookie、页面里的替身凭证不带
+    }
+    const body = JSON.stringify({ job, page, call: { method: call.method, url: call.url, type: call.type, headers, body: typeof call.body === 'string' ? call.body : null } });
+    return new Promise((resolve, reject) => {
+      let done = false, timedOut = false;
+      const finish = (fn, v) => { if (!done) { done = true; fn(v); } };
+      const fail = (code) => { stats.failed++; finish(reject, Object.assign(new Error('the edge did not answer'), { code })); };
+      let u;
+      try { u = new URL(edgeUrl + '/rbi/data'); } catch (e) { return fail('EDGE_UNREACHABLE'); }
+      const req = http.request({ hostname: u.hostname, port: u.port || 80, path: u.pathname, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'x-collect-secret': secret } }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          if (res.statusCode !== 200) { stats.denied++; return finish(resolve, null); }
+          try {
+            const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            finish(resolve, { status: j.status, headers: j.headers || {}, body: j.b64 ? Buffer.from(j.body, 'base64') : String(j.body || '') });
+          } catch (e) { fail('EDGE_UNREACHABLE'); }
+        });
+      });
+      req.setTimeout(dataTimeoutMs, () => { timedOut = true; req.destroy(new Error('edge timeout')); });
+      req.on('error', () => fail(timedOut ? 'TIMEOUT' : 'EDGE_UNREACHABLE'));
+      req.end(body);
+    });
+  }
+
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+  function attach(ws) {
+    const ch = new CaptureChannel(engine, askEdge, (line) => logger.log(line));
+    live.add(ch);
+    ch.onmessage = (m) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(m)); };
+    ch.onclose = () => { live.delete(ch); if (ws.readyState === ws.OPEN) ws.close(1000, 'released'); };
+    ws.on('message', (data) => { let m = null; try { m = JSON.parse(String(data)); } catch (e) { return; } ch.message(m); });
+    const drop = () => { ch.close().catch(() => {}); };
+    ws.on('close', drop);
+    ws.on('error', drop);
+  }
+  function handleUpgrade(req, socket, head) {
+    let allowed = false;
+    try { allowed = req.url === '/ws' && req.headers.authorization === 'Bearer ' + secret; } catch (e) {}
+    if (!allowed) { stats.refused++; socket.destroy(); return; }
+    wss.handleUpgrade(req, socket, head, attach);
+  }
+  let closing = null;
+  function close() {
+    if (closing) return closing;
+    closing = (async () => {
+      for (const ch of [...live]) { try { await ch.close(); } catch (e) {} }
+      await engine.close();
+      wss.close();
+    })();
+    return closing;
+  }
+  return { engine, handleUpgrade, close, stats: () => Object.assign({}, stats, { engine: engine.stats(), capturing: live.size }) };
+}
+
+if (require.main === module) {
+  const originUrl = process.env.RBI_ORIGIN || '';
+  const secret = process.env.RBI_COLLECT_SECRET || '';
+  if (!/^https?:\/\/[^\s/]+/.test(originUrl)) { console.error('RBI_ORIGIN must be the origin address, for example https://example.test'); process.exit(2); }
+  if (secret.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 characters'); process.exit(2); }
+  const port = Number(process.env.RBI_COLLECT_PORT || 18136);
+  const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
+  const service = createCollectorService({
+    originUrl, secret, logger: { log: (...a) => log(...a.map((x) => String(x))) },
+    edgeUrl: process.env.RBI_EDGE_URL, maxConcurrent: Number(process.env.RBI_MAX_PAGES || 16),
+    requestOrigins: String(process.env.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
+  });
+  const server = http.createServer((req, res) => {
+    if (req.url === '/healthz') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, engine: service.stats() })); return; }
+    res.writeHead(404); res.end();
+  });
+  server.on('upgrade', service.handleUpgrade);
+  server.listen(port, process.env.RBI_COLLECT_HOST || '0.0.0.0', () => log('collector listening on', port));
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    service.close().catch(() => {}).then(() => { server.closeAllConnections(); server.close(() => process.exit(0)); });
+  };
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stop);
+}
+
+module.exports = { createCollectorService };
