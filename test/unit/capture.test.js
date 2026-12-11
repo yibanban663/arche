@@ -52,3 +52,31 @@ test('settle: a data request that is not finished keeps the page from being quie
   assert.equal(how, 'quiet');
   assert.ok(Date.now() - t0 >= 300 + 60 - 15, 'not before the request was over and the window had passed (took ' + (Date.now() - t0) + 'ms)');
 });
+
+// “最近一张拍了之后页面动过没有”（lib/capture.js 的 unchangedSinceShot）。不开浏览器：读页面此刻样子的那一读用替身
+test('unchangedSinceShot: only a page that did not move since the last snapshot — no data call in flight or just over — counts as unchanged', async () => {
+  const sess = session(60, 3000);
+  let sig = 'k1.k2';
+  sess.page = { evaluate: async () => sig };
+  assert.equal(await sess.unchangedSinceShot(), false, 'no snapshot was taken yet');
+  sess.shotSig = 'k1.k2';
+  assert.equal(await sess.unchangedSinceShot(), true, 'the same order of elements as when the snapshot was taken');
+  sig = 'k1.other';
+  assert.equal(await sess.unchangedSinceShot(), false, 'the page moved');
+  sig = null;
+  assert.equal(await sess.unchangedSinceShot(), false, 'the page cannot be read right now');
+  sig = 'k1.k2';
+  sess.bridgeIn = 1;
+  assert.equal(await sess.unchangedSinceShot(), false, 'a data call is in flight');
+  sess.bridgeIn = 0;
+  sess.bridgeLastAt = Date.now();
+  assert.equal(await sess.unchangedSinceShot(), false, 'a data call has just come back: the page may be about to change');
+  sess.bridgeLastAt = Date.now() - 1000;
+  assert.equal(await sess.unchangedSinceShot(), true);
+  sess.shotSig = null;
+  assert.equal(await sess.unchangedSinceShot(), false, 'the snapshot was taken while the page was moving: it does not stand for the page as it is');
+  sess.shotSig = 'k1.k2';
+  sess.page = { evaluate: async () => false }; // 操作的那一读（找元素、点）用替身
+  await sess.act({ type: 'dom', kind: 'click', path: '0' });
+  assert.equal(await sess.unchangedSinceShot(), false, 'an action was done since the snapshot: the page may be about to change, even if nothing has moved yet');
+});

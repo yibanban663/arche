@@ -39,7 +39,7 @@ sequenceDiagram
 | `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED` |
 | `dom` | `kind, path?, id?, value?` | 一次操作：`click`、`input`、`change`。有结构位置就用位置，没有就用编号 |
 | `key` | `key, text?, action?` | 一次按键；`action: 'up'` 是抬起 |
-| `collect` | `id, wait` | 等页面静止（至少 `wait` 毫秒）再拍一张 |
+| `collect` | `id, wait` | 等页面静止（至少 `wait` 毫秒）再拍一张。`id: 0` 是边缘核对骨架的那一次：第一张拍了之后页面没再动过（元素的次序没变、中间没有做过操作、没有数据请求在途或者刚回来）就不再等、不再拍，只回 `collect-done`，边缘拿第一张核对 |
 | `release` | 无 | 放手：这一页关掉 |
 
 同一条连接上的消息按来的先后处理：操作先于后面那一次拍。
@@ -56,7 +56,7 @@ sequenceDiagram
 边缘那边的次序：
 
 1. 收到第一张 `dom-snapshot`：没有操作要转、也不要求多等，这一张就是结果，放手。
-2. 否则等到 `sync-ready`：访客手上是填好的页面时先 `collect { id: 0, wait: 200 }` 拍一张他真实的，对一对骨架；对得上再转操作，对不上把真实页面给他、操作丢掉。
+2. 否则等到 `sync-ready`：访客手上是填好的页面时先 `collect { id: 0, wait: 200 }`，拿他真实的页面对一对骨架（页面没动过就是第一张，动过才再拍一张）；对得上再转操作，对不上把真实页面给他、操作丢掉。
 3. 转操作（`dom`、`key`），然后 `collect { id: 1, wait: 300 }`；`collect-done` 之后拿最近一张。
 4. `release`。
 

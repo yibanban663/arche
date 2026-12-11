@@ -1,9 +1,9 @@
 'use strict';
 // 一次收页的对话（收 DOM 的服务这一边；另一边在边缘 edge/edge.js 的 collect 里）。
-// 边缘要一页 → 这里开一页、等页面静止、拍第一张 → 边缘转来访客的操作，这里重放、再拍一张 → 边缘放手，这一页关掉。
+// 边缘要一页 → 这里开一页、等页面静止、拍第一张 →（边缘先核对骨架：collect { id: 0 }，页面没动过就不再拍）→ 边缘转来访客的操作，这里重放、再拍一张 → 边缘放手，这一页关掉。
 //   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）
 //                 dom { kind, path | id, value } / key { key, text, action }                  一次操作
-//                 collect { id, wait }                                                        等页面静止（至少 wait 毫秒）再拍一张
+//                 collect { id, wait }                                                        等页面静止（至少 wait 毫秒）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
 //                 release                                                                    放手
 //   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType }
 //                 sync-ready   collect-done { id, ok, settled, path }   error { code }
@@ -68,7 +68,13 @@ class CaptureChannel {
     this.emit({ type: 'sync-ready' });
   }
 
+  // 任务号 0 = 宿主核对骨架的那一次（见上）。上一张拍了之后页面没再动过，就不用再等、再拍一张：直接说做完了，宿主拿上一张核对
   async collect(m) {
+    if (m.id === 0 && await this.sess.unchangedSinceShot()) {
+      if (this.closed) return;
+      this.emit({ type: 'collect-done', id: m.id, ok: true, settled: 'quiet', path: this.sess.shotPath });
+      return;
+    }
     const settled = await this.sess.settle(m.wait);
     const shot = await this.sess.snapshot();
     if (this.closed) return;

@@ -261,7 +261,7 @@ function collect(job) {
         return;
       }
       if (m.type === 'sync-ready') {
-        if (!checked) { chan.send({ type: 'collect', id: 0, wait: 200 }); return; } // 访客手上是填好的页面：先拍一张他真实的，对一对骨架再重放
+        if (!checked) { chan.send({ type: 'collect', id: 0, wait: 200 }); return; } // 访客手上是填好的页面：先拿他真实的页面对一对骨架再重放（页面没动过，那边不再拍，就是第一张）
         if (job.actions.length) sendActions();
         else if (job.settle) chan.send({ type: 'collect', id: 1, wait: job.settle }); // 为抠样子重收的那一对：要求引擎多等一会儿页面静止
         return;
