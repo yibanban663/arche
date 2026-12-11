@@ -33,9 +33,11 @@ const projectsOf = (u, offset, limit) => {
 // /status 页：发一个数据请求，把它在页面那边看到的状态码写出来（宿主一直不答是 504、出错是 502、不转是 403）；
 // go = 导航上多一个不是链接的按钮：点了只去管理页那一页（地址变了、内容换了、骨架跟直接打开管理页一样；给“这个操作只是去了另一页”的测试用）；
 // icon = 项目页上“Load more”旁边多一个按钮，按钮里是一个内嵌图标：点了也是再取两行，并把点按落在哪个元素上记在根元素的属性里
-//      （给“点在内嵌图形上”的测试用：图形元素在后面那一页上没有 click()，固定脚本交回去的应当是外面那个按钮）
+//      （给“点在内嵌图形上”的测试用：图形元素在后面那一页上没有 click()，固定脚本交回去的应当是外面那个按钮）；
+// form = 项目页上多一个表单（一个输入框、一个提交按钮）：提交了按输入框里的字筛行（给“手上在忙的时候提交”的测试用）；
+// st.slow = { 接口地址: 毫秒 }：这些接口答复前先等这么久（让一次收页足够慢，测得了“手上在忙的时候又点了别的”）
 const DIRTY_HTML = '<div class="dirty"><script>window.__dirtyScript = 1;</script><a href="https://elsewhere.example/x" onclick="window.__dirtyClick = 1">off-site</a><img src="https://elsewhere.example/p.png" onerror="window.__dirtyErr = 1"><iframe src="https://elsewhere.example/frame"></iframe><object data="https://elsewhere.example/o"></object><embed src="https://elsewhere.example/e"><img srcset="https://elsewhere.example/a.png 1x"><style>.dirty{background:url(https://elsewhere.example/bg.png)} .dirty em{color:blue}</style><p onclick="window.__dirtyP = 1">text <em>here</em></p><a href="/projects">in site</a><form action="https://elsewhere.example/f"></form><svg><a xlink:href="javascript:window.__dirtySvg = 1"><circle r="3"></circle></a></svg></div>';
-function appJs(dirty, go, icon) {
+function appJs(dirty, go, icon, form) {
   return `(function () {
   'use strict';
   var root = document.getElementById('root');
@@ -61,13 +63,14 @@ function appJs(dirty, go, icon) {
   var row = function (it) { return '<tr><td>' + esc(it.name) + '</td><td>' + esc(it.status) + '</td><td><a href="/projects/' + it.id + '">Open</a></td><td class="own">Owner: ' + esc(it.owner) + '</td></tr>'; };
   var list = function (offset, limit, first) {
     return api('/api/projects?offset=' + offset + '&limit=' + limit).then(function (r) {
-      if (first) extra = '<h1>Projects</h1><input id="q" class="search" placeholder="Filter"><table class="tbl"><thead><tr><th>Name</th><th>Status</th><th></th><th></th></tr></thead><tbody class="rows"></tbody></table><button id="more" class="btn" type="button">Load more</button>' + ${icon ? "'<button id=\"moreicon\" class=\"btn\" type=\"button\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"></circle></svg></button>'" : "''"} + (/[?&]n=1/.test(query) ? '<span class="count"></span>' : '');
+      if (first) extra = '<h1>Projects</h1><input id="q" class="search" placeholder="Filter"><table class="tbl"><thead><tr><th>Name</th><th>Status</th><th></th><th></th></tr></thead><tbody class="rows"></tbody></table>' + ${form ? "'<form id=\"sf\" class=\"sform\"><input id=\"sq\" class=\"search\" placeholder=\"Search by form\"><button id=\"sgo\" class=\"btn\" type=\"submit\">Search</button></form>'" : "''"} + '<button id="more" class="btn" type="button">Load more</button>' + ${icon ? "'<button id=\"moreicon\" class=\"btn\" type=\"button\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"></circle></svg></button>'" : "''"} + (/[?&]n=1/.test(query) ? '<span class="count"></span>' : '');
       var html = '';
       for (var i = 0; i < r.items.length; i++) html += row(r.items[i]);
       var rows = function (h) { return h.replace('<tbody class="rows"></tbody>', '<tbody class="rows">' + html + '</tbody>'); };
       if (first) {
         extra = rows(extra); render();
         content.querySelector('#more').onclick = function () { list(3, 2, false); };
+        var sf = content.querySelector('#sf'); if (sf) sf.onsubmit = function (e) { e.preventDefault(); var v = String(this.querySelector('#sq').value || '').toLowerCase(), trs = content.querySelectorAll('.rows tr'); for (var i = 0; i < trs.length; i++) trs[i].hidden = trs[i].cells[0].textContent.toLowerCase().indexOf(v) < 0; }; // 表单：提交了按输入框里的字筛行
         var mi = content.querySelector('#moreicon'); if (mi) mi.onclick = function (e) { root.setAttribute('data-icon-target', String(e.target && e.target.tagName)); list(3, 2, false); }; // 记下点按落在哪个元素上
         content.querySelector('#q').oninput = function () { var v = String(this.value || '').toLowerCase(), trs = content.querySelectorAll('.rows tr'); for (var i = 0; i < trs.length; i++) trs[i].hidden = trs[i].cells[0].textContent.toLowerCase().indexOf(v) < 0; }; // 筛选框：边输边筛
       } else { content.querySelector('.rows').insertAdjacentHTML('beforeend', html); }
@@ -95,7 +98,7 @@ function appJs(dirty, go, icon) {
 }
 
 async function startOrigin(redirect, go) {
-  const st = { hits: {}, auth: [], logins: [], shellJs: 'app-1111', shellCss: 'app-1111', rich: false, redirect: redirect || null, dirty: false, undrawn: new Set(), go: !!go }; // redirect = 哪些地址源站跳转到别处 { 路径: 地址 }；undrawn = 哪几次打开主区域没画出来（“路径#这是它第几次被打开”）
+  const st = { hits: {}, auth: [], logins: [], shellJs: 'app-1111', shellCss: 'app-1111', rich: false, redirect: redirect || null, dirty: false, undrawn: new Set(), go: !!go, form: false, slow: {} }; // redirect = 哪些地址源站跳转到别处 { 路径: 地址 }；undrawn = 哪几次打开主区域没画出来（“路径#这是它第几次被打开”）
   const tokens = new Map();
   let seq = 0;
   const hit = (k) => { st.hits[k] = (st.hits[k] || 0) + 1; return st.hits[k]; };
@@ -104,7 +107,7 @@ async function startOrigin(redirect, go) {
     const u = new URL(req.url || '/', 'http://x');
     let body = '';
     req.on('data', (c) => { body += c; });
-    req.on('end', () => {
+    req.on('end', async () => {
       if (u.pathname === '/auth/login') {
         let j = {};
         try { j = JSON.parse(body || '{}'); } catch (e) {}
@@ -116,7 +119,7 @@ async function startOrigin(redirect, go) {
         st.logins.push(name);
         return json(res, 200, { token, username: name, display_name: user.display, role: user.role });
       }
-      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon)); return; }
+      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form)); return; }
       if (u.pathname === '/assets/app-' + st.shellCss + '.css') { hit('css'); res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' }); res.end('body{font-family:sans-serif;margin:16px}.nav{display:flex;gap:16px;border-bottom:1px solid #ccc}'); return; }
       if (/\.[A-Za-z0-9]{1,8}$/.test(u.pathname.split('/').pop())) { res.writeHead(404); res.end('not found'); return; }
       if (st.redirect && st.redirect[u.pathname]) { res.writeHead(302, { location: st.redirect[u.pathname] }); res.end(); return; }
@@ -127,6 +130,8 @@ async function startOrigin(redirect, go) {
         hit(u.pathname + (u.search || ''));
         st.auth.push(!auth ? 'none' : user ? 'real' : 'other'); // 这一次接口请求带的是真凭证、别的令牌、还是没带（不记令牌本身）
         if (!user) return json(res, 401, { detail: 'login required' });
+        const wait = st.slow[u.pathname + (u.search || '')] || 0;
+        if (wait) await sleep(wait); // 这一个接口慢：收页要等它
         if (u.pathname === '/auth/me') return json(res, 200, { id: 'u_' + name, username: name, display_name: user.display, role: user.role });
         if (u.pathname === '/api/meta') return json(res, 200, { site: 'Acme', version: '1.2.3', server_time: new Date().toISOString(), time_zone: user.zone || 'UTC', ...(st.rich ? { notice: 'New features are available' } : {}) }); // 服务器时间、这个人的时区设置
         if (u.pathname === '/api/projects') return json(res, 200, projectsOf(user, Number(u.searchParams.get('offset')) || 0, Number(u.searchParams.get('limit')) || 20));

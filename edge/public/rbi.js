@@ -14,7 +14,9 @@
   var pending = []; // 自这一页以来访客做过、还没换成新 DOM 的操作
   var version = 0; // 访客每做一步加一（换 DOM 自己的整理不算）：发出去之后访客又动了，回来要再发一次
   var busy = false, sent = -1, typeTimer = null, lastSent = [];
-  var bar = null, toast = null, toastT = null;
+  var queued = null; // 手上这一次还没完，又要去别的页：记下最后要去的那一个，完了就去（中途要去的都作废，只认最后的）
+  var leaving = false; // 这一份文档要没了（会话过期，整页去登录页）：不再开始新的请求
+  var bar = null, toast = null, toastT = null, busyRule = null;
   var prevAttrs = { html: [], body: [] };
   var SKIP = { SCRIPT: 1, NOSCRIPT: 1, TEMPLATE: 1, META: 1 };
 
@@ -38,7 +40,7 @@
     while (el && el !== document.body && el !== document.documentElement) { if (el.hasAttribute('data-xy-id')) return el; el = el.parentElement; }
     return null;
   }
-  function byId(id) { return document.querySelector('[data-xy-id="' + id + '"]'); }
+  function byId(id) { return id === null || id === undefined || id === '' ? null : document.querySelector('[data-xy-id="' + id + '"]'); }
   function byPath(path) { // 按结构位置找元素（与 pathOf 反过来）
     if (!path) return null;
     var n = document.body, parts = path.split('/'), kids, i, k;
@@ -52,7 +54,15 @@
   }
   function isText(el) { return !!el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !/^(checkbox|radio|file|button|submit|reset|image|hidden|range|color)$/i.test(el.type || 'text'))); }
   function dirty() { return Array.prototype.slice.call(document.querySelectorAll('[data-rbi-dirty]')); }
-  function ref(el) { return { id: el.getAttribute('data-xy-id'), path: pathOf(el) }; }
+  // 一次点按：元素的编号、结构位置，和它这时候的样子（标签、文字）。样子只在访客自己的页面上用来核对，不发给边缘（见 bare）
+  function clickOf(el) { return { kind: 'click', id: el.getAttribute('data-xy-id'), path: pathOf(el), mark: el.tagName + '|' + String(el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200) }; }
+  // 交给边缘的一项：只有种类、位置（或者编号）、值
+  function bare(a) {
+    var o = { kind: a.kind, id: a.id, path: a.path };
+    if (a.value !== undefined) o.value = a.value;
+    if (a.key !== undefined) { o.key = a.key; o.text = a.text; }
+    return o;
+  }
   // 源站的页面常把提交按钮先禁用、填好了才由脚本放开。镜像里没有那些脚本，按钮停在收下来时的样子（登录页就是这样，点了没反应）。
   // 访客在表单里填了内容、表单自己的约束（必填一类的属性）都满足，就把提交按钮放开；到底能不能提交，由后面跑着源站脚本的那一页决定
   function armForm(el) {
@@ -64,6 +74,7 @@
     var list = f.querySelectorAll('button[type="submit"], button:not([type]), input[type="submit"]');
     for (i = 0; i < list.length; i++) if (list[i].hasAttribute('disabled')) { list[i].removeAttribute('disabled'); list[i].setAttribute('data-rbi-armed', '1'); }
   }
+  // 手上在忙：顶上一条细的进度条，鼠标指着哪儿都是“忙”。看得出这一下交出去了、还在等（以前只有那一条细线，接着点的都被丢掉）
   function show(on) {
     if (on) {
       if (!bar) {
@@ -74,7 +85,17 @@
       }
       bar.style.display = 'block';
       requestAnimationFrame(function () { bar.style.width = '85%'; });
-    } else if (bar) { bar.style.display = 'none'; bar.style.width = '35%'; }
+      if (!busyRule) {
+        busyRule = document.createElement('style');
+        busyRule.setAttribute('data-rbi-busy', '1');
+        busyRule.textContent = 'html[data-rbi-busy],html[data-rbi-busy] *{cursor:progress!important}';
+        (document.head || document.documentElement).appendChild(busyRule);
+      }
+      document.documentElement.setAttribute('data-rbi-busy', '1');
+    } else {
+      if (bar) { bar.style.display = 'none'; bar.style.width = '35%'; }
+      document.documentElement.removeAttribute('data-rbi-busy');
+    }
   }
   function note(text) {
     if (!toast) {
@@ -103,8 +124,8 @@
     return fetch(url, { method: body ? 'POST' : 'GET', credentials: 'same-origin', headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined })
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
-  function expired(status) { if (status === 401) { location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -116,25 +137,37 @@
   }
   function act(a) { collectInputs(); clearTimeout(typeTimer); if (a.path === null) return; pending.push(a); version++; flush(); } // 点按自己就把输入一起带走：输入的停顿计时用不着了
   function flush() {
-    if (busy || HELD || !pending.length) return;
+    if (busy || leaving || HELD || !pending.length) return;
     busy = true; show(true);
-    var actions = pending.slice();
+    var actions = pending.map(bare);
     sent = version;
     lastSent = actions.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); });
     call('/rbi/act', { base: base, actions: actions }).then(function (o) {
       if (expired(o.status)) return;
+      if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
       apply(o.j, actions, 'push');
-    }).catch(function () { fail(); }).then(function () { busy = false; show(false); if (version !== sent) flush(); });
+    }).catch(function () { fail(); }).then(next);
   }
   function go(p, nav) {
-    if (busy) return;
+    nav = nav || 'push';
+    if (busy) { queued = { p: p, nav: nav }; return; } // 手上这一次还没完：记下，完了就去（以前直接丢掉：点了没反应）
+    if (leaving) return;
     busy = true; show(true);
     call('/rbi/page?path=' + encodeURIComponent(p)).then(function (o) {
       if (expired(o.status)) return;
+      if (queued) return; // 他又要去别处了：这一页换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
-      apply(o.j, [], nav || 'push');
-    }).catch(function () { fail(); }).then(function () { busy = false; show(false); });
+      apply(o.j, [], nav);
+    }).catch(function () { fail(); }).then(next);
+  }
+  // 一次请求完了：先去排队的那一页；没有的话，发出去之后访客又做了什么就接着发
+  function next() {
+    busy = false;
+    if (leaving) return;
+    var q = queued;
+    if (q) { queued = null; go(q.p, q.nav); return; }
+    if (version === sent || HELD || !pending.length) show(false); else flush();
   }
   function setRoot(el, which, cls, attrs, style) {
     prevAttrs[which].forEach(function (n) { el.removeAttribute(n); });
@@ -148,20 +181,29 @@
       prevAttrs[which].push(m[1]);
     }
   }
+  // 样式：和手上这一份一样就不动它。拿掉再装一遍，整页的样式要重算两回，大页面能卡上几百毫秒
+  function setStyles(css) {
+    var head = document.head, segs = [], have = head.querySelectorAll('style[data-rbi]'), same = true, i;
+    String(css || '').split('/*__xy_css_segment_v76__*/').forEach(function (seg) { seg = seg.trim(); if (seg) segs.push(seg); });
+    if (have.length !== segs.length) same = false;
+    for (i = 0; same && i < segs.length; i++) if (have[i].textContent !== segs[i]) same = false;
+    if (same) return;
+    Array.prototype.forEach.call(have, function (s) { s.remove(); });
+    segs.forEach(function (seg) {
+      var st = document.createElement('style'); st.setAttribute('data-rbi', '1'); st.textContent = seg; head.appendChild(st);
+    });
+  }
   // 换 DOM。actions = 换之前发出去的那串操作：页面没换地方时它们还得留着（下次从这一页重放要带上）
   function apply(j, actions, nav) {
-    var focusId = null, focusPath = null, caret = null, typed = [];
+    var focusId = null, focusPath = null, caret = null, typed = [], lost = 0;
     var ae = document.activeElement;
     if (ae && ae.getAttribute && ae !== document.body) { focusId = ae.getAttribute('data-xy-id'); focusPath = pathOf(ae); try { caret = ae.selectionEnd; } catch (e) { caret = null; } }
     dirty().forEach(function (el) { if (el.getAttribute('data-xy-id')) typed.push({ id: el.getAttribute('data-xy-id'), path: pathOf(el), value: el.value }); }); // 还没发出去的输入：换完放回去，别丢
     var same = String(j.path || base).split('#')[0] === base;
+    var keep = same && !j.drop; // 还在这一页、操作也确实重放了：操作留着
+    var rest = keep ? pending.slice(actions.length) : []; // 发出去之后访客又做的：换完看一下，目标还在的才接着发
     var y = window.scrollY;
-    var head = document.head;
-    Array.prototype.forEach.call(head.querySelectorAll('style[data-rbi]'), function (s) { s.remove(); });
-    String(j.css || '').split('/*__xy_css_segment_v76__*/').forEach(function (seg) {
-      seg = seg.trim(); if (!seg) return;
-      var st = document.createElement('style'); st.setAttribute('data-rbi', '1'); st.textContent = seg; head.appendChild(st);
-    });
+    setStyles(String(j.css || ''));
     setRoot(document.documentElement, 'html', j.docClass, j.docAttrs, j.docStyle);
     setRoot(document.body, 'body', j.bodyClass, j.bodyAttrs, j.bodyStyleAttr);
     document.body.innerHTML = j.html;
@@ -178,7 +220,15 @@
     }
     document.title = j.title || document.title;
     armClocks();
-    pending = same && !j.drop ? actions.slice() : []; // 这里的整理不算访客的新动作：version 不动。边缘说这些操作没有重放（给的是真实页面）：丢掉
+    pending = keep ? actions.slice() : []; // 这里的整理不算访客的新动作：version 不动。边缘说这些操作没有重放（给的是真实页面）：丢掉
+    rest.forEach(function (a) {
+      var el = a.kind === 'click' ? byPath(a.path) : null; // 页面重新画过：老位置上还得是他点的那个元素（标签、文字都一样）才接着点，不然不替他点
+      if (a.kind === 'click' && (!el || clickOf(el).mark !== a.mark)) { lost++; return; }
+      pending.push(a.kind === 'click' ? clickOf(el) : a);
+    });
+    if (!keep || pending.length === actions.length) sent = version; // 没留下什么新的：不用再发一次
+    if (lost) note('页面变了，请再点一下');
+    if (!same) return; // 去了别的页：上一页没发出去的输入不跟过去（编号是各页自己编的，跟过去就写到别的控件里了）
     typed.forEach(function (t) {
       var el = byId(t.id) || byPath(t.path); // 元素编号可能变了（这一页重新渲染过）：按结构位置再找一次
       if (!el || el.value === undefined || el.value === t.value || el.type === 'checkbox' || el.type === 'radio') return;
@@ -287,11 +337,13 @@
       var href = a.getAttribute('href') || '';
       var u = null;
       try { u = new URL(href, location.href); } catch (x) { u = null; }
-      var real = u && u.origin === location.origin && !/^(?:#|javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href) && !(u.pathname === location.pathname && u.search === location.search && !u.hash);
+      var here = !!u && u.origin === location.origin && u.pathname === location.pathname && u.search === location.search && !u.hash; // 去处就是手上这一页
+      var real = !!u && u.origin === location.origin && !/^(?:#|javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href) && !here;
       if (real) { e.preventDefault(); go(u.pathname + u.search + u.hash, 'push'); return; }
       if (/^(?:javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href)) { e.preventDefault(); return; } // 这些一律不当去处
       e.preventDefault();
-      if (!HELD && idOf(a)) act({ kind: 'click', id: a.getAttribute('data-xy-id'), path: pathOf(a) });
+      if (here) return; // 点的是“当前这一页”的链接：不用做什么（以前当一次点按重放，白等一回）
+      if (!HELD && idOf(a)) act(clickOf(a));
       return;
     }
     if (HELD) return;
@@ -304,7 +356,7 @@
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'OPTION') return; // 输入控件：点按只聚焦，内容另走输入、选择、提交
     if (tag === 'BUTTON' && (!el.getAttribute('type') || el.type === 'submit') && el.form) return; // 提交按钮：等表单的提交事件
-    act({ kind: 'click', id: el.getAttribute('data-xy-id'), path: pathOf(el) });
+    act(clickOf(el));
   }, true);
 
   // ② 输入：先留在访客自己的页面上；停顿一会儿，或者点按、提交、选择时，才连同其它操作一起交出去
@@ -324,7 +376,7 @@
     if (!t || !t.getAttribute) return;
     armForm(t);
     if (t.tagName === 'SELECT') { t.setAttribute('data-rbi-dirty', '1'); if (!HELD && !LOGIN && t.getAttribute('data-xy-id')) { collectInputs(); put({ kind: 'change', id: t.getAttribute('data-xy-id'), path: pathOf(t), value: t.value }); flush(); } }
-    else if (t.tagName === 'INPUT' && (t.type === 'checkbox' || t.type === 'radio')) { if (!HELD && t.getAttribute('data-xy-id')) { collectInputs(); pending.push({ kind: 'click', id: t.getAttribute('data-xy-id'), path: pathOf(t) }); version++; flush(); } } // 勾选框：重放一次点按
+    else if (t.tagName === 'INPUT' && (t.type === 'checkbox' || t.type === 'radio')) { if (!HELD && t.getAttribute('data-xy-id')) act(clickOf(t)); } // 勾选框：重放一次点按
     else if (isText(t)) t.setAttribute('data-rbi-dirty', '1');
   }, true);
   // 表单外的输入框里按回车
@@ -344,14 +396,14 @@
     var f = e.target;
     if (!f || f.tagName !== 'FORM') return;
     e.preventDefault();
-    if (HELD || busy) return;
+    if (HELD || (busy && LOGIN)) return; // 登录页上提交时手上还有事没完的不管（登录是另一条路）；别的页上提交跟点按一样排着，完了就发
     if (LOGIN) return login(f, e.submitter);
     Array.prototype.forEach.call(f.querySelectorAll('input, textarea, select'), function (el) {
       if (el.getAttribute('data-xy-id') && !/^(file|button|submit|reset)$/i.test(el.type || '')) el.setAttribute('data-rbi-dirty', '1');
     });
     collectInputs();
     var sub = e.submitter || f.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
-    if (sub && sub.getAttribute('data-xy-id')) pending.push({ kind: 'click', id: sub.getAttribute('data-xy-id'), path: pathOf(sub) });
+    if (sub && sub.getAttribute('data-xy-id')) pending.push(clickOf(sub));
     else {
       var mine = dirty().filter(function (el) { return f.contains(el); }), last = mine[mine.length - 1];
       if (last) pending.push({ kind: 'key', key: 'Enter', text: '\r' });
@@ -368,7 +420,7 @@
     busy = true; show(true);
     if (b) b.disabled = true;
     call('/rbi/enter', { username: user.value, password: pw.value }).then(function (o) {
-      if (o.j && o.j.ok === true) { location.href = o.j.to || '/'; return; }
+      if (o.j && o.j.ok === true) { leaving = true; location.href = o.j.to || '/'; return; }
       busy = false; show(false);
       if (b) b.disabled = false;
       note((o.j && o.j.msg) || (o.status === 429 ? '尝试次数太多，请稍后再试' : '登录没有成功'));
@@ -377,11 +429,10 @@
 
   armClocks();
 
-  // 浏览器的前进、后退：地址变了就向边缘要那一页（地址栏不动）
+  // 浏览器的前进、后退：地址变了就向边缘要那一页（地址栏不动）。手上还有事没完：记下，完了再去——地址栏已经在那儿了，页面得跟过去
   window.addEventListener('popstate', function () {
     var now = location.pathname + location.search + location.hash;
     if (now.split('#')[0] === base.split('#')[0]) return;
-    if (busy) return;
     go(now, 'replace');
   });
 })();

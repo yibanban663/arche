@@ -132,6 +132,26 @@ test('collector service', { timeout: 240000 }, async (t) => {
     assert.equal(service.stats().engine.active, 0);
   });
 
+  await t.test('the skeleton check (collect id 0): the page did not move since the first picture → no second picture, only collect-done; it moved (an action was done) → a second picture', async () => {
+    const c = await connect(url, auth);
+    try {
+      c.ws.send(JSON.stringify(hello('/projects')));
+      const first = await c.next();
+      assert.equal(first.type, 'dom-snapshot');
+      assert.equal((await c.next()).type, 'sync-ready');
+      c.ws.send(JSON.stringify({ type: 'collect', id: 0, wait: 200 }));
+      assert.deepEqual(await c.next(), { type: 'collect-done', id: 0, ok: true, settled: 'quiet', path: '/projects' }, 'nothing moved: no new picture');
+      c.ws.send(JSON.stringify({ type: 'dom', kind: 'click', path: pathOfId(first.html, 'more') })); // 做了一步操作（多了一行；哪怕这一瞬还没变，也不算没动过）
+      c.ws.send(JSON.stringify({ type: 'collect', id: 0, wait: 200 }));
+      const again = await c.next();
+      assert.equal(again.type, 'dom-snapshot');
+      assert.ok(again.html.includes('Amber'), 'a new picture, after the action');
+      assert.deepEqual(await c.next(), { type: 'collect-done', id: 0, ok: true, settled: 'quiet', path: '/projects' });
+    } finally { try { c.ws.terminate(); } catch (e) {} await c.closed; } // 断言没过也放手：不占着同时在收的名额
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(service.stats().capturing, 0);
+  });
+
   await t.test('a data call the edge refuses reaches the page as 403 and nothing reaches the origin', async () => {
     const before = origin.st.auth.length, calls = seen.length;
     const c = await connect(url, auth);
