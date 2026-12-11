@@ -1,3 +1,14 @@
+# v0.32.0
+
+页面里的辅助脚本去掉旧镜像留下的那一半。
+
+- `lib/page-helpers.js` 每个新文档都要装一遍。按访客留浏览器的镜像删掉之后，里面还有一批只有镜像用得上的代码，引擎里没有任何地方调用：滚动上报、图片占位的闸门、`requestAnimationFrame` 计数、`attachShadow` 和内嵌框架 `load` 的观察钩子（它们调的函数从来没被赋值）、表单控件属性的 setter 劫持（队列只进不出）、历史记录钩子、blob 的观察者级去抖，以及 `window.__xy` 上只有旧服务端会调的几个方法（`fpMeasure`、`restamp`、`repairNodes`、`observeShadow(s)`、`observeIframe(s)`、`allDeep`、`patchesOf`、`patchOf`）。删掉：2020 行、135 KB → 1491 行、103 KB。
+- 页面自己的函数因此不再被改写：`requestAnimationFrame`、`history.pushState / replaceState`、`drawImage / createPattern / createImageBitmap / texImage2D / texSubImage2D`、`HTMLInputElement / HTMLTextAreaElement / HTMLSelectElement / HTMLOptionElement` 的 `value / checked / selected`。`attachShadow` 还有收页自己的一层（给闭合的影子根登记），没动。
+- 引擎给页面绑定的上报通道从三个（`__xyPatch`、`__xyScrollPing`、`__xyCanvasOps`）减到一个（`__xyCanvasOps`，画布指令流）。
+- 没动的：页面不绘制、画布的指令记录（序列化时位图兜底要用它记下的状态）、blob → data:、拍一张文档（`snapshotReal`）、按编号和结构位置找元素。
+- 这些是给页面脚本用的内部函数，不在包的接口里（`index.d.ts`、`docs/API.md` 都没有）。自己调过它们的宿主要知道它们没有了，所以升次版本号。
+- 测试：`e2e/engine.test.js` 多一条——注入的页面脚本不改写页面自己的函数、不装镜像那些钩子、收页要用的都在。
+
 # v0.31.0
 
 点按不再丢，等得少一点。
