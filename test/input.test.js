@@ -59,3 +59,44 @@ test('composition clamps the selection to the code point length and focuses the 
   await input.compositionCommit(fakePage(), cdp, { text: '好' });
   assert.deepEqual(cdp.sent[1], ['Input.insertText', { text: '好' }]);
 });
+
+// domAction 交给页面执行的那段函数在 node 里跑：给它一个最小的 window / document（只备这段函数用到的）
+async function runInPage(windowObj, documentObj, message) {
+  const page = { evaluate: async (fn, ...args) => {
+    global.window = windowObj;
+    global.document = documentObj;
+    global.MouseEvent = class { constructor(type, init) { this.type = type; this.bubbles = !!init.bubbles; this.cancelable = !!init.cancelable; } };
+    try { return await fn(...args); } finally { delete global.window; delete global.document; delete global.MouseEvent; }
+  } };
+  return input.domAction(page, message);
+}
+// 一个够用的假元素：记下派发给它的事件
+function fakeElement(tag, extra) {
+  const events = [];
+  return Object.assign({ nodeType: 1, tagName: tag, events, dispatchEvent: (e) => { events.push(e); return true; } }, extra || {});
+}
+
+test('a click on an element without click() (an inline svg icon) is sent as a bubbling click event instead of failing', async () => {
+  const svg = fakeElement('svg'); // 真实浏览器里 <svg> 及其子元素、数学公式里的元素都没有 click()
+  const documentObj = { activeElement: null, body: {} };
+  assert.equal(await runInPage({ __xy: { find: () => svg } }, documentObj, { kind: 'click', path: '0/0' }), true);
+  assert.equal(svg.events.length, 1);
+  assert.equal(svg.events[0].type, 'click');
+  assert.equal(svg.events[0].bubbles, true);
+});
+
+test('a click on an element that has click() still goes through click()', async () => {
+  const calls = [];
+  const button = fakeElement('BUTTON', { disabled: false, click() { calls.push('click'); }, focus() { calls.push('focus'); } });
+  assert.equal(await runInPage({ __xy: { find: (ref) => (ref === 7 ? button : null) } }, { activeElement: null, body: {} }, { kind: 'click', id: 7 }), true);
+  assert.deepEqual(calls, ['click', 'focus']);
+  assert.equal(button.events.length, 0);
+});
+
+test('a text placeholder inside an element without click() maps to that element, as it does for any other', async () => {
+  const g = fakeElement('g');
+  const text = { nodeType: 3, parentElement: g };
+  assert.equal(await runInPage({ __xy: { find: () => text } }, { activeElement: null, body: {} }, { kind: 'click', id: 9 }), true);
+  assert.equal(g.events.length, 1);
+  assert.equal(g.events[0].type, 'click');
+});
