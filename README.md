@@ -44,7 +44,7 @@ Shapes are in place for the project list, reports, users, skills, and campaigns.
 
 Before those shapes existed, a burst of people opening the project list each took a capture. About 80 concurrent opens all received a page; beyond that, people who waited out the queue did not. That number is not a connection-count limit, and it is not a measurement of the shaped pages. People who already have a page do not hold a capture slot.
 
-Clicks and typing are not on the shape path yet. The shared shape is still extracted from a capture, not from a separate template account. See [what to do next](docs/next.md). The rules for a shape are in [one shape per role](docs/role-shape.md).
+Clicks and typing are not on the shape path yet. The shared shape is still extracted from a capture, not from a separate template account. See [keep going](docs/standing.md). The method is general. This origin is only the check. The rules for a shape are in [one shape per role](docs/role-shape.md).
 
 ## DOM is not vector replay
 
