@@ -84,7 +84,8 @@
         (document.body || document.documentElement).appendChild(bar);
       }
       bar.style.display = 'block';
-      requestAnimationFrame(function () { bar.style.width = '85%'; });
+      var b = bar; // 回调里用手里这一个，不用那个会被换 DOM 置空的全局：页面回来得比下一帧还快时，那一帧晚到了也不出错
+      requestAnimationFrame(function () { if (b === bar) b.style.width = '85%'; });
       if (!busyRule) {
         busyRule = document.createElement('style');
         busyRule.setAttribute('data-rbi-busy', '1');
@@ -107,7 +108,8 @@
     toast.textContent = text;
     toast.style.opacity = '1';
     clearTimeout(toastT);
-    toastT = setTimeout(function () { toast.style.opacity = '0'; }, 2500);
+    var t = toast; // 同上：提示条还没淡出去就换了页，到点的这一下也不出错
+    toastT = setTimeout(function () { if (t === toast) t.style.opacity = '0'; }, 2500);
   }
   // 同一控件的同一种输入只留最新的一次；点按按次序都留着
   function put(a) {
@@ -207,7 +209,8 @@
     setRoot(document.documentElement, 'html', j.docClass, j.docAttrs, j.docStyle);
     setRoot(document.body, 'body', j.bodyClass, j.bodyAttrs, j.bodyStyleAttr);
     document.body.innerHTML = j.html;
-    bar = null; toast = null; // 它们挂在 body 里，跟着旧 DOM 一起没了
+    clearTimeout(toastT); toastT = null; // 提示条跟着旧 DOM 一起没了：让它淡出的那一下也不用了
+    bar = null; toast = null;
     HELD = j.held === true;
     var hm = document.querySelector('meta[name="rbi-held"]'); // 页面上的标记跟着变（外面看得出来这一页只给看）
     if (HELD && !hm) { hm = document.createElement('meta'); hm.name = 'rbi-held'; hm.content = '1'; document.head.appendChild(hm); } else if (!HELD && hm) hm.parentNode.removeChild(hm);

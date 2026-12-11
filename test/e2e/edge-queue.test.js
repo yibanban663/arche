@@ -48,7 +48,7 @@ test('in a real browser: what the visitor does while the page is still busy is k
       q: (document.querySelector('#q') || {}).value || '', sq: (document.querySelector('#sq') || {}).value || '', len: history.length,
       busy: !!(dbg && dbg.busy), pending: dbg ? dbg.pending : null, note: (document.querySelector('[data-rbi-note]') || {}).textContent || '',
       own: [...document.querySelectorAll('[data-xy-id]')].filter((e) => /^r[0-9]+$/.test(e.getAttribute('data-xy-id'))).length,
-      busyAttr: document.documentElement.hasAttribute('data-rbi-busy'), cursor: getComputedStyle(document.body).cursor,
+      busyAttr: document.documentElement.hasAttribute('data-rbi-busy'), cursor: getComputedStyle(document.body).cursor, oldDom: !!document.querySelector('[data-old-dom]'),
       css: [...document.querySelectorAll('style[data-rbi]')].map((s) => s.getAttribute('data-kept-css')) };
   });
   const idle = (pred, ms) => until(async () => { const v = await view().catch(() => null); return v && !v.busy && pred(v) ? v : null; }, ms || 90000, 100);
@@ -208,6 +208,38 @@ test('in a real browser: what the visitor does while the page is still busy is k
   assert.ok(twiceFilled, 'both clicks reach the origin' + stack.tail());
   assert.deepEqual(asks, ['act click', 'act click+click']);
   assert.equal((st.hits[MORE] || 0) >= 2, true, 'sanity: “Load more” reached the origin more than once (' + (st.hits[MORE] || 0) + ' times in all)');
+
+  // ⑥ 提示条还没淡出去（2.5 秒）就换了页：它跟着旧 DOM 一起没了，“到时候淡出”的那一下不能落空报错。
+  //    不靠时间巧合：提示条一出来马上点一个填好的页（回来得快），换页一定在 2.5 秒之内
+  st.slow[MORE] = SLOW;
+  await page.click('#more');
+  assert.ok(await busyNow());
+  await page.evaluate(() => { const d = document.createElement('div'); d.setAttribute('data-xy-id', 'r424243'); d.textContent = 'only on his side'; document.body.appendChild(d); d.click(); });
+  const told = await idle((v) => v.rows === 6);
+  st.slow = {};
+  assert.ok(told && told.note === '页面变了，请再点一下', 'he is told that the page changed' + stack.tail());
+  const toldAt = Date.now();
+  mark();
+  await page.evaluate(() => { document.querySelector('a[href="/admin"]').setAttribute('data-old-dom', '1'); }); // 给旧 DOM 留个记号
+  await page.click('a[href="/admin"]');
+  const away2 = await idle((v) => v.path === '/admin' && v.admin && !v.oldDom, 30000); // 记号没了才是真的换过
+  assert.ok(away2 && !away2.note, 'he went to another page while the note was still up: the note went with the old DOM (' + (Date.now() - toldAt) + ' ms)' + stack.tail());
+  assert.ok(Date.now() - toldAt < 2400, 'the page came back while the note was still up (' + (Date.now() - toldAt) + ' ms) — slower than that, this check would prove nothing');
+  assert.deepEqual(asks, ['page'], 'nothing is asked beyond the page he went to');
+  await sleep(3000); // 提示条的定时器到点了
+  assert.deepEqual(problems, [], 'no page error from the note’s timer');
+
+  // ⑦ 页面回来得比下一帧还快：进度条跟着旧 DOM 没了，晚到的那一帧不能出错。
+  //    也不靠时间巧合：让每一帧都晚 2.5 秒到，换页一定在这一帧之前
+  await page.evaluate(() => { const real = window.requestAnimationFrame.bind(window); window.requestAnimationFrame = (cb) => real(() => setTimeout(cb, 2500)); });
+  mark();
+  await page.evaluate(() => { document.querySelector('a[href="/projects"]').setAttribute('data-old-dom', '1'); });
+  await page.click('a[href="/projects"]');
+  const fastPage = await idle((v) => v.path === '/projects' && v.rows >= 3 && !v.oldDom, 30000);
+  assert.ok(fastPage && !fastPage.busyAttr, 'the page came back and he is not busy any more' + stack.tail());
+  assert.deepEqual(asks, ['page'], 'one request');
+  await sleep(3000); // 晚到的那一帧到了
+  assert.deepEqual(problems, [], 'no page error from the late frame');
 
   assert.deepEqual(problems, [], 'no page errors');
 });
