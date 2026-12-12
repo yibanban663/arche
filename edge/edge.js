@@ -25,6 +25,8 @@ const { CaptureChannel } = require('../service/channel');
 const shapeLib = require('./lib/shape');
 const perturbLib = require('./lib/perturb');
 const clean = require('./lib/clean');
+const scrubLib = require('./lib/scrub');
+const { createTidyPool } = require('./lib/tidy-pool');
 const cssImports = require('./lib/cssimports');
 const createRoleShapes = require('./lib/roles');
 
@@ -97,6 +99,7 @@ const SHELL_PATH = process.env.RBI_SHELL_PATH || SITE.loginPath; // 源站外壳
 const SHELL_CHECK_MS = int('RBI_SHELL_CHECK_MS', 60000);
 const SHAPE_FILE = path.join(STATE, 'shapes.json');
 const SCRUB_ORIGIN = process.env.RBI_SCRUB_ORIGIN !== '0'; // 页面文字里出现的源站地址换成圆点（源站自己的业务数据里也会带着这个地址）。缺省开着；只换标签之间的文字，不碰属性值
+const SANITIZE_WORKERS = int('RBI_SANITIZE_WORKERS', 0); // 发出去之前的净化放进几个 worker 线程（见 tidy、lib/tidy-pool.js）。缺省 0：不开，在主线程上做
 const VIEW = SITE.viewport;
 const PAGE_TZ_MIN = SITE.tzMin; // 引擎页面用的时区偏移（分钟，站点配置里给的）。认页面上的时钟要用
 if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 characters'); process.exit(2); }
@@ -445,12 +448,9 @@ function documentFor(r, mode, held) {
     + r.html + '</body></html>';
 }
 
-// 页面文字里出现的源站地址换成圆点（源站自己的业务数据里也会带着这个地址）。只换标签之间的文字，不碰属性值
-function scrubText(text) {
-  const host = ORIGIN.hostname;
-  if (!SCRUB_ORIGIN || typeof text !== 'string' || !host || text.indexOf(host) < 0) return text;
-  return text.split(/(<[^>]*>)/).map((part, i) => (i % 2 === 0 ? part.split(host).join('••••••••') : part)).join(''); // 偶数段是标签之间的文字
-}
+// 页面文字里出现的源站地址换成圆点（源站自己的业务数据里也会带着这个地址）。只换标签之间的文字，不碰属性值。
+// 写法在 lib/scrub.js：净化放进线程时，线程里用的是同一个
+const scrubText = scrubLib.make(SCRUB_ORIGIN ? ORIGIN.origin : '') || ((text) => text);
 // ---------- 样式表正文 ----------
 // 引擎（收 DOM 的模式）对同源的样式表不下发正文，样式里只留一句 @import url(/m/<路径>)，正文由这里去源站取。取回的只当文字用：
 // 不是样式表的回答不要（没登录打开不存在的地址，源站会回一张页面），大小有上限，留 5 分钟。不带谁的凭证：样式表是站上公开的静态文件
@@ -490,20 +490,26 @@ async function withSheets(r) {
 }
 // 发给访客之前先净化（lib/clean.js，引擎仓库 docs/twelve-hours.md 第 6 条）：事件属性、javascript: 一类、外站资源、iframe 这些不留，
 // 文字转义写回；标签之间文字里的源站地址换成圆点（属性值不换）。按人收的整页、样子填好的页、抠样子用的记录都走这一个。
-// 解析不了的抛错：这一页不给
+// 解析不了的抛错：这一页不给。
+// 开着 RBI_SANITIZE_WORKERS 时净化在线程里做（lib/tidy-pool.js）：回一个 Promise，等它。没开：当场做，当场回（和以前一样）
+const tidyPool = SANITIZE_WORKERS ? createTidyPool({ size: SANITIZE_WORKERS, origin: ORIGIN.origin, scrubOrigin: SCRUB_ORIGIN }) : null;
+if (tidyPool) stats.pool = tidyPool.stats; // 计数：线程里做完了几页、回到主线程上几页、重新起了几个线程、没给的有几页
 function tidy(r, extra) {
-  const c = clean.page(r, { scrub: SCRUB_ORIGIN ? (t) => scrubText(t) : null });
-  clean.add(stats.clean, c.cleaned);
-  delete c.cleaned;
-  return Object.assign(c, { ok: true, path: r.path, held: !!r.held }, extra || {});
+  const done = (c) => {
+    clean.add(stats.clean, c.cleaned);
+    delete c.cleaned;
+    return Object.assign(c, { ok: true, path: r.path, held: !!r.held }, extra || {});
+  };
+  if (tidyPool) return tidyPool.tidy(r).then(done);
+  return done(clean.page(r, { scrub: SCRUB_ORIGIN ? (t) => scrubText(t) : null }));
 }
 const notClean = (e) => (e && e.reason === 'clean' ? new Fail(502, 'page not clean') : e instanceof Fail ? e : new Fail(502, 'page not clean'));
-const polish = async (r) => { try { return tidy(await withSheets(r), { filled: true }); } catch (e) { throw notClean(e); } }; // 填好的页发出去之前同样净化一遍（样子是从盘上读回来的，不假设它干净）。访客要的一页、预取的一页都走它
+const polish = async (r) => { try { return await tidy(await withSheets(r), { filled: true }); } catch (e) { throw notClean(e); } }; // 填好的页发出去之前同样净化一遍（样子是从盘上读回来的，不假设它干净）。访客要的一页、预取的一页都走它
 clean.setOrigin(ORIGIN.origin); // 源站页里写成带源站主机名的绝对地址（源站自己的），发出去时改成只有路径的写法；别的主机名不留
 // 收下来的一页 → 给访客拼文档用的那一份数据（已经净化过）
 async function toPage(r, full) {
   const landed = shape(String(r.path || full).split(/[?#]/)[0]);
-  try { return tidy(await withSheets(r), { path: r.path || full, held: SITE.held.includes(landed) }); }
+  try { return await tidy(await withSheets(r), { path: r.path || full, held: SITE.held.includes(landed) }); }
   catch (e) { throw notClean(e); }
 }
 // 他留着的那一页，边缘这边记一笔（见下 collectPage）。那一页真正还在不在，以收 DOM 的服务回话里的 kept 为准
