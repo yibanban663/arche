@@ -585,10 +585,11 @@ function checkRows(tpl, rows, elems, path, ctx, side) {
     const fill = (i) => (tn.t === 'text' ? tn.v : tn.x.map((x) => (typeof x === 'string' ? x : text(x, es[i]))).join(''));
     const enums = tn.x ? tn.x.filter((x) => x && typeof x === 'object' && x.enum) : [];
     const outside = (i) => enums.length > 0 && enums.every((x) => ops.slotGet(x, null, es[i], ctx.tzMin, zoneOf) === undefined); // 照一个值写出来的字（见 enumCells）：这一行的值不在对照表里，本来就该留空，不算核不上
-    const j = tn.t === 'text' ? texts.findIndex((v, i) => fits[i] && v.trim() && v.trim() !== tn.v.trim()) : texts.findIndex((v, i) => fits[i] && !outside(i) && v.trim() !== fill(i));
+    const wrong = (i) => fits[i] && !outside(i) && texts[i].trim() !== (tn.t === 'text' ? String(tn.v) : fill(i)).trim(); // 这一行核不上。两边的字都去了首尾的空白再比（页面在格子的头尾留个空格是常事），和拿每一行核写法的时候一样
+    const j = tn.t === 'text' ? texts.findIndex((v, i) => v.trim() && wrong(i)) : texts.findIndex((v, i) => wrong(i));
     if (j < 0) continue;
-    const shown = texts[j].trim(), want = fill(j); // 核不上的那一行：页面上实际的字、按这一行的答复该填出来的字
-    const differ = texts.filter((v, i) => fits[i] && !outside(i) && v.trim() !== (tn.t === 'text' ? String(tn.v) : fill(i)).trim()).length; // 一共几行核不上（只有个数）：一行的是数据变了，行行都是的是指针找错了
+    const shown = texts[j].trim(), want = fill(j).trim(); // 核不上的那一行：页面上实际的字、按这一行的答复该填出来的字
+    const differ = texts.filter((v, i) => wrong(i)).length; // 一共几行核不上（只有个数）：一行的是数据变了，行行都是的是指针找错了
     const i = up.c.indexOf(tn);
     if (i >= 0) up.c[i] = { t: 'blank' }; // 这一格在行样子里留空
     blanks++;
