@@ -939,7 +939,7 @@ async function asset(req, res, pathname) {
     assetBytes += up.body.length;
   }
   stats.assetBytes += up.body.length;
-    return sendBuffer(res, req, 200, up.body, headers, /^(?:text\/|image\/svg\+xml)/.test(ct) ? packOf : null);
+  return sendBuffer(res, req, 200, up.body, headers, /^(?:text\/|image\/svg\+xml)/.test(ct) ? packOf : null);
 }
 
 // ---------- 应答 ----------

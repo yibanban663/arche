@@ -14,6 +14,8 @@ const { createCollectorService } = require('../../service/collector');
 const EDGE_DIR = path.join(__dirname, '..', '..', 'edge');
 const SITE_FILE = path.join(__dirname, 'site.js');
 const SECRET = 'test-secret-0123456789abcdef-only-for-tests';
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'); // 一个像素
+const SPRITE = '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="i" viewBox="0 0 8 8"><rect width="8" height="8" fill="rgb(18,52,86)"></rect></symbol></svg>'; // 图标文件：里面一个编号为 i 的方块
 
 const USERS = {
   admin1: { pw: 'u1', role: 'admin', display: 'Alice Admin', base: 100, projects: ['Alpha', 'Aurora', 'Atlas', 'Amber'], zone: 'Asia/Shanghai' },
@@ -39,6 +41,7 @@ const projectsOf = (u, offset, limit) => {
 // chain = 项目页上再多一个按钮：点了先问一个接口，答复回来才画出第二个按钮（给“一串操作连着重放，第二下得等第一下带出来的请求”的用例）；
 // bodyAttrs = 页面的 body 自己带一个 class 和一句样式（给“原地换不动 body 自己的属性”的用例）；
 // st.slow = { 接口地址: 毫秒 }：这些接口答复前先等这么久（让一次收页足够慢，测得了“手上在忙的时候又点了别的”）
+// /graphics 页：一张图片、一个图标文件里的图标、一个字体文件，和一个名字像图片、源站给的却是页面的文件（给“资源只给引用过的站内文件”的用例）
 const DIRTY_HTML = '<div class="dirty"><script>window.__dirtyScript = 1;</script><a href="https://elsewhere.example/x" onclick="window.__dirtyClick = 1">off-site</a><img src="https://elsewhere.example/p.png" onerror="window.__dirtyErr = 1"><iframe src="https://elsewhere.example/frame"></iframe><object data="https://elsewhere.example/o"></object><embed src="https://elsewhere.example/e"><img srcset="https://elsewhere.example/a.png 1x"><style>.dirty{background:url(https://elsewhere.example/bg.png)} .dirty em{color:blue}</style><p onclick="window.__dirtyP = 1">text <em>here</em></p><a href="/projects">in site</a><form action="https://elsewhere.example/f"></form><svg><a xlink:href="javascript:window.__dirtySvg = 1"><circle r="3"></circle></a></svg></div>';
 function appJs(dirty, go, icon, form, fewer, chain) {
   return `(function () {
@@ -97,6 +100,7 @@ function appJs(dirty, go, icon, form, fewer, chain) {
     if (page === '/chat') return api('/api/sessions/7/messages').then(function (m) { extra = '<div class="msg">' + esc(m.content) + '</div>'; render(); });
     var d = /^\\/projects\\/(proj_\\d+)$/.exec(page);
     if (d) return api('/api/projects/' + d[1]).then(function (it) { extra = '<h1>' + esc(it.name) + '</h1><p class="desc">' + esc(it.desc) + '</p><a href="/projects/' + it.id + '/edit">Edit</a> <a class="next" href="/projects/' + it.next + '">Next</a>'; render(); });
+    if (page === '/graphics') { extra = '<img id="pic" src="/img/q.png" width="8" height="8"><img id="notpic" src="/img/page.png" width="8" height="8"><svg id="ic" width="8" height="8"><use id="ic-a" href="icons.svg#i"></use></svg><svg id="ic2" width="8" height="8"><use id="ic-b" href="/icons.svg#i"></use></svg><style>@font-face{font-family:F;src:url(/fonts/f.woff2)}</style><p id="ff" style="font-family:F">graphics</p>'; render(); return null; }
     render();
   }).catch(function () { extra = '<p class="err">failed</p>'; render(); });
 })();`;
@@ -126,6 +130,11 @@ async function startOrigin(redirect, go) {
       }
       if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form, st.fewer, st.chain)); return; }
       if (u.pathname === '/assets/app-' + st.shellCss + '.css') { hit('css'); res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' }); res.end('body{font-family:sans-serif;margin:16px}.nav{display:flex;gap:16px;border-bottom:1px solid #ccc}'); return; }
+      if (u.pathname === '/img/q.png') { hit('png'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(PNG); return; }
+      if (u.pathname === '/img/page.png') { hit('page-as-png'); res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); res.end('<p>a page behind a picture' + String.fromCharCode(8217) + 's name</p>'); return; } // 名字像图片，给的却是页面
+      if (u.pathname === '/img/other.png') { hit('other-png'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(PNG); return; } // 源站上有，可是没有哪一页引用它
+      if (u.pathname === '/icons.svg') { hit('svg'); res.writeHead(200, { 'content-type': 'image/svg+xml', 'cache-control': 'no-store' }); res.end(SPRITE); return; }
+      if (u.pathname === '/fonts/f.woff2') { hit('woff2'); res.writeHead(200, { 'content-type': 'font/woff2', 'cache-control': 'no-store' }); res.end('wOF2-only-a-marker'); return; }
       if (/\.[A-Za-z0-9]{1,8}$/.test(u.pathname.split('/').pop())) { res.writeHead(404); res.end('not found'); return; }
       if (st.redirect && st.redirect[u.pathname]) { res.writeHead(302, { location: st.redirect[u.pathname] }); res.end(); return; }
       const auth = /^Bearer (.+)$/.exec(String(req.headers.authorization || ''));
@@ -289,4 +298,4 @@ function pathOfId(htmlText, id) {
   nodes.forEach((n, i) => walk(n, String(i)));
   return found;
 }
-module.exports = { startStack, startOrigin, USERS, pathOfId, until, sleep, findChrome };
+module.exports = { startStack, startOrigin, USERS, pathOfId, until, sleep, findChrome, PNG };

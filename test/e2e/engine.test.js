@@ -47,13 +47,20 @@ function forwarder(originUrl, token, seen) {
 // 一个很小的源站：几页静态页，记下每个路径被要了几次
 async function miniOrigin() {
   const hits = {};
-  let other = '';
+  let other = '', self = '';
   const page = (body) => '<!doctype html><html><head><meta charset="utf-8"><title>Mini</title></head><body>' + body + '</body></html>';
   const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://x');
     hits[u.pathname] = (hits[u.pathname] || 0) + 1;
     const send = (type, body) => { res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
     if (u.pathname === '/x.png') return send('image/png', PNG);
+    if (u.pathname === '/icons.svg') return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="i" viewBox="0 0 8 8"><circle cx="4" cy="4" r="4"/></symbol><symbol id="m" viewBox="0 0 8 8"><rect width="8" height="8"/></symbol></svg>');
+    if (u.pathname === '/fonts/f.woff2') return send('font/woff2', 'wOF2-not-a-real-font');
+    if (u.pathname === '/clip.mp4') { res.writeHead(200, { 'content-type': 'video/mp4', 'cache-control': 'no-store' }); return res.end(Buffer.alloc(0)); }
+    // 图标雪碧图：同一个图标文件的三种写法（相对、根相对、带源站自己主机名的绝对地址），地址后面都跟着 #编号
+    if (u.pathname === '/sprite.html') return send('text/html; charset=utf-8', page('<svg width="8" height="8" xmlns="http://www.w3.org/2000/svg"><use id="a" href="icons.svg#i"></use><use id="b" href="/icons.svg#i"></use><use id="c" href="' + self + '/icons.svg#i"></use><use id="d" xlink:href="icons.svg#i"></use></svg>'
+      + '<video id="v" width="8" height="8" src="clip.mp4#t=7" preload="none"></video>'
+      + '<style>@font-face{font-family:F;src:url(fonts/f.woff2)} .m{font-family:F;mask-image:url(icons.svg#m)}</style><p class="m">icon</p>'));
     if (u.pathname === '/style.css') return send('text/css', 'body{color:rgb(1,2,3)}');
     if (u.pathname === '/theme.css') return send('text/css', 'p{color:rgb(4,5,6)}');
     if (u.pathname === '/away') { res.writeHead(302, { location: 'https://elsewhere.example/x' }); return res.end(); }
@@ -74,7 +81,8 @@ async function miniOrigin() {
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  return { url: 'http://127.0.0.1:' + server.address().port, hits, setOther: (u) => { other = u; }, close: async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)); } };
+  self = 'http://127.0.0.1:' + server.address().port;
+  return { url: self, hits, setOther: (u) => { other = u; }, close: async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)); } };
 }
 
 let chrome = '';
@@ -252,6 +260,21 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.match(doc.css, new RegExp('/m/o/' + Buffer.from(second.url).toString('base64url') + '/theme\\.css'));
     assert.match(doc.css, /h1\s*\{\s*font-weight:\s*bold/, 'an inline style block stays inline (as the browser serialises it)');
     assert.equal(second.hits['/theme.css'], 1);
+  });
+
+  await t.test('an address with a fragment keeps its fragment when it is rewritten: the icon of a sprite (written relative, from the root, or with the origin’s own host name), a time in a video, in a style block too; a font is an in-site file like any other', async (t) => {
+    const engine = createEngine(opts(mini.url + '/'));
+    t.after(() => engine.close());
+    const doc = await engine.capture({ path: '/sprite.html', data: async () => null });
+    const tag = (id) => (doc.html.match(new RegExp('<[a-z]+[^>]*\\sid="' + id + '"[^>]*>')) || ['(no ' + id + ')'])[0];
+    assert.match(tag('a'), / href="\/m\/icons\.svg#i"/, 'relative: the icon file is asked for through /m/ and the number of the icon stays');
+    assert.match(tag('b'), / href="\/m\/icons\.svg#i"/, 'from the root');
+    assert.match(tag('c'), / href="\/m\/icons\.svg#i"/, 'with the origin’s host name');
+    assert.match(tag('d'), / xlink:href="\/m\/icons\.svg#i"/);
+    assert.match(tag('v'), / src="\/m\/clip\.mp4#t=7"/, 'a video asked to start at a moment');
+    assert.match(doc.css, /url\("?\/m\/icons\.svg#m"?\)/, 'in a style block');
+    assert.match(doc.css, /url\("?\/m\/fonts\/f\.woff2"?\)/, 'a font of the origin');
+    assert.ok(mini.hits['/icons.svg'] >= 1, 'the browser went for the icon file at the origin');
   });
 
   await t.test('the stand-in storage is written before page scripts run, and only into documents of the origin', async (t) => {
