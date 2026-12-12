@@ -225,12 +225,15 @@ async function startStack(opts) {
   const engine = local ? { port: 0, stats: null, close: async () => {} } : await startCollector(origin.url, url, chrome, o.keepMs);
   const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
     RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
-    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph
+    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）
   if (!o.templates) delete env.RBI_TEMPLATE_ACCOUNTS; // 环境里不该带着别的模板账号
   if (!o.prefetch) delete env.RBI_PREFETCH;
   if (!o.reach) delete env.RBI_REACH;
   if (!o.morph) delete env.RBI_MORPH;
   if (!o.keepMs) delete env.RBI_KEEP_PAGE_MS;
+  if (!o.pageCacheMax) delete env.RBI_PAGE_CACHE_MAX;
+  if (!o.pageTtlMs) delete env.RBI_PAGE_TTL_MS;
+  if (!o.noShapes) delete env.RBI_SHAPES;
   if (!local) delete env.RBI_ENGINE; // 环境里不该带着别的接法
   const child = spawn(process.execPath, ['edge.js'], { cwd: EDGE_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const logs = [];

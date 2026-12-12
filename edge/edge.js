@@ -413,7 +413,14 @@ function cachedPage(key, make) {
   pageCache.set(key, entry);
   return entry.promise;
 }
-const gzOf = (buf) => new Promise((resolve) => zlib.gzip(buf, { level: 6 }, (e, out) => resolve(e ? null : out)));
+// 压着发。访客的浏览器收得下 br 就给 br（更小），不然收得下 gzip 就给 gzip，都不收的原样给（见 sendBuffer 的 encOf）。
+//   压一次、留着用：同一份东西先后用几种问法要，各压各的（见 onceOn）。br 的质量取 5：和 gzip 的 6 差不多的工夫，小一到两成
+const pack = {
+  gzip: (buf) => new Promise((resolve) => zlib.gzip(buf, { level: 6 }, (e, out) => resolve(e ? null : out))),
+  br: (buf) => new Promise((resolve) => zlib.brotliCompress(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }, (e, out) => resolve(e ? null : out))),
+};
+const encOf = (accept) => (/\bbr\b/.test(accept) ? 'br' : /\bgzip\b/.test(accept) ? 'gzip' : '');
+const packOf = (body, enc) => pack[enc](body);
 
 // ---------- 访客能拿到的文档 ----------
 const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -926,17 +933,18 @@ async function asset(req, res, pathname) {
     assetBytes += up.body.length;
   }
   stats.assetBytes += up.body.length;
-  return sendBuffer(res, req, 200, up.body, headers, /^(?:text\/|image\/svg\+xml)/.test(ct) ? gzOf : null);
+    return sendBuffer(res, req, 200, up.body, headers, /^(?:text\/|image\/svg\+xml)/.test(ct) ? packOf : null);
 }
 
 // ---------- 应答 ----------
-// 大的回答（页面）访客的浏览器收得下 gzip 就压着发。gz 是“压一次”的函数：收下的页面跟着缓存走，之后的人直接给压好的那份
+// 大的回答（页面、脚本、样式这些文字类的）访客的浏览器收得下哪种压缩就压着发（见 encOf）。gz 是“压一次”的函数 gz(body, enc)：收下的页面跟着缓存走，之后的人直接给压好的那份
 function sendBuffer(res, req, status, body, headers, gz) {
   const head = req.method === 'HEAD';
-  if (gz && body.length >= 2048 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
-    gz(body).then((out) => {
+  const enc = gz && body.length >= 2048 ? encOf(String(req.headers['accept-encoding'] || '')) : '';
+  if (gz && enc) {
+    gz(body, enc).then((out) => {
       if (res.headersSent) return;
-      if (out && out.length < body.length) { res.writeHead(status, { ...headers, 'content-encoding': 'gzip', vary: 'Accept-Encoding', 'content-length': out.length }); res.end(head ? undefined : out); return; }
+      if (out && out.length < body.length) { res.writeHead(status, { ...headers, 'content-encoding': enc, vary: 'Accept-Encoding', 'content-length': out.length }); res.end(head ? undefined : out); return; }
       res.writeHead(status, { ...headers, 'content-length': body.length }); res.end(head ? undefined : body);
     }, () => { if (!res.headersSent) { res.writeHead(status, { ...headers, 'content-length': body.length }); res.end(head ? undefined : body); } });
     return;
@@ -956,8 +964,8 @@ const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8', 'cache-contro
 function sendHtml(res, req, doc, landed, gz) {
   return sendBuffer(res, req, 200, doc, { ...HTML_HEADERS, ...(landed ? { 'x-rbi-page': landed } : {}) }, gz || null);
 }
-// 压一次、留着用的函数。缺省压进 holder.gz；要分开放（同一份页面既是接口回答又是文档）就指明字段
-const onceOn = (holder, field) => { const f = (body) => holder[field] || (holder[field] = gzOf(body).then((out) => out, () => { holder[field] = null; return null; })); return f; }; // 没压出来就下次再试
+// 压一次、留着用的函数（按压缩办法各压各的）。缺省压进 holder.gz；要分开放（同一份页面既是接口回答又是文档）就指明字段
+const onceOn = (holder, field) => { const f = (body, enc) => { const h = holder[field] || (holder[field] = {}); return h[enc] || (h[enc] = pack[enc](body).then((out) => out, () => { h[enc] = null; return null; })); }; return f; }; // 没压出来就下次再试
 const once = (holder) => onceOn(holder, 'gz');
 function readJson(req, limit) {
   return new Promise((resolve, reject) => {
