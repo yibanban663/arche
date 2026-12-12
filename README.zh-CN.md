@@ -72,6 +72,7 @@ service/   收 DOM 的服务：替边缘开着引擎，只挂在内部网络上 
 edge/      对人的那一层：登录、会话、真凭证、按角色留样子、发出前的净化、
            访客固定脚本、站点配置                                                      docs/EDGE.md
 docs/      standing.md 是完工路线和检查
+           ux-two-days.md 是两天的体验计划（#94）和做出来的结果
 test/      不启动浏览器的单测，和对着合成源站的真浏览器用例                          test/README.md
 ```
 
