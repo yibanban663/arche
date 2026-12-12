@@ -393,6 +393,23 @@ test('a status word where the real data has one status, in a long list: the swap
   assert.ok(mixed.stats.blanked === 1 && bare(shape.fillShape(mixed, { json: [meOf(WW), { things: [{ id: 9, name: 'Zeta', word: 'Plain' }] }], pathSegs: [], scrub: null }).html).endsWith('<i></i></li></ul>'), 'that cell is left empty, as before');
 });
 
+test('a cell whose text carries a blank the page leaves at its end (“/ 5 notes ” with a no-break space): checked row by row the way the list is filled, the page’s text and the filled text are compared with the blanks at both ends left off — as everywhere else. The cell is a slot; it used to be left empty because one side was trimmed and the other was not', () => {
+  const opts = (text) => Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480, perturbed: true }, text ? { text: true } : {});
+  const row = (id, name, notes) => ({ id, name, notes });
+  const A = [row(31, 'Birch', 1234), row(12, 'Cedar', 4567), row(53, 'Acorn', 8901), row(24, 'Elm', 2345), row(45, 'Delta', 6789)]; // 四位数：原来的办法（值 → 位置）就找得到，不靠开关
+  const page = (items) => '<ul>' + items.slice().sort((x, y) => (x.name < y.name ? -1 : 1)).map((it) => '<li><b>' + it.name + '</b><s>/ ' + it.notes + ' notes\u00a0</s></li>').join('') + '</ul>'; // 页面在末尾留一个不换行的空格
+  const rec = (items) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(ZS)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: page(items) }, star });
+  const pert = perturb.create(); pert.keep = 'admin';
+  const blank = (s) => s.replace(/&nbsp;|\u00a0/g, ' ');
+  const want = '<ul><li><b>Eta</b><s>/ 7890 notes </s></li><li><b>Zeta</b><s>/ 3456 notes </s></li></ul>';
+  const mine = [row(77, 'Zeta', 3456), row(88, 'Eta', 7890)];
+  const on = shape.extract(rec(A), rec(pert.json({ things: A }).things), 'single', opts(true));
+  assert.deepEqual([on.stats.lists, on.stats.blanked], [1, 0], 'the list stays and the cell is a slot: ' + on.notes.join(' | '));
+  assert.equal(blank(bare(shape.fillShape(on, { json: [meOf(WW), { things: mine }], pathSegs: [], scrub: null }).html)), want, 'his own number, the page’s blank at the end kept');
+  const off = shape.extract(rec(A), rec(pert.json({ things: A }).things), 'single', opts(false));
+  assert.deepEqual([off.stats.blanked, blank(bare(shape.fillShape(off, { json: [meOf(WW), { things: mine }], pathSegs: [], scrub: null }).html))], [0, want], 'with it off the same: the value is in the answer as it is: ' + off.notes.join(' | '));
+});
+
 test('numbers: shown as they are in the answer → slots (also inside links); an API address that embeds the account’s own id', () => {
   const things = (user, id) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify({ id: user.id, display_name: user.display_name }) }, { url: '/api/things', body: JSON.stringify({ things: [{ id, name: 'Alpha' }] }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: `<a href="/things/${id}">Open</a><b>Item ${id}</b><span class="who">${user.display_name}</span>` }, star });
   const s = pair(things(ZS, 100), things(LS, 56));
