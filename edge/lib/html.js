@@ -43,7 +43,9 @@ function parse(src) {
       const name = src.slice(i + 2, j).toLowerCase();
       while (j < n && src[j] !== '>') j++;
       i = j + 1;
-      for (let s = stack.length - 1; s > 0; s--) if (stack[s].tag === name) { stack.length = s; break; }
+      // 图形里的元素名有大小写（linearGradient、clipPath、feGaussianBlur）：开始标签留着原样，配对时两边都不分大小写。
+      // 以前按原样比，这种元素的结束标签配不上，它后面的兄弟元素全成了它的子元素（比如跟着 clipPath 的图形不再画出来）
+      for (let s = stack.length - 1; s > 0; s--) if (stack[s].tag.toLowerCase() === name) { stack.length = s; break; }
       continue;
     }
     if (!/[A-Za-z]/.test(src[i + 1])) { push({ t: 'text', v: '<' }); i++; continue; }

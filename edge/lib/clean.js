@@ -4,6 +4,7 @@
 //   元素不留：script、noscript、template、iframe、frame、frameset、object、embed、applet、base、link、meta
 //   属性不留：事件属性、srcdoc；取值是 javascript: 一类协议的；外站的资源地址（带协议、带主机名的，和引擎改写成的 /m/o/…、/m/x/…；源站自己的绝对地址改成只有路径的写法）。
 //     srcset 里只留站内的那几格；data: 的图片留给 src、srcset、poster
+//   内嵌图形（svg）整个留着：指到页里（#编号）、指到站内文件（/m/…#编号）的照留；动画元素改的是事件属性的不留
 //   样式（style 属性、<style>、样式段）里：外站的 url( )、@import、expression( ) 一类不留
 //   文字：写回时照 HTML 转义；标签之间文字里的源站地址由调用方给的 scrub 换掉（属性值不换）
 // 只做纯计算。解析不了的抛错（reason = clean）：这一页不给。
@@ -112,7 +113,7 @@ function keepAttr(tag, name, value, count) {
   if (low === 'srcdoc') { count.el.iframe = (count.el.iframe || 0) + 1; return undefined; }
   const flat = String(value).replace(/[\t\n\r\f]/g, '').replace(/^[\u0000-\u0020]+/, '');
   if (SCRIPT_SCHEME.test(flat)) { count.scheme++; return undefined; } // javascript: 一类：写在哪个属性里都不留
-  if (ANIMATE.has(el) && ANY_SCHEME.test(flat)) { count.scheme++; return undefined; }
+  if (ANIMATE.has(el) && low !== 'attributename' && ANY_SCHEME.test(flat)) { count.scheme++; return undefined; } // attributeName 说的是改哪个属性，不是地址（老写法 xlink:href 里带着冒号）
   if (low === 'srcset') { const kept = srcset(flat, count); return kept === null ? undefined : kept; }
   if (low === 'style') return decls(flat, count);
   // 给脚本读的 data-* 属性：取值是个地址的（带协议的、外站的、引擎改写的外站地址）也按地址算——访客那边没有脚本去读它。
@@ -133,6 +134,8 @@ function walk(nodes, count, scrub) {
     if (!n.tag) { out.push({ t: 'text', v: scrub ? scrub(String(n.v)) : String(n.v) }); continue; }
     const low = n.tag.toLowerCase();
     if (DROP_EL.has(low)) { count.el[low] = (count.el[low] || 0) + 1; continue; }
+    // 动画改的是事件属性（<animate attributeName="onclick" to="…">）：这是换一条路往页面上写事件属性，整个元素不留
+    if (ANIMATE.has(low) && (n.a || []).some(([name, value]) => String(name).toLowerCase() === 'attributename' && /^on/i.test(norm(value)))) { count.event++; continue; }
     const el = { tag: n.tag, a: [], c: low === 'style' ? [{ t: 'text', v: cssText((n.c || []).map((x) => (x.tag ? '' : String(x.v))).join(''), count), raw: true }] : walk(n.c, count, scrub) };
     const seen = new Set();
     for (const [name, value] of n.a || []) {

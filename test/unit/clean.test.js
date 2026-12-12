@@ -78,3 +78,20 @@ test('SVG paint and filter attributes that point to another document are treated
   assert.equal(out.cleaned.css, 1);
   assert.equal(out.cleaned.el.portal, 1);
 });
+
+test('inline graphics stay whole: an icon of the page (#id) and of an icon file of the site (/m/…#id), paint that points at something of the page, an animation of it (the attribute it changes named the new way or the old xlink: way)', () => {
+  const keep = '<svg viewBox="0 0 8 8"><defs><linearGradient id="g"><stop offset="0" stop-color="red"></stop></linearGradient><symbol id="s"><path d="M0 0h8v8z"></path></symbol></defs><use href="#s"></use><use xlink:href="#s"></use><use href="/m/assets/icons.svg#i"></use><use xlink:href="/m/assets/icons.svg#j"></use><rect fill="url(#g)" clip-path="url(#cut)" mask="url(#m)" filter="url(#f)" stroke="red"></rect><image href="/m/img/q.png" width="4" height="4"></image><use id="u" href="#a"><animate attributeName="xlink:href" values="#a;#b" dur="1s" repeatCount="indefinite"></animate></use></svg>';
+  const out = run(keep);
+  assert.equal(out.html, keep, out.html);
+  assert.equal(JSON.stringify(out.cleaned), '{"pages":1,"el":{},"event":0,"scheme":0,"url":0,"css":0}');
+});
+
+test('inline graphics: what points off site, at a script or at an event still does not go out — a script in the svg, an icon file of another host, an address in the engine’s rewritten form of other hosts, an animation that would change an attribute into a script, an animation that writes an event attribute', () => {
+  const out = run('<svg><script>alert(4)</script><use href="javascript:alert(1)"></use><use onclick="x()" href="#s"></use><a xlink:href="javascript:alert(2)"><rect width="1" height="1"></rect></a><use href="https://elsewhere.example/icons.svg#k"></use><use xlink:href="//elsewhere.example/icons.svg#l"></use><image href="https://elsewhere.example/p.png"></image><feImage href="https://elsewhere.example/i.png"></feImage><mpath xlink:href="javascript:alert(9)"></mpath><use href="/m/o/aHR0cDovL2Vsc2V3aGVyZS9pY29ucy5zdmci#z"></use><rect fill="url(https://elsewhere.example/p.svg#g)"></rect><animate attributeName="href" values="javascript:alert(3)"></animate><rect id="r" width="2" height="2"></rect><animate attributeName="onclick" to="alert(8)"></animate><set attributeName="ONLOAD" to="alert(10)"></set><animateTransform attributeName=" onmouseover" values="alert(12)"></animateTransform><animateMotion attributeName="onfocusin" to="alert(13)"></animateMotion><rect width="2" height="2" fill="black" onload="z()"></rect></svg>');
+  assert.equal(out.html, '<svg><use></use><use href="#s"></use><a><rect width="1" height="1"></rect></a><use></use><use></use><image></image><feImage></feImage><mpath></mpath><use></use><rect fill="none"></rect><animate attributeName="href"></animate><rect id="r" width="2" height="2"></rect><rect width="2" height="2" fill="black"></rect></svg>', out.html);
+  assert.equal(out.cleaned.el.script, 1);
+  assert.equal(out.cleaned.scheme, 4, 'javascript: in the href of an icon, of a link in the svg, of a path to follow, in what an animation would change the href into');
+  assert.equal(out.cleaned.url, 5, 'an icon file of another host (two ways of writing it), a picture and a filter picture of another host, the engine’s rewritten form of another host');
+  assert.equal(out.cleaned.css, 1);
+  assert.equal(out.cleaned.event, 6, 'two event attributes, four animations that write one');
+});
