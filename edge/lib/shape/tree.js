@@ -688,10 +688,29 @@ function reconcile(row, rowsA, rowsB, ea, eb, path, tz, zA, zB, ctx) {
         const k = q.k !== undefined ? q.k : q[0], ptr = q.ptr !== undefined ? q.ptr : q[1];
         for (const t of (q === s ? [s.num].concat(s.numAlts || []) : [q[2] || s.num])) if (!cands.some((c) => c.k === k && c.ptr === ptr && ops.num.same(c.t, t))) cands.push({ k, ptr, t });
       }
-      const keep = cands.filter((c) => {
+      const shown = (c) => { // 这一处照这种写法，对每一行（这一行的答复里有这个值的）都填得出页面上实际的字
         for (let j = 0; j < es.length; j++) { if (!fits[j]) continue; const v = val({ k: c.k, ptr: c.ptr, num: c.t }, es[j]); if (v !== null && texts[j].trim() !== segs.map((x) => (x === s ? v : x)).join('').trim()) return false; }
         return true;
-      });
+      };
+      const keep = cands.filter(shown);
+      // 带量级单位的（见 shape/num.js 的 tiers）：底行上只见得到它那一档（万）。别的行够上了更大的一档的（底行 12.3万，别的行 2.3亿），
+      // 照那一行写的字把那一档补上，再拿每一行核。前后的字对不上的行、值不是数的行不拿来补
+      const pre = typeof segs[0] === 'string' ? segs[0] : '', suf = typeof segs[segs.length - 1] === 'string' ? segs[segs.length - 1] : '';
+      for (const c of cands) {
+        if (!c.t.tiers || keep.includes(c)) continue;
+        for (let j = 0; j < es.length; j++) {
+          if (!fits[j]) continue;
+          const text = texts[j].trim();
+          if ((pre && text.indexOf(pre) !== 0) || (suf && text.slice(text.length - suf.length) !== suf)) continue;
+          const n = ops.num.numberOf(getPtr(es[j], c.ptr));
+          if (!isFinite(n)) continue;
+          for (const y of ops.num.ways(n, text.slice(pre.length, text.length - suf.length))) {
+            const m = ops.num.merge(c.t, y);
+            if (!m || m.tiers.length <= c.t.tiers.length) continue;
+            if (!keep.some((x) => ops.num.same(x.t, m)) && shown({ k: c.k, ptr: c.ptr, t: m })) keep.push({ k: c.k, ptr: c.ptr, t: m });
+          }
+        }
+      }
       if (!keep.length) { const i = up.c.indexOf(tn); if (i >= 0) up.c[i] = { t: 'blank' }; ops.note(ctx, path, 'num-blank', ' places=' + cands.length + ' rows=' + es.length); continue; } // 哪一处都填不出某一行的字：这一格留空，其余的格照常
       const best = keep[0];
       s.k = best.k; s.ptr = best.ptr; s.num = best.t;
