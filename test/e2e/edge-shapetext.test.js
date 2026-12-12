@@ -2,7 +2,7 @@
 // 样子里认“页面自己写出来的字”（docs/EDGE.md“页面自己写出来的字”，RBI_SHAPE_TEXT，缺省关着）。不开浏览器：只看边缘给的文档。
 //   合成站点的 /wallet 页把接口给的余额照自己的写法写出来（千分位、两位小数）；/deals 页是一张列表，每行的状态是页面照答复里的值写出来的字。
 //   答复里都没有页面上这个字，对不上答复的哪个值，原来这些格子留空。
-//   开着：同角色的另一个人拿到的还是按样子填好的页，写着他自己的余额、他每一行的状态；关着（缺省）：这些格子是空的，跟原来一样。
+//   开着：同角色的另一个人拿到的还是按样子填好的页，写着他自己的余额、他每一行的状态（连着跟着状态变的 class）；关着（缺省）：这些格子是空的，跟原来一样。
 //   样子只有一个账号的做法抠出来（第二份是换了数据收的：见 docs/role-shape.md）。样子文件里没有谁的余额和名字
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -11,6 +11,9 @@ const { startStack, stripClock } = require('../support/stack');
 const CELL = /<b id="bal"([^>]*)>([^<]*)<\/b>/; // 余额那一格
 const LIST = /<ul class="deals">[\s\S]*?<\/ul>/; // 那张列表（里面没有别的列表）
 const bare = (h) => String(h).replace(/ data-xy-id="r[0-9]+"/g, ''); // 填好的文档带着边缘自己编的元素编号：比标签之前先去掉
+// 那张列表填出来的样子：三行的状态字和它的 class（[字, 跟着变的那个类名]）
+const NAMES = ['Charlie', 'Charm', 'Chinook'];
+const rows = (...cells) => '<ul class="deals">' + cells.map((c, i) => '<li><b>' + NAMES[i] + '</b><i class="st' + (c[1] ? ' ' + c[1] : '') + '">' + c[0] + '</i></li>').join('') + '</ul>';
 async function pages(o) {
   const stack = await startStack(o);
   try {
@@ -34,9 +37,8 @@ async function pages(o) {
   } finally { await stack.stop(); }
 }
 
-test('the text a page writes itself (RBI_SHAPE_TEXT, off by default): on, a third person of the role gets his own amount and his own row statuses, written the page’s way, in the pages filled from the shape; off, those cells are empty as before — the rest of the document is the same', { timeout: 900000 }, async () => {
+test('the text a page writes itself (RBI_SHAPE_TEXT, off by default): on, a third person of the role gets his own amount and his own row statuses with the class that follows the status, written the page’s way, in the pages filled from the shape; off, those cells are empty as before — the rest of the document is the same', { timeout: 900000 }, async () => {
   const off = await pages({}), on = await pages({ shapeText: true });
-  const rows = (a, b, c) => '<ul class="deals"><li><b>Charlie</b><small>' + a + '</small></li><li><b>Charm</b><small>' + b + '</small></li><li><b>Chinook</b><small>' + c + '</small></li></ul>';
   for (const w of [off, on]) {
     assert.deepEqual(w.filled, [true, true], 'both filled from the shape');
     assert.ok(bare(w.html).indexOf('<h1>Wallet</h1><p class="bal">Balance: <b id="bal">') >= 0, 'the page around the cell is there: ' + bare(w.html).slice(0, 900));
@@ -46,8 +48,8 @@ test('the text a page writes itself (RBI_SHAPE_TEXT, off by default): on, a thir
   assert.equal(off.cell, '', 'off: the amount is left empty');
   assert.deepEqual([off.nums, off.enums, on.nums, on.enums], [0, 0, 1, 1], 'the counts say how many cells are amounts and status words the page wrote');
   assert.equal(on.cell, '987,654.25', 'on: his own amount, the way the page writes it');
-  assert.equal(off.list, rows('', '', ''), 'off: the status cells are left empty');
-  assert.equal(on.list, rows('Stopped', 'Running', ''), 'on: his own statuses the page’s way; a status the table never saw: empty');
-  assert.ok(on.shapes.indexOf('Running') >= 0 && on.shapes.indexOf('Stopped') >= 0, 'the table keeps the page’s own words');
+  assert.equal(off.list, rows([''], [''], ['']), 'off: the status cells are left empty, and only the class every row has stays');
+  assert.equal(on.list, rows(['Stopped', 'st-off'], ['Running', 'st-on'], ['']), 'on: his own statuses the page’s way, with the class that follows; a status the table never saw: empty, only the class every row has');
+  assert.ok(on.shapes.indexOf('Running') >= 0 && on.shapes.indexOf('Stopped') >= 0 && on.shapes.indexOf('st-on') >= 0, 'the tables keep the page’s own words and class names');
   assert.equal(stripClock(on.html), stripClock(off.html).replace(CELL, '<b id="bal"$1>987,654.25</b>'), 'apart from that cell the two documents are the same');
 });

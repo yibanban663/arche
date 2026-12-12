@@ -307,6 +307,7 @@ function listNode(rowsA, rowsB, a, ctx, path, start) {
     const blanks0 = ctx.blanked; // 核对每一行以后留空的格记在整页的账上，行里的留空数要加上这一段
     try { checkRows(row, rowsA, ea2, rowPath, ctx, 'A'); checkRows(row, rowsB, eb2, rowPath, ctx, 'B'); } catch (e) { if (e.reason === 'text' || e.reason === 'list') { e.real = true; last = e; ctx.rowFail = e; note('check ' + String(e.at || '').slice(rowPath.length) + ' ' + String(e.info || '').replace(/^node=\S+/, '').replace(/arrays=\d+ lens=[\d,]*/, '').slice(0, 110), arr); continue; } throw e; } // 留空以后行样子里一个槽都不剩：这个数组不对
     const rowBlank = rowCtx.blanked + (ctx.blanked - blanks0);
+    blankKinds(row, rowsA, rowsB, rowPath, ctx); // 排查用：留空的格，两份各行的字长什么样（只有字符类别的骨架和见过几行）
     ops.pageNote(ctx, rowPath, 'list', ' rows=' + rowsA.length + '/' + rowsB.length + ' cells=' + rowCtx.textCells + ' blank=' + rowBlank + (sort ? ' sorted' : '')); // 认出了一个列表：几行、几格文字、几格留空（只有个数）
     ctx.slots += rowCtx.slots; ctx.dropped += rowCtx.dropped; ctx.cuts += rowCtx.cuts; ctx.dateSlots += rowCtx.dateSlots || 0; ctx.numSlots = (ctx.numSlots || 0) + (rowCtx.numSlots || 0); ctx.enumSlots = (ctx.enumSlots || 0) + nEnum; ctx.blanked += rowCtx.blanked; ctx.textCells += rowCtx.textCells; ctx.tables += rowCtx.tables; ctx.lists++;
     ctx.listNote = [];
@@ -438,7 +439,7 @@ function rowCells(tpl, rows, elems, at, want) { // want：要哪几种格（缺�
         cellOf = (j) => (maps[j] && maps[j][bi] >= 0 ? kidsOf(rs[j])[maps[j][bi]] : null);
       } else { fits = rs.map((r) => !!r && i < kidsOf(r).length); cellOf = (j) => kidsOf(rs[j])[i]; }
       if (!fits.some(Boolean)) continue;
-      if (want ? want(tn) : tn.t === 'text' || tn.x) out.push({ tn, up: t, at: p + '/' + i, texts: rs.map((r, j) => (fits[j] ? String((cellOf(j) || {}).v || '') : '')), es, fits });
+      if (want ? want(tn) : tn.t === 'text' || tn.x) out.push({ tn, up: t, at: p + '/' + i, texts: rs.map((r, j) => (fits[j] ? String((cellOf(j) || {}).v || '') : '')), es, fits, els: rs }); // els：各行的这一格（照一个值写出来的字外面那个元素的 class 跟着值变不改，要看它）
       else if (tn.e) {
         const next = [], es2 = [];
         rs.forEach((r, j) => { if (!fits[j]) return; const c = cellOf(j); if (c) { next.push(c); es2.push(es[j]); } });
@@ -720,6 +721,17 @@ function reconcile(row, rowsA, rowsB, ea, eb, path, tz, zA, zB, ctx) {
   }
 }
 
+// 排查用：行样子里留空的每一格，两份各行的字长什么样——字符类别的骨架和各见过几行（看不出写了什么）
+function blankKinds(row, rowsA, rowsB, path, ctx) {
+  const blank = (tn) => tn.t === 'blank';
+  const there = new Map(rowCells(row, rowsB, rowsB.map(() => null), path, blank).map((c) => [c.tn, c]));
+  for (const c of rowCells(row, rowsA, rowsA.map(() => null), path, blank)) {
+    const count = new Map();
+    for (const t of c.texts.concat((there.get(c.tn) || { texts: [] }).texts)) { const s = ops.skeleton(t); if (s) count.set(s, (count.get(s) || 0) + 1); }
+    const top = [...count].sort((x, y) => y[1] - x[1]);
+    ops.pageNote(ctx, c.at, 'blank-kinds', ' ' + top.slice(0, 6).map(([s, n]) => s + ' x' + n).join(', ') + (top.length > 6 ? ' (+' + (top.length - 6) + ' more)' : ''));
+  }
+}
 // ---------- 页面照一个值写出来的字 ----------
 // 行里的一格是页面脚本照这一行某个字段的值写出来的字（状态 Running / Stopped）。答复里没有这个字，原来的办法绑不上，这一格留空；
 // 两份底行上碰巧写的是同一个字的，样子里先留着这个字，核对每一行（checkRows）时才看得出别的行不一样、留空。核对之前先看一遍：说得成对照表的，这一格就是槽
@@ -754,6 +766,7 @@ function enumCells(row, rowsA, rowsB, ea, eb, path, k, ctx, rowCtx, tell) {
     return ok;
   };
   let found = 0;
+  const keyOf = (raw) => ops.groupId(ops.sortKey(raw, ctx.tzMin) || ['x', String(raw)]); // 一个值的记号：文字记摘要，数字、真假照大小（和给访客填的时候同一个算法）
   for (const here of mine) {
     const { tn, up } = here, there = other.get(tn);
     if (!there || up.c.indexOf(tn) < 0 || (up.a || []).some((x) => x[0] === 'data-rbi-rel')) continue;
@@ -768,7 +781,7 @@ function enumCells(row, rowsA, rowsB, ea, eb, path, k, ctx, rowCtx, tell) {
           if (!cell.fits[j]) continue;
           const raw = getPtr(cell.es[j], p), label = cell.texts[j].trim();
           if (raw === null || raw === undefined || typeof raw === 'object' || !label || !labelOk(label) || label === String(raw)) { ok = false; break; }
-          const key = ops.groupId(ops.sortKey(raw, ctx.tzMin) || ['x', String(raw)]);
+          const key = keyOf(raw);
           if (table.has(key) ? table.get(key) !== label : table.size >= 400) { ok = false; break; } // 同一个值写出来的字不一样；值的种类太多
           table.set(key, label);
           const was = seen.get(key) || [0, 0];
@@ -785,12 +798,42 @@ function enumCells(row, rowsA, rowsB, ea, eb, path, k, ctx, rowCtx, tell) {
     const slot = { k, ptr: cands[0].ptr, enum: cands[0].table };
     if (cands.length > 1) slot.alt = cands.slice(1).map((x) => [k, x.ptr, x.table]);
     up.c[up.c.indexOf(tn)] = { x: [slot] };
+    const worn = badgeClass(sides, cands[0], k, keyOf, labelOk); // 徽章：这一格外面那个元素的 class 也照这一个值变
+    if (worn) { const i = up.a.findIndex((x) => x[0] === 'class'); if (i >= 0) up.a.splice(i, 1); up.a.push(['class', worn]); }
     rowCtx.slots++;
     if (!fixed && rowCtx.blanked > 0) rowCtx.blanked--;
     found++;
-    tell('enum values=' + cands[0].table.length + ' places=' + cands.length + ' rows=' + here.es.length + '/' + there.es.length);
+    tell('enum values=' + cands[0].table.length + ' places=' + cands.length + ' rows=' + here.es.length + '/' + there.es.length + (worn ? ' class' : ''));
   }
   return found;
+}
+// 徽章：照一个值写出来的那一格，外面那个元素的 class 也照这个值变（badge on / badge off）。两份底行都有的类名原来就留在元素上，跟着值变的那几个没了（颜色、底色跟着丢）。
+// 各值的 class 在每一行上都一样、类名都是页面自己的（不是答复里的值）、跟着值变的那一段不是空的，才对得出：回 class 的值（固定的一段、照同一张对照表写的一段、固定的一段），对不出回 null
+function badgeClass(sides, cand, k, keyOf, own) {
+  const keys = new Set(cand.table.map((x) => x[0])), worn = new Map();
+  for (const [cell] of sides) {
+    for (let j = 0; j < cell.es.length; j++) {
+      if (!cell.fits[j]) continue;
+      const raw = getPtr(cell.es[j], cand.ptr), key = keyOf(raw);
+      if (!keys.has(key)) continue; // 这个值不在表里（换过的数据、只见过一行的）：说不上它的 class
+      const tokens = String(html.attr(cell.els[j], 'class') || '').trim().split(/\s+/).filter(Boolean);
+      if (!tokens.length || !tokens.every((t) => t !== String(raw) && /^[A-Za-z_][\w-]*$/.test(t) && own(t)) || (worn.has(key) && worn.get(key).join(' ') !== tokens.join(' '))) return null; // 同一个值的 class 在两行上不一样；类名不是页面自己的
+      worn.set(key, tokens);
+    }
+  }
+  if (worn.size !== keys.size) return null;
+  const lists = [...worn.values()];
+  let pre = 0;
+  while (lists.every((l) => l[pre] !== undefined && l[pre] === lists[0][pre])) pre++;
+  let suf = 0;
+  while (lists.every((l) => l.length - 1 - suf >= pre && l[l.length - 1 - suf] === lists[0][lists[0].length - 1 - suf])) suf++;
+  const mid = (l) => l.slice(pre, l.length - suf).join(' ');
+  if (lists.every((l) => !mid(l))) return null;
+  const parts = [];
+  if (pre) parts.push(lists[0].slice(0, pre).join(' ') + ' ');
+  parts.push({ k, ptr: cand.ptr, enum: [...worn].map(([key, l]) => [key, mid(l)]) });
+  if (suf) parts.push(' ' + lists[0].slice(lists[0].length - suf).join(' '));
+  return parts;
 }
 
   ops.alignEl = alignEl;
