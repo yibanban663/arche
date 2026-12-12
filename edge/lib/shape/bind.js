@@ -143,7 +143,7 @@ function bindDiff(va, vb, ctx) {
 // 两份上的字各是“一段字 + 一个数 + 一段字”（见 shape/num.js 的 split），前后的字两边相同；这个数是答复里同一个位置的值照同一种写法写出来的
 // → 数字槽 { k, ptr, num: 写法 }。两份的写法合不成一种的不算。整页里有好几个值都说得通的：说不清是哪一个，不算（这一格照旧留空）；
 // 行里的都记上（alt），拿每一行再核（见 tree.js 的 reconcile）。写法有两种都说得通的（小数位正好是值自己的）记成 numAlts，行里核；不在行里的按头一种
-const NUMY = /[.,%]/; // 快速筛：千分位、小数位、百分号一样都没有的字不归这里
+const NUMY = /[.,%]|[\u4e00-\u9fff\u3400-\u4dbfKkMGT]$/; // 快速筛：千分位、小数位、百分号一样都没有、末尾也不像带单位的字不归这里
 const NUM_LISTS = new WeakMap(); // 这一次对齐里两份各自的答复中所有的数：算一次记在 ctx 上
 function numListOf(ctx, side) {
   let memo = NUM_LISTS.get(ctx);
@@ -176,7 +176,7 @@ function numListOf(ctx, side) {
 function numSlot(va, vb, ctx) {
   if (!ctx.text) return null; // 没开（RBI_SHAPE_TEXT）：这种格子照旧留空
   if (!NUMY.test(va) || !NUMY.test(vb)) return null;
-  const a = ops.num.split(va), b = ops.num.split(vb);
+  const a = ops.num.split(va, true), b = ops.num.split(vb, true); // 带量级单位的数（12.3万）也认
   if (!a || !b || a.pre !== b.pre || a.suf !== b.suf) return null; // 数前后的字两边不一样：不是“固定文字包着一个数”
   const values = (side) => { // 位置 → 这一份在这个位置上取到过的各个值
     const m = new Map();
@@ -194,7 +194,7 @@ function numSlot(va, vb, ctx) {
       if (!was.length) continue;
       for (const v2 of lb) for (const y of ops.num.ways(v2, b.token)) for (const x of was) { const w = ops.num.merge(x, y); if (w && !both.some((z) => ops.num.same(z, w))) both.push(w); }
     }
-    if (both.length) { const sp = key.indexOf(' '); places.push({ k: +key.slice(0, sp), ptr: key.slice(sp + 1), ways: ops.num.settle(both) }); }
+    if (both.length) { const sp = key.indexOf(' '); places.push({ k: +key.slice(0, sp), ptr: key.slice(sp + 1), ways: ctx.rel ? rowWays(both) : ops.num.settle(both) }); }
   }
   if (!places.length) return null;
   if (places.length > 1 && !ctx.rel) return null;
@@ -205,6 +205,12 @@ function numSlot(va, vb, ctx) {
   ctx.numSlots = (ctx.numSlots || 0) + 1;
   return [].concat(a.pre ? [a.pre] : [], [slot], a.suf ? [a.suf] : []);
 }
+// 行里的写法：千分位看不出来的按分（同 settle）；带量级单位的两种都记着——底行的数不到四位数，看不出 1234.5万 分不分，拿每一行核
+const rowWays = (list) => {
+  const out = [];
+  for (const w0 of list) for (const g of w0.g ? [w0.g] : w0.tiers ? [',', ''] : [',']) { const w = w0.g ? w0 : Object.assign({}, w0, { g }); if (!out.some((z) => ops.num.same(z, w))) out.push(w); }
+  return out;
+};
 // 两边都是“时间写出来的字”（2026/12/10 18:02:14、12-10 18:02 这样的）：答复里同一个值（时间上的一刻）、同一种写法 → 时间槽 { k, ptr, date: 写法 }。
 // 写法从常见的那些里认，两份都得对得上。只认出一种才算数；认出好几种的（12/10 分不清是月日还是日月），在列表里再拿每一行核，不在列表里的不认。
 // 行里的值从数组的所有元素里找（换了数据的那份，页面上的次序会变）

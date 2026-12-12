@@ -343,6 +343,39 @@ test('what a real list page leaves empty — each one a slot with it on: a short
   assert.ok(off.stats.enums === 0 && off.stats.nums === 0 && off.stats.blanked >= 4, 'with it off these cells are left empty, as before: ' + off.notes.join(' | '));
 });
 
+test('a number with a magnitude unit (12.3万, 2.3亿; 856 written as it is): the power of ten is read off the numbers themselves — the repo has no table of units, the unit’s letter is the page’s own; trailing zeros the page leaves out are left out; a tier the two base rows never reach (2.3亿) is added from the rows that do; 1234.6万 not split by thousands is seen from the rows. With it off the cell stays empty; an amount in units that are not a power of ten (hours) stays empty either way', () => {
+  const opts = (text) => Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480, perturbed: true }, text ? { text: true } : {});
+  const row = (id, name, reads) => ({ id, name, reads });
+  const cut = (v, e) => { const x = Math.round(v / e * 10) / 10; return String(x % 1 ? x : Math.round(x)); }; // 最多一位小数，末尾的零不写（cut）
+  const fix = (v, e) => (v / e).toFixed(1); // 固定一位小数（fix）
+  // 页面自己的写法：一万以下原样写；一万以上除以一万（不分位）；有一亿这一档的，一亿以上除以一亿
+  const page = (items, style, withYi) => '<ul>' + items.slice().sort((x, y) => (x.name < y.name ? -1 : 1)).map((it) => '<li><b>' + it.name + '</b><i>' + (it.reads >= 1e8 && withYi ? style(it.reads, 1e8) + '亿' : it.reads >= 1e4 ? style(it.reads, 1e4) + '万' : String(it.reads)) + '</i></li>').join('') + '</ul>';
+  const rec = (items, style, withYi) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(ZS)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: page(items, style, withYi) }, star }); // 页面照名字排序：头一行是 3万（没有小数位）
+  const pert = perturb.create(); pert.keep = 'admin';
+  const mine = [row(77, 'Zeta', 25000), row(88, 'Eta', 30000), row(99, 'Iota', 856), row(66, 'Oak', 123456789)];
+  const fill = (s, items) => bare(shape.fillShape(s, { json: [meOf(WW), { things: items || mine }], pathSegs: [], scrub: null }).html);
+  const li = (name, cell) => '<li><b>' + name + '</b><i>' + cell + '</i></li>';
+  const A = [row(31, 'Birch', 123456), row(12, 'Cedar', 856), row(53, 'Acorn', 30000), row(24, 'Elm', 12345678), row(45, 'Delta', 9876543)];
+  const wan = shape.extract(rec(A, cut), rec(pert.json({ things: A }).things, cut), 'single', opts(true));
+  assert.deepEqual([wan.stats.lists, wan.stats.blanked], [1, 0], 'the list stays and nothing is left empty: ' + wan.notes.join(' | '));
+  assert.equal(fill(wan), '<ul>' + li('Eta', '3万') + li('Iota', '856') + li('Oak', '12345.7万') + li('Zeta', '2.5万') + '</ul>', 'his own number in the page’s own way: the zero the page leaves out is left out, 856 as it is, four digits before the decimal not split, a number past 100 million still in 万 (no row ever showed another tier)');
+  noSecrets(JSON.stringify(wan));
+  assert.ok(/"tiers":\[\[4,"万"\]\]/.test(JSON.stringify(wan.doc)) && !/"123456"|"9876543"|"12\.3"/.test(JSON.stringify(wan.doc)), 'the shape remembers the power of ten and the unit’s letter only, never a number: ' + JSON.stringify(wan.doc).slice(0, 400));
+  const fixed = shape.extract(rec(A, fix), rec(pert.json({ things: A }).things, fix), 'single', opts(true));
+  assert.equal(fixed.stats.blanked, 0, 'a page that always writes one decimal: a slot too: ' + fixed.notes.join(' | '));
+  assert.equal(fill(fixed), '<ul>' + li('Eta', '3.0万') + li('Iota', '856') + li('Oak', '12345.7万') + li('Zeta', '2.5万') + '</ul>', 'one decimal always, as this page writes it');
+  const two = A.concat([row(7, 'Fir', 230000000)]); // 底行都是万；亿只在别的行上见得到
+  const both = shape.extract(rec(two, cut, true), rec(pert.json({ things: two }).things, cut, true), 'single', opts(true));
+  assert.deepEqual([both.stats.blanked, fill(both)], [0, '<ul>' + li('Eta', '3万') + li('Iota', '856') + li('Oak', '1.2亿') + li('Zeta', '2.5万') + '</ul>'], 'the tier the base rows never reached is added from the rows that show it, and his 123456789 is written in 亿: ' + both.notes.join(' | '));
+  const off = shape.extract(rec(A, cut), rec(pert.json({ things: A }).things, cut), 'single', opts(false));
+  assert.ok(off.stats.nums === 0 && off.stats.blanked >= 1 && /<i><\/i>/.test(fill(off, [row(1, 'Ash', 123456)])), 'with it off the cell is left empty, as before: ' + off.notes.join(' | '));
+  // 不是十的整次方的“单位”（小时）：说不清怎么写，开着也不留别人的字
+  const ran = [Object.assign(row(31, 'Birch', 0), { ran: 7200 }), Object.assign(row(12, 'Cedar', 0), { ran: 5400 }), Object.assign(row(53, 'Acorn', 0), { ran: 90000 }), Object.assign(row(24, 'Elm', 0), { ran: 360000 })];
+  const hrs = (items) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(ZS)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: '<ul>' + items.map((it) => '<li><b>' + it.name + '</b><i>' + Math.round(it.ran / 3600) + '小时</i></li>').join('') + '</ul>' }, star });
+  const hours = shape.extract(hrs(ran), hrs(pert.json({ things: ran }).things), 'single', opts(true));
+  assert.ok(hours.stats.lists === 1 && hours.stats.blanked >= 1 && fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]).endsWith('<i></i></li></ul>'), 'hours are not a power of ten: the cell stays empty, with nothing of anyone else’s in it: ' + hours.stats.blanked + ' ' + fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]));
+});
+
 test('numbers: shown as they are in the answer → slots (also inside links); an API address that embeds the account’s own id', () => {
   const things = (user, id) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify({ id: user.id, display_name: user.display_name }) }, { url: '/api/things', body: JSON.stringify({ things: [{ id, name: 'Alpha' }] }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: `<a href="/things/${id}">Open</a><b>Item ${id}</b><span class="who">${user.display_name}</span>` }, star });
   const s = pair(things(ZS, 100), things(LS, 56));
