@@ -74,12 +74,15 @@ test('role shapes: the first visitor of a role triggers the collection, everyone
   assert.equal((await stack.admin('POST', '/rbi/admin/learn', { on: false })).status, 200);
   assert.ok(st.logins.length === 3, 'nobody else had to log in for the shapes');
 
-  // ① 同一角色的两个账号，样子已经备好时同时打开同一页
-  const ready = await stack.until(async () => { const x = await pageState('admin', '/projects'); return x && !x.failed; }, 180000);
-  assert.ok(ready, 'the shape for /projects is built from the first visitor’s page' + stack.tail());
-  assert.ok(await stack.until(async () => { const x = await pageState('admin', '/projects/*'); return !!x; }, 180000), 'detail pages get a shape of their own' + stack.tail());
-  assert.ok(await stack.until(async () => { const x = await pageState('admin', '/admin'); return !!x; }, 180000));
-  assert.ok(await stack.until(async () => { const x = await pageState('admin', '/chat'); return !!x; }, 180000));
+  // ① 同一角色的两个账号，样子已经备好时同时打开同一页。
+  // 他头一遍（上面学清单的那一遍）走得快：一页的样子刚开头就让给了他接着打开的那一页（lib/roles.js“后台收样子给访客让路”）。
+  // 样子是他回来、在页面上停一停的时候抠出来的：再打开一次，等这一页的样子有了，再开下一页
+  for (const [p, shaped] of [['/projects', '/projects'], ['/projects/proj_100', '/projects/*'], ['/admin', '/admin']]) {
+    assert.equal((await open(a1, p)).status, 200, 'open again ' + p + stack.tail());
+    assert.ok(await stack.until(async () => { const x = await pageState('admin', shaped); return x && !x.failed; }, 180000), 'the shape of ' + shaped + ' is built while he stays on the page' + stack.tail());
+  }
+  assert.equal((await open(a1, '/chat')).status, 200, stack.tail());
+  assert.ok(await stack.until(async () => { const x = await pageState('admin', '/chat'); return x && x.failed && x.failed !== 'yield'; }, 180000), 'the page that shows a message body was tried and is not shared' + stack.tail());
   await sleep(5500); // 两个人自己那几份按人留的整页过期
   const before = await whole();
   const [d1, d2] = await Promise.all([open(a1, '/projects'), open(a2, '/projects')]);

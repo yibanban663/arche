@@ -217,7 +217,7 @@ async function startStack(opts) {
   const local = o.engine === 'local';
   const engine = local ? { port: 0, close: async () => {} } : await startCollector(origin.url, url, chrome);
   const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
-    RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', HOME: dir },
+    RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
     local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {});
   if (!o.templates) delete env.RBI_TEMPLATE_ACCOUNTS; // 环境里不该带着别的模板账号
   if (!local) delete env.RBI_ENGINE; // 环境里不该带着别的接法

@@ -19,15 +19,17 @@ const got = (me, names, drawn, perturbed) => ({ landed: '/projects', perturbed: 
 const REAL = (actor) => got(actor.user.display_name, MINE, true, false);
 
 // 起一层。plan = 抠样子用的那几次收页，每次 { drawn }（第二个账号的那一份用换了数据的数据）；用完以后都是画完的
-function setup(plan, retryMs, tweak) { // tweak = { real, fake }：改一下收下来的那一份（比如多一个接口）
+function setup(plan, retryMs, tweak, timing) { // tweak = { real, fake }：改一下收下来的那一份（比如多一个接口）；timing = 让路的几个时长，hold(n, perturbed) = 第 n 次收页之前握一会儿
   const calls = [], lines = [], state = { per: 0, changed: 0, fetched: 0 };
   let pending = plan.slice();
   const roles = createRoleShapes({
     SITE: { loginPath: '/login', homePath: '/projects' }, shape: shapePath, retryMs: retryMs === undefined ? 600000 : retryMs, tzMin: 480, log: (...a) => lines.push(a.join(' ')),
     star,
     scrub: (t) => t,
+    quietMs: timing && timing.quietMs, gateMs: timing && timing.gateMs, yieldMs: timing && timing.yieldMs,
     collect: async (actor, full, actions, perturb, opts) => {
       calls.push({ perturb: !!perturb, settle: opts && opts.settle });
+      if (timing && timing.hold) await timing.hold(calls.length, !!perturb, opts);
       const step = pending.shift() || {};
       if (step.fail) throw Object.assign(new Error('collect failed'), { reason: 'collect' });
       const g = perturb ? got('Xybaaaaaaz', FAKE, step.drawn !== false, true) : got(actor.user.display_name, MINE, step.drawn !== false, false);
@@ -38,7 +40,7 @@ function setup(plan, retryMs, tweak) { // tweak = { real, fake }：改一下收�
     loginJson: (actor) => ({ display_name: actor.user.display_name, username: actor.user.username, role: actor.user.role }),
     pagesFor: () => ['/projects'], offered: () => true, starPages: () => [], changed: () => { state.changed++; },
   });
-  const open = (actor) => roles.page(actor, '/projects', false, { perPerson: (rec) => { state.per++; if (rec) rec.job = { landed: '/projects', page: REAL(actor).page, record: REAL(actor).record }; return Promise.resolve({ perPerson: true }); }, direct: async () => ({ perPerson: true }), filled: (make) => make() });
+  const open = (actor, visitor) => roles.page(actor, '/projects', false, { perPerson: (rec) => { state.per++; if (rec) rec.job = { landed: '/projects', page: REAL(actor).page, record: REAL(actor).record }; return Promise.resolve({ perPerson: true }); }, direct: async () => ({ perPerson: true }), filled: (make) => make() }, visitor); // visitor = 这一次访客请求的记号（见下面“让路”）
   return { roles, calls, lines, state, open };
 }
 const tick = () => new Promise((r) => setTimeout(r, 30));
@@ -71,8 +73,8 @@ test('the pair collected again is not drawn either: nothing is published (a shap
   await new Promise((r) => setTimeout(r, 120)); // 过了那一段短的等待：再收一对，不是等十分钟
   const third = await t.open(WW);
   assert.equal(third.perPerson, true);
+  await tick(); // 那一对收完了才记下结果（后台收之前先看一眼访客，比以前晚几拍才开始）
   assert.equal(t.calls.length, 4, 'another pair was tried');
-  await tick(); // 那一对收完了才记下结果
   st = t.roles.state();
   assert.ok(st.pages[0] && st.pages[0].failed === 'unfinished', JSON.stringify(st.pages));
 });
@@ -382,4 +384,133 @@ test('shapes saved by an older version are not loaded — they are collected aga
   assert.ok(his.filled && his.html.includes('Zeta'), 'filled for him from the loaded shape' + third.lines.join('\n'));
   assert.equal(third.roles.state().fillCalls, third.state.fetched, 'one count for every fetch made to fill');
   assert.ok(third.state.fetched >= 1);
+});
+
+// ---------- 后台收样子给访客让路 ----------
+// 录屏对比里撞上的一次：访客刚拿到一页，后台紧接着为同一个账号再收两次同一个重页，访客的下一次收页从 2.5 秒变成 6 秒多。
+// 规矩：访客在用（有请求还没回、或者刚拿到页面不到 quietMs），后台不开新的收页；每个后台任务最多等 gateMs；收到一半访客来了就停，过 yieldMs 再试
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('the collection for the shape does not start while a visitor is using the edge: not while his request is open, not in the quiet time right after he got his page — after it', async () => {
+  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 150 });
+  let done;
+  const held = t.roles.begin(); // 一个访客的请求还没回
+  const visiting = new Promise((r) => { done = r; }).then(() => held.end());
+  await t.open(ZS);
+  await wait(60);
+  assert.equal(t.calls.length, 0, 'nothing is collected for the shape while a request of a visitor is open');
+  done();
+  await visiting;
+  await wait(100);
+  assert.equal(t.calls.length, 0, 'nor in the quiet time right after he got his page');
+  await wait(250);
+  assert.equal(t.calls.length, 1, 'after the quiet time the collection starts');
+  await tick();
+  assert.equal(t.roles.state().ok, 1, 'and the shape is published');
+});
+
+test('visitors one after another: the background waits, but only up to a limit — then the shape is collected anyway (it must not be starved), and that collection no longer gives way', async () => {
+  let stop = 'not started', release, began;
+  const onItsWay = new Promise((r) => { began = r; });
+  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 500, gateMs: 250,
+    hold: (n, perturbed, opts) => (n === 1 && perturbed ? new Promise((r) => { release = r; stop = opts && opts.stop; began(); }) : null) }); // 后台的第一次收页握在手里
+  const stream = (async () => { for (let i = 0; i < 60; i++) { const v = t.roles.begin(); await new Promise((r) => setTimeout(r, 15)); v.end(); } })(); // 访客一个接一个，约 0.9 秒
+  await t.open(ZS);
+  await onItsWay;
+  assert.ok(!stop, 'it started only because the background had waited as long as it may: there is nothing to stop');
+  t.roles.stopBackground(); // 访客要收页：对它无效
+  release();
+  await wait(80);
+  assert.equal(t.roles.state().ok, 1, 'collected all the same while visitors keep coming: ' + JSON.stringify(t.calls));
+  await stream;
+});
+
+test('a page that needs another pair, with visitors coming the whole time: the task that had waited as long as it may sees the rest of the pair through — giving way between the steps would start it over every time', async () => {
+  const t = setup([{ drawn: false }, { drawn: true }, { drawn: true }], undefined, null, { quietMs: 500, gateMs: 100 });
+  const stream = (async () => { for (let i = 0; i < 80; i++) { const v = t.roles.begin(); await new Promise((r) => setTimeout(r, 15)); v.end(); } })(); // 访客一个接一个，约 1.2 秒
+  await t.open(ZS);
+  await wait(500);
+  const st = t.roles.state();
+  assert.deepEqual([st.ok, t.calls.length], [1, 3], 'the pair that was not used, then the pair collected again, all while visitors keep coming: ' + JSON.stringify(t.calls) + t.lines.join('\n'));
+  await stream;
+});
+
+test('a visitor comes back while the pair is being collected for the shape (one side was not drawn, another pair is on its way): the rest is left for later — not a rejection, the ladder of longer and longer waits is not touched, and a visitor after the wait brings it back', async () => {
+  let release, began;
+  const firstOnItsWay = new Promise((r) => { began = r; });
+  const t = setup([{ drawn: false }, { drawn: true }, { drawn: true }], undefined, null, { quietMs: 20, gateMs: 5000, yieldMs: 180,
+    hold: (n, perturbed) => (n === 1 && perturbed ? new Promise((r) => { release = r; began(); }) : null) }); // 后台的第一次收页握在手里
+  await t.open(ZS);
+  await firstOnItsWay;
+  assert.equal(t.calls.length, 1, 'the first collection for the shape is on its way');
+  const again = t.roles.begin(); await new Promise((r) => setTimeout(r, 5)); again.end(); // 访客又来了一个请求
+  release();
+  await wait(80);
+  assert.equal(t.calls.length, 1, 'the rest of the pair was not collected: the background gave way');
+  const st = t.roles.state();
+  assert.deepEqual(st.pages.map((x) => [x.role, x.page, x.failed]), [['admin', '/projects', 'yield']], 'shown as waiting for a moment, not as a rejection: ' + JSON.stringify(st.pages));
+  assert.ok(!t.lines.some((l) => l.includes('shape rejected') || l.includes('shape unfinished')), 'no rejection line and no unfinished line: ' + t.lines.join('\n'));
+  await t.open(WW);
+  assert.equal(t.calls.length, 1, 'a visitor inside the wait gets his own page; nothing is collected for the shape');
+  await wait(200); // 过了那一段
+  await t.open(WW);
+  await wait(60);
+  assert.ok(t.calls.length >= 2, 'after the wait the shape is tried again: ' + JSON.stringify(t.calls));
+});
+
+test('a visitor who arrives while the shape of that page is being collected only waits for that collection: he does not make the background give way, and the background does not wait for him (each would be waiting for the other)', async () => {
+  let release, began;
+  const firstOnItsWay = new Promise((r) => { began = r; });
+  const t = setup([{ drawn: false }, { drawn: true }, { drawn: true }], undefined, null, { quietMs: 20, gateMs: 300, yieldMs: 150,
+    hold: (n, perturbed) => (n === 1 && perturbed ? new Promise((r) => { release = r; began(); }) : null) }); // 后台的第一次收页握在手里
+  await t.open(ZS);
+  await firstOnItsWay;
+  const second = t.roles.begin(); // 第二个人来了：等着这一次
+  const waiting = t.open(WW, second);
+  await tick();
+  assert.equal(t.calls.length, 1, 'he does not start a collection of his own');
+  release();
+  const got = await waiting;
+  second.end();
+  assert.equal(t.calls.length, 3, 'the rest of the pair was collected all the same: nobody gave way');
+  assert.ok(got.filled, 'the second visitor is served from the shape he waited for');
+});
+
+test('somebody waiting for the collection of that page does not wait for the quiet time as well: it starts as soon as no request of a visitor is open', async () => {
+  let release, began;
+  const onItsWay = new Promise((r) => { began = r; });
+  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 600, gateMs: 5000, yieldMs: 200,
+    hold: (n, perturbed) => (n === 1 && perturbed ? new Promise((r) => { release = r; began(); }) : null) }); // 后台的第一次收页握在手里
+  await t.open(ZS);
+  const second = t.roles.begin(); // 第二个人来了：挂着等这一次
+  const t0 = Date.now();
+  const waiting = t.open(WW, second);
+  await onItsWay;
+  assert.ok(Date.now() - t0 < 400, 'the collection started at once, not after the quiet time (' + (Date.now() - t0) + ' ms)');
+  release();
+  const got = await waiting;
+  second.end();
+  assert.ok(got.filled, 'he is served from the shape he waited for');
+});
+
+test('a visitor needs the engine while the background is collecting for the shape: that collection is stopped there and then (the page is let go at once). It counts as giving way, not as a rejection, and the next visitor after the wait brings it back', async () => {
+  let stoppable = null;
+  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 20, gateMs: 5000, yieldMs: 180,
+    hold: (n, perturbed, opts) => (n === 1 && perturbed ? new Promise((resolve, reject) => { stoppable = () => reject(new Error('stopped for a visitor')); opts.stop.abort = stoppable; }) : null) }); // 后台第一次收页握在手里：能叫停
+  await t.open(ZS);
+  await wait(40);
+  assert.equal(t.calls.length, 1, 'the background collection is on its way');
+  assert.equal(typeof stoppable, 'function', 'it can be stopped');
+  t.roles.stopBackground(); // 访客要收页了
+  await wait(60);
+  let st = t.roles.state();
+  assert.deepEqual(st.pages.map((x) => [x.role, x.page, x.failed]), [['admin', '/projects', 'yield']], 'it counts as giving way: ' + JSON.stringify(st.pages));
+  assert.ok(!t.lines.some((l) => l.includes('shape rejected')), 'not a rejection: ' + t.lines.join('\n'));
+  assert.equal(t.calls.length, 1, 'nothing more is collected');
+  t.roles.stopBackground(); // 没有后台在收：什么也不发生
+  await wait(200); // 过了那一段
+  await t.open(WW);
+  await wait(60);
+  assert.equal(t.calls.length, 2, 'after the wait the shape is collected again: ' + JSON.stringify(t.calls));
+  assert.equal(t.roles.state().ok, 1, 'and published');
 });

@@ -141,14 +141,15 @@ test('in a real browser: a filled page is interactive (links, buttons, typing al
   assert.ok(back.clockMs !== null && Math.abs(back.clockMs) < 3000, 'the clock again after coming back');
 
   step('5 done');
-  // ⑥ 多来几个人：样子有了，收页的次数不跟着涨
-  const renders1 = (await whole()).stats.renders;
+  // ⑥ 多来几个人：样子有了，访客触发的收页次数不跟着涨（后台为抠样子收的那几次给访客让路、晚一点才发生：把它减掉再数）
+  const mine = (s) => s.stats.renders - s.stats.bgRenders;
+  const renders1 = mine(await whole());
   const who3 = await stack.login('admin3');
   const c = await openAs(who3, 'c');
   await c.page.goto(stack.url + '/projects', { waitUntil: 'load', timeout: 60000 });
   const third = await settled(c.page, (v) => v.path === '/projects' && v.rows === 3 && idle(v));
   assert.ok(third && third.first === 'Charlie' && third.engine === 0, stack.tail());
-  assert.equal((await whole()).stats.renders, renders1, 'no collection for the third person' + stack.tail());
+  assert.equal(mine(await whole()), renders1, 'no collection for the third person' + stack.tail());
   assert.ok(renders1 >= renders0, 'sanity');
   step('6 done');
   // ⑨ 点在按钮里的内嵌图标上：图形元素在后面那一页上没有 click()，交给边缘的应当是它外面那个按钮

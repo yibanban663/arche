@@ -97,7 +97,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, busy: 0, calls: 0, denied: 0, writes: 0, cacheHit: 0, cacheWait: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, cacheHit: 0, cacheWait: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -228,6 +228,7 @@ function channelLocal(onMessage) {
 function collect(job) {
   return new Promise((resolve, reject) => {
     const id = newId(12);
+    if (job.stopped) { reject(new Fail(503, 'stopped')); return; } // 排着队的时候就被叫停了：不开
     jobs.set(id, job);
     let chan = null, timer = null, last = null, css = '', finished = false, checked = !job.precheck;
     const finish = (err, extra) => {
@@ -239,6 +240,7 @@ function collect(job) {
       setTimeout(() => { try { chan.kill(); } catch (e) {} }, 150);
       if (err) reject(err); else resolve(Object.assign({}, last, extra || {}));
     };
+    job.abort = () => finish(new Fail(503, 'stopped')); // 调用方要它停：按出错收尾，页马上放开
     const sendActions = () => {
       for (const a of job.actions) {
         if (a.kind === 'key') { chan.send({ type: 'key', key: a.key, text: a.text }); chan.send({ type: 'key', key: a.key, action: 'up' }); }
@@ -294,6 +296,7 @@ async function withSlot(fn) {
   try { return await fn(); } finally { const next = queue.shift(); if (next) { clearTimeout(next.timer); next.resolve(true); } else running--; }
 }
 async function render(job) {
+  if (!job.background && roles) roles.stopBackground(); // 访客要收页了：后台为抠样子正在收的那一个停下、页马上放开（见 lib/roles.js）
   stats.renders++;
   const t0 = Date.now();
   job.rules = new Set();
@@ -307,7 +310,7 @@ async function render(job) {
     learnAssets(r);
     if (process.env.RBI_DEBUG === '1') log('job done', job.page, '->', r.path, (Date.now() - t0) + 'ms');
     return r;
-  } catch (e) { stats.renderFail++; throw e; }
+  } catch (e) { if (job.stopped) stats.bgStopped++; else stats.renderFail++; throw e; } // 给访客让路停下的那一次不算收页失败
 }
 // 侦察：记下这一页转发了哪些接口。页面自己跳到别处去了的（没登录打开根地址、点列表里的行进了详情），记在落地那一页名下
 function learnJob(job, r) {
@@ -498,7 +501,12 @@ function noteDoc(session, full, r) {
 //   没有点击、输入要重放的，走角色样子：样子已经有了就填，不去收页（见 lib/roles.js）
 //   带着点击、输入要重放的：这个操作已经核实过“只是去另一页”（见 lib/roles.js 的 whereTo）、他手上那一页的骨架也对得上，
 //   就直接去那一页——同样走样子、用他自己的凭证填，不再为他开浏览器。其余的照旧按人重放
-async function pageFor(session, wanted, actions, pre) {
+const pageFor = (session, wanted, actions, pre) => { // 访客的一次请求：从头到尾记着，后台抠样式的给访客让路（见 lib/roles.js）
+  const visitor = roles ? roles.begin() : null;
+  const got = pageFor_(session, wanted, actions, pre, visitor);
+  return visitor ? got.finally(() => visitor.end()) : got;
+};
+async function pageFor_(session, wanted, actions, pre, visitor) {
   const p = safePath(wanted);
   if (!p) throw new Fail(404, 'no such page');
   const full = p.split('#')[0];
@@ -515,7 +523,7 @@ async function pageFor(session, wanted, actions, pre) {
   if (anonymous || list.length || !roles || isShared(sp) || perPersonOnly(sp)) return perPerson(); // 操作员标了“人人相同”的照旧；标了“按人收”的不用样子
   const direct = async () => { const r = await collectPage(session, full, anonymous, held, [], null, pre); return { r, text: Buffer.from(JSON.stringify(r)), gz: null }; }; // 不进缓存直接收：正在填的那一份占着缓存里的位置
   const polish = async (r) => { try { return tidy(await withSheets(r), { filled: true }); } catch (e) { throw notClean(e); } }; // 填好的页发出去之前同样净化一遍（样子是从盘上读回来的，不假设它干净）
-  return roles.page(session, full, held, { perPerson, direct, filled: (make) => cachedPage(key, async () => polish(await make())) });
+  return roles.page(session, full, held, { perPerson, direct, filled: (make) => cachedPage(key, async () => polish(await make())) }, visitor);
 }
 
 // ---------- 登录后按角色留样子 ----------
@@ -526,7 +534,7 @@ const IDENT_NAME = /display|nick|name/i, IDENT_USER = /user|login|account|email/
 async function collectRecorded(actor, full, actions, perturb, opts) {
   const record = new Map();
   const user = actor.user || {}, fake = fakeToken(), role = String(user.role || ''), seeded = SITE.storage({ fake, user });
-  const job = { sid: 'shape', session: null, token: actor.token, owner: actor.owner || '', role, held: SITE.held.includes(shape(String(full).split('?')[0])), replay: true, page: full, path: full, pagePath: full, actions: actions || [], storage: seeded, record, denied: 0,
+  const job = { sid: 'shape', background: true, session: null, token: actor.token, owner: actor.owner || '', role, held: SITE.held.includes(shape(String(full).split('?')[0])), replay: true, page: full, path: full, pagePath: full, actions: actions || [], storage: seeded, record, denied: 0,
     settle: opts && Number(opts.settle) > 0 ? Math.min(8000, Math.round(Number(opts.settle))) : 0 };
   let login;
   if (perturb) {
@@ -542,6 +550,8 @@ async function collectRecorded(actor, full, actions, perturb, opts) {
     }
     login = { display_name: name, username, role }; // 这一份里登录结果的假值，对照时用
   }
+  if (opts && opts.stop) opts.stop.abort = () => { job.stopped = true; if (job.abort) job.abort(); }; // 给访客让路：叫停就是放开这一页
+  stats.bgRenders++; // 后台为抠样子收的那几次单独记一个数：它们什么时候发生不看访客（给访客让路），数“访客触发了几次收页”时把它减掉
   const r = await render(job);
   const page = await toPage(r, full);
   return { landed: String(r.path || full).split('#')[0], page, record: [...record.values()], login, perturbed: !!perturb, denied: job.denied || 0 };
@@ -627,6 +637,7 @@ let roles = null;
 if (SHAPES) {
   roles = createRoleShapes({
     SITE, shape, retryMs: SHAPE_RETRY_MS, log, tzMin: PAGE_TZ_MIN,
+    quietMs: int('RBI_SHAPE_QUIET_MS', 1500), gateMs: int('RBI_SHAPE_GATE_MS', 30000), yieldMs: int('RBI_SHAPE_YIELD_MS', 15000), // 后台收样子给访客让路的三个时长
     star: isStar,
     scrub: (t) => scrubText(t),
     collect: (actor, full, actions, perturb, opts) => collectRecorded(actor, full, actions, perturb, opts),

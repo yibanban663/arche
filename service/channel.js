@@ -23,8 +23,10 @@ class CaptureChannel {
     this.busy = Promise.resolve();
   }
 
-  // 一条消息。同一连接上的按来的先后处理（操作要先于后面那一次拍）
+  // 一条消息。同一连接上的按来的先后处理（操作要先于后面那一次拍）。
+  // 放手不排队，来了就收：排在开页、等页面静止的后面，这一页还得接着开完——边缘叫停后台的一次收页（edge/lib/roles.js）要的是它马上关掉
   message(m) {
+    if (m && typeof m === 'object' && m.type === 'release') return this.close();
     const run = () => this.handle(m);
     this.busy = this.busy.then(run, run);
     return this.busy;
@@ -37,8 +39,8 @@ class CaptureChannel {
       if (!this.sess) return;
       if (m.type === 'dom' || m.type === 'key') { await this.sess.act(m); return; }
       if (m.type === 'collect') return await this.collect(m);
-      if (m.type === 'release') return await this.close();
     } catch (e) {
+      if (this.closed) return; // 放手的时候这一步正走到一半，被关页打断：不是收页出错，不记
       const code = e && e.code ? String(e.code) : 'CAPTURE_FAILED';
       this.log('[collect] ' + code + ' ' + this.page + ': ' + String((e && e.message) || e).slice(0, 120));
       this.emit({ type: 'error', code });
@@ -59,7 +61,7 @@ class CaptureChannel {
       path: page, storage: c.storage, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
       data: (call) => this.answer(c.job, page, call),
     });
-    if (this.closed) return; // 等着开页的时候边缘已经放手了
+    if (this.closed) { try { await this.sess.close(); } catch (e) {} return; } // 等着开页的时候边缘已经放手了：开出来的这一页也关掉，不留
     await this.sess.goto();
     await this.sess.settle(); // 单页应用先是骨架，数据经宿主喂回来才上屏
     const shot = await this.sess.firstSnapshot();
