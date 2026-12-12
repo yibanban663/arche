@@ -18,7 +18,7 @@ const drawnEnough = (again, first) => shapeLib.weight(again.page && again.page.h
 module.exports = function createRoleShapes(deps) {
   const D = deps;
   const retryMs = Number(deps.retryMs) > 0 ? Number(deps.retryMs) : 600000;
-  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set() };
+  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set() };
   const key = (role, sp) => String(role || '') + '\u0000' + sp;
   const name = (k) => String(k).replace('\u0000', ' ');
   const roleOf = (actor) => String((actor && actor.user && actor.user.role) || '');
@@ -36,21 +36,39 @@ module.exports = function createRoleShapes(deps) {
   // 后台为抠样子再收的那几次（第一个来的人收完之后抠这一页；操作之后落地的一页；只是去了另一页的点击；模板账号预先收）都不挡访客，
   // 但会和访客紧接着的下一次收页抢同一个浏览器：录屏对比里撞上的一次，访客的收页从 2.5 秒变成 6 秒多。
   //   开门  访客拿到页面之后这么久（QUIET）没有新请求、也没有请求还没回，后台才开一次新的收页。
-  //         每个后台任务总共最多等 GATE_MAX：访客一个接一个的时候照样收，样子不能一直抠不出来
+  //         已经有人挂着等这次收页的（同角色同页的第一个人触发的）：不等 QUIET，手里没有没回的请求就开
+  //         每个后台任务总共最多等 GATE_MAX：访客一个接一个的时候照样收，样子不能一直抠不出来。
+  //         等满了才开的那一次不再让路（不然每来一个访客就停一回，样子还是永远抠不出来）
   //   让路  一个后台任务收到一半，访客又来了：这一步收完就停（reason = yield），过 YIELD_WAIT 再试。
   //         不是抠不出来：不算拒绝，不动那条越等越长的阶梯
+  //   叫停  开门之后才开的，访客紧接着要收页：那一次当场停下（见 bg、stopBackground），同样按让路算
   const QUIET = Number(deps.quietMs) > 0 ? Number(deps.quietMs) : 1500;
   const GATE_MAX = Number(deps.gateMs) > 0 ? Number(deps.gateMs) : 30000;
   const YIELD_WAIT = Number(deps.yieldMs) > 0 ? Number(deps.yieldMs) : 15000;
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const live = () => { for (const v of S.inflight) if (!v.parked) return true; return false; }; // 有访客的请求还没回，而且不是在等后台收页
-  const visitors = () => live() || Date.now() - S.liveAt < QUIET; // 访客在用：有请求还没回，或者刚拿到页面
-  async function gate(budget) { // 开一次后台收页之前：budget = 这一次最多还能等多久（毫秒）
+  const waiting = () => { for (const v of S.inflight) if (v.parked) return true; return false; }; // 有访客挂着等某一次后台收页
+  // 访客在用：有请求还没回，或者刚拿到页面不到 QUIET。已经有人挂着等的时候不算后一种——他等的就是这次收页，再让他多等这一段没有道理
+  const visitors = () => live() || (!waiting() && Date.now() - S.liveAt < QUIET);
+  // 开一次后台收页之前等访客空下来。budget = 这一次最多还能等多久（毫秒）。
+  // 回 true：访客空下来了才开的（下面可以叫停）；false：等满了才开的（不再让路）
+  async function gate(budget) {
     const until = Date.now() + Math.max(0, budget);
     while (visitors() && Date.now() < until) await pause(100);
+    return !visitors();
   }
   // 开门之后访客又来过：让路
   function yieldTo(quietSince) { if (live() || S.liveAt > quietSince) throw Object.assign(new Error('visitors are using the engine'), { reason: 'yield' }); }
+  // 一个后台任务的开门：每一步之前等访客空下来，总共最多等 GATE_MAX。
+  //   步与步之间：开门之后访客又来过，下一步就不走了（让路）。这个任务等满过一回的（paid）除外：
+  //   访客一个接一个的时候每一步都让，而下一回又从第一步重新开始，就永远走不到头
+  //   T.quiet：上一步是访客空下来了才开的（true）还是等满了才开的（false，见 bg 的 firm）
+  function task() {
+    const t0 = Date.now(), self = { quiet: true, paid: false, since: 0 };
+    self.gate = async () => { self.quiet = await gate(GATE_MAX - (Date.now() - t0)); self.paid = self.paid || !self.quiet; self.since = Date.now(); };
+    self.giveWay = () => { if (!self.paid) yieldTo(self.since); };
+    return self;
+  }
   // 一次访客请求的开始（边缘那边把整个 pageFor 包在里面）。
   //   park()：这个请求在等某一次后台收页——他等的就是它，不算“访客在用”；他来的时候记的那一笔撤回（别人后来的那一笔留着）。
   //   不这样的话就成了后台等访客、访客等后台，只能靠 GATE_MAX 解围（实测“角色样子”那条用例因此慢了 70 秒）
@@ -64,6 +82,19 @@ module.exports = function createRoleShapes(deps) {
       end: () => { S.inflight.delete(me); S.lastEnd = S.liveAt = Date.now(); },
     };
   }
+  // 后台的一次收页：记下怎么叫停它。访客的请求真要用引擎的那一刻（边缘那边收页之前调 stopBackground），
+  // 正在收的那一个停下、页马上放开。停下的那一次按让路算（reason = yield）。
+  // 只有“开门”不够：访客停了刚过 QUIET 再点，后台那一步已经开跑了，照旧和他的收页抢（录屏对比里 6.6 秒降到 4.1 秒，剩下的是这一步）
+  // firm：等满了才开的（见 gate），不带叫停的句柄
+  async function bg(actor, full, actions, perturb, opts, firm) {
+    if (firm) return D.collect(actor, full, actions, perturb, opts);
+    const h = { abort: null, aborted: false };
+    S.bg.add(h);
+    try { return await D.collect(actor, full, actions, perturb, Object.assign({}, opts || {}, { stop: h })); }
+    catch (e) { if (h.aborted) throw Object.assign(new Error('stopped for a visitor'), { reason: 'yield' }); throw e; }
+    finally { S.bg.delete(h); }
+  }
+  function stopBackground() { for (const h of S.bg) { h.aborted = true; if (h.abort) { try { h.abort(); } catch (e) {} } } }
 
   // ---------- 小工具 ----------
   function noteLinks(role, list) {
@@ -244,29 +275,29 @@ module.exports = function createRoleShapes(deps) {
   async function build(actor, skey, sp, A) {
     const a = mkRecord(actor, A);
     noteLinks(roleOf(actor), pageLinks(A.page.html, A.landed));
-    const t0 = Date.now(), left = () => GATE_MAX - (Date.now() - t0); // 这一个任务总共最多等这么久
-    await gate(left());
-    const quietSince = Date.now(); // 开门这一刻起访客又来过没有
+    const T = task(); // 后台收页给访客让路（见上面）
     let B;
     if (a.stars.length) {
       // 带编号的路径：要另一个编号、同一形态的页面做对照（两次都是同一个编号，分不清哪些是数据、哪些是这一页固定的）
       const mine = A.landed.split('?')[0];
       const other = hrefs(A.page.html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine);
       if (!other) throw Object.assign(new Error('no second page of this shape'), { reason: 'no-second' });
-      B = await D.collect(actor, other, [], true);
+      await T.gate();
+      B = await bg(actor, other, [], true, null, !T.quiet);
       return fromPair(actor, A, actor, B, 'single', sp);
     }
-    B = await D.collect(actor, A.landed, [], true);
+    await T.gate();
+    B = await bg(actor, A.landed, [], true, null, !T.quiet);
     try { return fromPair(actor, A, actor, B, 'single', sp); }
     catch (e) {
       if (!e || e.reason !== 'unfinished') throw e;
       // 一边没画完（多半是数据还没回来就拍了）：这一对作废，同样地再收一对，两边都多等一会儿页面静止。
       // 每收一次之前看一眼访客：开门之后他来过，后半段就不收了（让路）
-      yieldTo(quietSince); await gate(left());
-      const A2 = await D.collect(actor, A.landed, [], false, { settle: SETTLE_AGAIN });
+      T.giveWay(); await T.gate();
+      const A2 = await bg(actor, A.landed, [], false, { settle: SETTLE_AGAIN }, !T.quiet);
       if (spOf(A2.landed) !== sp || !drawnEnough(A2, A)) throw e; // 再收的这一份也还没画完：这一对同样作废
-      yieldTo(quietSince); await gate(left());
-      const B2 = await D.collect(actor, A2.landed, [], true, { settle: SETTLE_AGAIN });
+      T.giveWay(); await T.gate();
+      const B2 = await bg(actor, A2.landed, [], true, { settle: SETTLE_AGAIN }, !T.quiet);
       D.log('shape: one side was not drawn yet, collected another pair:', name(skey));
       return fromPair(actor, A2, actor, B2, 'single', sp);
     }
@@ -299,17 +330,16 @@ module.exports = function createRoleShapes(deps) {
     const mine = A2.landed.split('?')[0];
     const other = starred ? hrefs(A2.page.html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine) : null;
     if (starred && !other) return;
-    const t0 = Date.now(), left = () => GATE_MAX - (Date.now() - t0); // 后台收页给访客让路（见上面）：这一个任务总共最多等这么久
+    const T = task(); // 后台收页给访客让路（见上面）
     Promise.resolve()
       // 落在别的页：再走一遍他刚才的操作，收第二份（换了数据）。还在这页、又没对过骨架（或者对不上：这一页本身变了）：
       // 不带着他的操作收，收两份干净的页面来对照——对不上时给他的那一张真实页面就是其中的一份
       .then(async () => {
-        await gate(left());
-        const quietSince = Date.now();
-        if (!samePage) return { A: A2, B: await D.collect(actor, starred ? other : base, starred ? [] : actions, true) };
-        const A = job.drop ? A2 : await D.collect(actor, base, [], false);
-        yieldTo(quietSince); await gate(left()); // 收完第一份访客又来了：第二份不收了
-        return { A, B: await D.collect(actor, base, [], true) };
+        await T.gate();
+        if (!samePage) return { A: A2, B: await bg(actor, starred ? other : base, starred ? [] : actions, true, null, !T.quiet) };
+        const A = job.drop ? A2 : await bg(actor, base, [], false, null, !T.quiet);
+        T.giveWay(); await T.gate(); // 收完第一份访客又来了：第二份不收了
+        return { A, B: await bg(actor, base, [], true, null, !T.quiet) };
       })
       .then(({ A, B }) => {
         if (spOf(B.landed) !== sp) throw Object.assign(new Error('landed elsewhere on replay'), { reason: 'replay' });
@@ -360,7 +390,7 @@ module.exports = function createRoleShapes(deps) {
     const hs = skelId(job.precheck);
     S.goBusy.add(gk);
     Promise.resolve()
-      .then(async () => { await gate(GATE_MAX); return D.collect(actor, base, job.actions, true); }) // 后台的那一次也给访客让路
+      .then(async () => { const T = task(); await T.gate(); return bg(actor, base, job.actions, true, null, !T.quiet); }) // 后台的那一次也给访客让路
       .then((B) => {
         if (!B || B.landed !== to || shapeLib.skelOfHtml(B.page.html) !== skel) { // 换了数据就不去那儿了（或者去了别处、骨架不一样）：不记
           D.log('click not learned (with other data it did not only open that page):', name(key(role, spOf(base))).slice(0, 80), B ? 'landed=' + spOf(B.landed).slice(0, 60) + ' same-skeleton=' + (shapeLib.skelOfHtml(B.page.html) === skel) : 'no page');
@@ -372,7 +402,7 @@ module.exports = function createRoleShapes(deps) {
         D.log('click learned (it only opens a page that has a shape):', name(key(role, spOf(base))), '->', spOf(to).slice(0, 80), 'sig=' + sig.slice(0, 100));
         D.changed();
       })
-      .catch(() => { S.stats.goTrouble++; D.log('click not learned (the collection with other data failed):', name(key(role, spOf(base))).slice(0, 80)); })
+      .catch((e) => { if (e && e.reason === 'yield') return; S.stats.goTrouble++; D.log('click not learned (the collection with other data failed):', name(key(role, spOf(base))).slice(0, 80)); }) // 给访客让路停下的那一次不算
       .then(() => S.goBusy.delete(gk));
   }
   // 用：同角色的人这么点。他手上那一页的骨架跟记下时的不一样（这一页的样子重新抠过）：这一条作废，照旧为他重放。
@@ -433,8 +463,9 @@ module.exports = function createRoleShapes(deps) {
         const queue = [], queued = new Set();
         const add = (sp) => { if (!queued.has(sp) && sp !== D.shape(D.SITE.loginPath)) { queued.add(sp); queue.push(sp); } };
         const collect = async (actor, p, who, perturb, opts) => {
-          await gate(GATE_MAX); // 预先收也给访客让路
-          const got = await D.collect(actor, p, [], !!perturb, opts);
+          const T = task();
+          await T.gate(); // 预先收也给访客让路
+          const got = await bg(actor, p, [], !!perturb, opts, !T.quiet);
           for (const h of hrefs(got.page.html)) {
             const clean = h.split('?')[0], sp = D.shape(clean);
             if (sp.includes('*')) { const g = found.get(sp) || { A: [], B: [] }; if (!g[who].includes(clean) && g[who].length < 20) g[who].push(clean); found.set(sp, g); }
@@ -455,7 +486,7 @@ module.exports = function createRoleShapes(deps) {
             try { B = await collect(actors[1] || actors[0], sp, 'B', !actors[1]); } catch (e) { throw Object.assign(e instanceof Error ? e : new Error('collect failed'), { reason: (e && e.reason) || 'collect' }); }
             return pairAgain(sp, sp, A, B, sp);
           })().then((sh) => { if (sh.redirect) S.shapes.set(skey, { redirect: sh.redirect, at: Date.now() }); else ok(skey, sh); }, (e) => fail(skey, e));
-          await entry.pending;
+          try { await entry.pending; } catch (e) { if (!e || e.reason !== 'yield') throw e; continue; } // 给访客让路停下的：这一页过一阵再来，接着收下一页
           done++;
         }
         for (const sp of D.starPages()) { // 带编号的形态：从各自收下来的链接里各找一个，两个编号要不同
@@ -473,7 +504,7 @@ module.exports = function createRoleShapes(deps) {
             const B = await collect(actors[1] || actors[0], b, 'B', !actors[1]);
             return pairAgain(sp, a, A, B, b);
           })().then((sh) => { if (sh.redirect) S.shapes.set(skey, { redirect: sh.redirect, at: Date.now() }); else ok(skey, sh); }, (e) => fail(skey, e));
-          await entry.pending;
+          try { await entry.pending; } catch (e) { if (!e || e.reason !== 'yield') throw e; continue; } // 给访客让路停下的：这一页过一阵再来，接着收下一页
           done++;
         }
       }
@@ -487,7 +518,7 @@ module.exports = function createRoleShapes(deps) {
   const start = () => { const p = precollect(); if (p && p.catch) p.catch((e) => D.log('precollect failed:', String((e && e.message) || e).slice(0, 120))); };
 
   return {
-    page, noteAction, whereTo, reachable, precollect, begin,
+    page, noteAction, whereTo, reachable, precollect, begin, stopBackground,
     // 一份收下来的页面（不管抠不抠样子）：记下这个角色从它上面走得到哪些页。他看过的这一页本身也记下——重启以后也记得。
     // （清单里的页、这个角色却哪都没有链接通到它：原来只在这一次运行里记得，重启之后就成了 404）
     notePage: (actor, job) => { if (job && job.page && job.page.html) noteLinks(roleOf(actor), pageLinks(job.page.html, job.landed)); },

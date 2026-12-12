@@ -29,7 +29,7 @@ function setup(plan, retryMs, tweak, timing) { // tweak = { real, fake }：改�
     quietMs: timing && timing.quietMs, gateMs: timing && timing.gateMs, yieldMs: timing && timing.yieldMs,
     collect: async (actor, full, actions, perturb, opts) => {
       calls.push({ perturb: !!perturb, settle: opts && opts.settle });
-      if (timing && timing.hold) await timing.hold(calls.length, !!perturb);
+      if (timing && timing.hold) await timing.hold(calls.length, !!perturb, opts);
       const step = pending.shift() || {};
       if (step.fail) throw Object.assign(new Error('collect failed'), { reason: 'collect' });
       const g = perturb ? got('Xybaaaaaaz', FAKE, step.drawn !== false, true) : got(actor.user.display_name, MINE, step.drawn !== false, false);
@@ -409,13 +409,30 @@ test('the collection for the shape does not start while a visitor is using the e
   assert.equal(t.roles.state().ok, 1, 'and the shape is published');
 });
 
-test('visitors one after another: the background waits, but only up to a limit — then the shape is collected anyway (it must not be starved)', async () => {
-  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 500, gateMs: 250 });
-  const stream = (async () => { for (let i = 0; i < 40; i++) { const v = t.roles.begin(); await new Promise((r) => setTimeout(r, 15)); v.end(); } })(); // 访客一个接一个，约 0.6 秒
+test('visitors one after another: the background waits, but only up to a limit — then the shape is collected anyway (it must not be starved), and that collection no longer gives way', async () => {
+  let stop = 'not started', release, began;
+  const onItsWay = new Promise((r) => { began = r; });
+  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 500, gateMs: 250,
+    hold: (n, perturbed, opts) => (n === 1 && perturbed ? new Promise((r) => { release = r; stop = opts && opts.stop; began(); }) : null) }); // 后台的第一次收页握在手里
+  const stream = (async () => { for (let i = 0; i < 60; i++) { const v = t.roles.begin(); await new Promise((r) => setTimeout(r, 15)); v.end(); } })(); // 访客一个接一个，约 0.9 秒
   await t.open(ZS);
+  await onItsWay;
+  assert.ok(!stop, 'it started only because the background had waited as long as it may: there is nothing to stop');
+  t.roles.stopBackground(); // 访客要收页：对它无效
+  release();
+  await wait(80);
+  assert.equal(t.roles.state().ok, 1, 'collected all the same while visitors keep coming: ' + JSON.stringify(t.calls));
   await stream;
-  await wait(150);
-  assert.equal(t.roles.state().ok, 1, 'collected anyway once it has waited as long as it may: ' + JSON.stringify(t.calls));
+});
+
+test('a page that needs another pair, with visitors coming the whole time: the task that had waited as long as it may sees the rest of the pair through — giving way between the steps would start it over every time', async () => {
+  const t = setup([{ drawn: false }, { drawn: true }, { drawn: true }], undefined, null, { quietMs: 500, gateMs: 100 });
+  const stream = (async () => { for (let i = 0; i < 80; i++) { const v = t.roles.begin(); await new Promise((r) => setTimeout(r, 15)); v.end(); } })(); // 访客一个接一个，约 1.2 秒
+  await t.open(ZS);
+  await wait(500);
+  const st = t.roles.state();
+  assert.deepEqual([st.ok, t.calls.length], [1, 3], 'the pair that was not used, then the pair collected again, all while visitors keep coming: ' + JSON.stringify(t.calls) + t.lines.join('\n'));
+  await stream;
 });
 
 test('a visitor comes back while the pair is being collected for the shape (one side was not drawn, another pair is on its way): the rest is left for later — not a rejection, the ladder of longer and longer waits is not touched, and a visitor after the wait brings it back', async () => {
@@ -457,4 +474,43 @@ test('a visitor who arrives while the shape of that page is being collected only
   second.end();
   assert.equal(t.calls.length, 3, 'the rest of the pair was collected all the same: nobody gave way');
   assert.ok(got.filled, 'the second visitor is served from the shape he waited for');
+});
+
+test('somebody waiting for the collection of that page does not wait for the quiet time as well: it starts as soon as no request of a visitor is open', async () => {
+  let release, began;
+  const onItsWay = new Promise((r) => { began = r; });
+  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 600, gateMs: 5000, yieldMs: 200,
+    hold: (n, perturbed) => (n === 1 && perturbed ? new Promise((r) => { release = r; began(); }) : null) }); // 后台的第一次收页握在手里
+  await t.open(ZS);
+  const second = t.roles.begin(); // 第二个人来了：挂着等这一次
+  const t0 = Date.now();
+  const waiting = t.open(WW, second);
+  await onItsWay;
+  assert.ok(Date.now() - t0 < 400, 'the collection started at once, not after the quiet time (' + (Date.now() - t0) + ' ms)');
+  release();
+  const got = await waiting;
+  second.end();
+  assert.ok(got.filled, 'he is served from the shape he waited for');
+});
+
+test('a visitor needs the engine while the background is collecting for the shape: that collection is stopped there and then (the page is let go at once). It counts as giving way, not as a rejection, and the next visitor after the wait brings it back', async () => {
+  let stoppable = null;
+  const t = setup([{ drawn: true }, { drawn: true }], undefined, null, { quietMs: 20, gateMs: 5000, yieldMs: 180,
+    hold: (n, perturbed, opts) => (n === 1 && perturbed ? new Promise((resolve, reject) => { stoppable = () => reject(new Error('stopped for a visitor')); opts.stop.abort = stoppable; }) : null) }); // 后台第一次收页握在手里：能叫停
+  await t.open(ZS);
+  await wait(40);
+  assert.equal(t.calls.length, 1, 'the background collection is on its way');
+  assert.equal(typeof stoppable, 'function', 'it can be stopped');
+  t.roles.stopBackground(); // 访客要收页了
+  await wait(60);
+  let st = t.roles.state();
+  assert.deepEqual(st.pages.map((x) => [x.role, x.page, x.failed]), [['admin', '/projects', 'yield']], 'it counts as giving way: ' + JSON.stringify(st.pages));
+  assert.ok(!t.lines.some((l) => l.includes('shape rejected')), 'not a rejection: ' + t.lines.join('\n'));
+  assert.equal(t.calls.length, 1, 'nothing more is collected');
+  t.roles.stopBackground(); // 没有后台在收：什么也不发生
+  await wait(200); // 过了那一段
+  await t.open(WW);
+  await wait(60);
+  assert.equal(t.calls.length, 2, 'after the wait the shape is collected again: ' + JSON.stringify(t.calls));
+  assert.equal(t.roles.state().ok, 1, 'and published');
 });
