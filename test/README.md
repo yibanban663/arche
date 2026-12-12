@@ -19,7 +19,7 @@ npm test             两层都跑
 | `unit/policy.test.js` | 请求白名单：精确源、钉死协议的通配、公共后缀一律拒绝；资产类型与扩展名对账 |
 | `unit/input.test.js` | 操作：点按（内嵌图形没有 `click()` 时派发能冒泡的点击）、输入走原生 setter、按键 |
 | `unit/clean.test.js`、`unit/cssimports.test.js` | 发出前的净化；样式表正文的换入 |
-| `unit/shape.test.js`、`unit/roles.test.js` | 抠样子、按角色留哪一份（纯计算） |
+| `unit/shape.test.js`、`unit/roles.test.js` | 抠样子、按角色留哪一份（纯计算）；后台收样子给访客让路（等访客空下来才收、最多等多久、让路之后再来、等着样子的那一个不算访客在用） |
 
 ## 真浏览器
 

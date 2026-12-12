@@ -18,7 +18,7 @@ const drawnEnough = (again, first) => shapeLib.weight(again.page && again.page.h
 module.exports = function createRoleShapes(deps) {
   const D = deps;
   const retryMs = Number(deps.retryMs) > 0 ? Number(deps.retryMs) : 600000;
-  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false };
+  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set() };
   const key = (role, sp) => String(role || '') + '\u0000' + sp;
   const name = (k) => String(k).replace('\u0000', ' ');
   const roleOf = (actor) => String((actor && actor.user && actor.user.role) || '');
@@ -31,6 +31,39 @@ module.exports = function createRoleShapes(deps) {
     const name = (x) => String((x && x.user && x.user.username) || '');
     return !a || !b || a === b || String(a.token || '') === String(b.token || '') || (!!name(a) && name(a) === name(b));
   };
+
+  // ---------- 后台收样子给访客让路 ----------
+  // 后台为抠样子再收的那几次（第一个来的人收完之后抠这一页；操作之后落地的一页；只是去了另一页的点击；模板账号预先收）都不挡访客，
+  // 但会和访客紧接着的下一次收页抢同一个浏览器：录屏对比里撞上的一次，访客的收页从 2.5 秒变成 6 秒多。
+  //   开门  访客拿到页面之后这么久（QUIET）没有新请求、也没有请求还没回，后台才开一次新的收页。
+  //         每个后台任务总共最多等 GATE_MAX：访客一个接一个的时候照样收，样子不能一直抠不出来
+  //   让路  一个后台任务收到一半，访客又来了：这一步收完就停（reason = yield），过 YIELD_WAIT 再试。
+  //         不是抠不出来：不算拒绝，不动那条越等越长的阶梯
+  const QUIET = Number(deps.quietMs) > 0 ? Number(deps.quietMs) : 1500;
+  const GATE_MAX = Number(deps.gateMs) > 0 ? Number(deps.gateMs) : 30000;
+  const YIELD_WAIT = Number(deps.yieldMs) > 0 ? Number(deps.yieldMs) : 15000;
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const live = () => { for (const v of S.inflight) if (!v.parked) return true; return false; }; // 有访客的请求还没回，而且不是在等后台收页
+  const visitors = () => live() || Date.now() - S.liveAt < QUIET; // 访客在用：有请求还没回，或者刚拿到页面
+  async function gate(budget) { // 开一次后台收页之前：budget = 这一次最多还能等多久（毫秒）
+    const until = Date.now() + Math.max(0, budget);
+    while (visitors() && Date.now() < until) await pause(100);
+  }
+  // 开门之后访客又来过：让路
+  function yieldTo(quietSince) { if (live() || S.liveAt > quietSince) throw Object.assign(new Error('visitors are using the engine'), { reason: 'yield' }); }
+  // 一次访客请求的开始（边缘那边把整个 pageFor 包在里面）。
+  //   park()：这个请求在等某一次后台收页——他等的就是它，不算“访客在用”；他来的时候记的那一笔撤回（别人后来的那一笔留着）。
+  //   不这样的话就成了后台等访客、访客等后台，只能靠 GATE_MAX 解围（实测“角色样子”那条用例因此慢了 70 秒）
+  //   end()：请求结束了，记一笔
+  function begin() {
+    const me = { parked: false, before: S.liveAt };
+    S.inflight.add(me);
+    S.liveAt = Date.now();
+    return {
+      park: () => { me.parked = true; if (!live()) S.liveAt = Math.max(me.before, S.lastEnd); },
+      end: () => { S.inflight.delete(me); S.lastEnd = S.liveAt = Date.now(); },
+    };
+  }
 
   // ---------- 小工具 ----------
   function noteLinks(role, list) {
@@ -60,6 +93,11 @@ module.exports = function createRoleShapes(deps) {
   function fail(skey, e) {
     const reason = e && e.reason ? String(e.reason) : 'error';
     const prev = S.shapes.get(skey);
+    if (reason === 'yield') { // 让路（见上面“后台收样子给访客让路”）：不是抠不出来。不算拒绝、不动那条阶梯，过一会儿再来
+      if (!(prev && prev.ok)) S.shapes.set(skey, { fail: { reason, at: Date.now(), wait: YIELD_WAIT }, at: Date.now() });
+      if (D.debug) D.log('shape postponed (visitors are using the engine):', name(skey));
+      return;
+    }
     let wait = retryMs;
     const pair = PAIR_TROUBLE.has(reason);
     if (pair) { const n = Math.min(7, (S.again.get(skey) || 0) + 1); S.again.set(skey, n); wait = Math.min(retryMs, 5000 * Math.pow(3, n - 1)); } // 5 秒、15 秒、45 秒……最长跟别的重试一样
@@ -172,7 +210,7 @@ module.exports = function createRoleShapes(deps) {
   //   deps.perPerson(rec)   按人收页（现在的做法），rec.job 交回这一次的任务
   //   deps.filled(make)     填好的页，按人短时间留着
   // 返回的就是这两个给的（带缓存的那一份）
-  async function page(actor, full, held, d) {
+  async function page(actor, full, held, d, visitor) { // visitor = 这一次访客请求的记号（见 begin），没有就是别的来路
     const role = roleOf(actor), sp = spOf(full), skey = key(role, sp);
     for (let round = 0; round < 3; round++) {
       const st = S.shapes.get(skey);
@@ -185,7 +223,7 @@ module.exports = function createRoleShapes(deps) {
         first.then(() => { if (rec.job && rec.job.page) addVariant(st.shape, { landed: rec.job.landed || full, record: rec.job.record ? [...rec.job.record.values()] : [] }); }, () => {});
         return first;
       }
-      if (st && st.pending) { await st.pending.then(() => null, () => null); continue; } // 同角色同页正在收样子：等这一次，不各自再占名额
+      if (st && st.pending) { if (visitor) visitor.park(); await st.pending.then(() => null, () => null); continue; } // 同角色同页正在收样子：等这一次，不各自再占名额。他等的就是这一次：不算访客在用
       if (st && st.fail && Date.now() - st.fail.at < (st.fail.wait || retryMs)) return d.perPerson(); // 抠不干净、或者上一对没画完：退回按人收页，过一阵再试
       // 这个角色、这一页还没有样子：第一个来的人照常为他收一页；同时起一次收样子，别人等这一次
       const rec = {};
@@ -206,6 +244,9 @@ module.exports = function createRoleShapes(deps) {
   async function build(actor, skey, sp, A) {
     const a = mkRecord(actor, A);
     noteLinks(roleOf(actor), pageLinks(A.page.html, A.landed));
+    const t0 = Date.now(), left = () => GATE_MAX - (Date.now() - t0); // 这一个任务总共最多等这么久
+    await gate(left());
+    const quietSince = Date.now(); // 开门这一刻起访客又来过没有
     let B;
     if (a.stars.length) {
       // 带编号的路径：要另一个编号、同一形态的页面做对照（两次都是同一个编号，分不清哪些是数据、哪些是这一页固定的）
@@ -219,9 +260,12 @@ module.exports = function createRoleShapes(deps) {
     try { return fromPair(actor, A, actor, B, 'single', sp); }
     catch (e) {
       if (!e || e.reason !== 'unfinished') throw e;
-      // 一边没画完（多半是数据还没回来就拍了）：这一对作废，同样地再收一对，两边都多等一会儿页面静止
+      // 一边没画完（多半是数据还没回来就拍了）：这一对作废，同样地再收一对，两边都多等一会儿页面静止。
+      // 每收一次之前看一眼访客：开门之后他来过，后半段就不收了（让路）
+      yieldTo(quietSince); await gate(left());
       const A2 = await D.collect(actor, A.landed, [], false, { settle: SETTLE_AGAIN });
       if (spOf(A2.landed) !== sp || !drawnEnough(A2, A)) throw e; // 再收的这一份也还没画完：这一对同样作废
+      yieldTo(quietSince); await gate(left());
       const B2 = await D.collect(actor, A2.landed, [], true, { settle: SETTLE_AGAIN });
       D.log('shape: one side was not drawn yet, collected another pair:', name(skey));
       return fromPair(actor, A2, actor, B2, 'single', sp);
@@ -255,12 +299,16 @@ module.exports = function createRoleShapes(deps) {
     const mine = A2.landed.split('?')[0];
     const other = starred ? hrefs(A2.page.html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine) : null;
     if (starred && !other) return;
+    const t0 = Date.now(), left = () => GATE_MAX - (Date.now() - t0); // 后台收页给访客让路（见上面）：这一个任务总共最多等这么久
     Promise.resolve()
       // 落在别的页：再走一遍他刚才的操作，收第二份（换了数据）。还在这页、又没对过骨架（或者对不上：这一页本身变了）：
       // 不带着他的操作收，收两份干净的页面来对照——对不上时给他的那一张真实页面就是其中的一份
       .then(async () => {
+        await gate(left());
+        const quietSince = Date.now();
         if (!samePage) return { A: A2, B: await D.collect(actor, starred ? other : base, starred ? [] : actions, true) };
         const A = job.drop ? A2 : await D.collect(actor, base, [], false);
+        yieldTo(quietSince); await gate(left()); // 收完第一份访客又来了：第二份不收了
         return { A, B: await D.collect(actor, base, [], true) };
       })
       .then(({ A, B }) => {
@@ -312,7 +360,7 @@ module.exports = function createRoleShapes(deps) {
     const hs = skelId(job.precheck);
     S.goBusy.add(gk);
     Promise.resolve()
-      .then(() => D.collect(actor, base, job.actions, true))
+      .then(async () => { await gate(GATE_MAX); return D.collect(actor, base, job.actions, true); }) // 后台的那一次也给访客让路
       .then((B) => {
         if (!B || B.landed !== to || shapeLib.skelOfHtml(B.page.html) !== skel) { // 换了数据就不去那儿了（或者去了别处、骨架不一样）：不记
           D.log('click not learned (with other data it did not only open that page):', name(key(role, spOf(base))).slice(0, 80), B ? 'landed=' + spOf(B.landed).slice(0, 60) + ' same-skeleton=' + (shapeLib.skelOfHtml(B.page.html) === skel) : 'no page');
@@ -385,6 +433,7 @@ module.exports = function createRoleShapes(deps) {
         const queue = [], queued = new Set();
         const add = (sp) => { if (!queued.has(sp) && sp !== D.shape(D.SITE.loginPath)) { queued.add(sp); queue.push(sp); } };
         const collect = async (actor, p, who, perturb, opts) => {
+          await gate(GATE_MAX); // 预先收也给访客让路
           const got = await D.collect(actor, p, [], !!perturb, opts);
           for (const h of hrefs(got.page.html)) {
             const clean = h.split('?')[0], sp = D.shape(clean);
@@ -438,8 +487,7 @@ module.exports = function createRoleShapes(deps) {
   const start = () => { const p = precollect(); if (p && p.catch) p.catch((e) => D.log('precollect failed:', String((e && e.message) || e).slice(0, 120))); };
 
   return {
-    page, noteAction, whereTo, reachable, precollect,
-    // 一份收下来的页面（不管抠不抠样子）：记下这个角色从它上面走得到哪些页
+    page, noteAction, whereTo, reachable, precollect, begin,
     // 一份收下来的页面（不管抠不抠样子）：记下这个角色从它上面走得到哪些页。他看过的这一页本身也记下——重启以后也记得。
     // （清单里的页、这个角色却哪都没有链接通到它：原来只在这一次运行里记得，重启之后就成了 404）
     notePage: (actor, job) => { if (job && job.page && job.page.html) noteLinks(roleOf(actor), pageLinks(job.page.html, job.landed)); },
