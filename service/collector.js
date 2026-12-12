@@ -9,6 +9,9 @@
 //   RBI_COLLECT_PORT     监听端口（缺省 18136）    RBI_COLLECT_HOST 监听地址（缺省 0.0.0.0）
 //   RBI_MAX_PAGES        同时在收的页面上限 = 正在算的页面数（缺省 16，不等于在线人数）。到了就回绝，排不排队由边缘定
 //   RBI_REQUEST_ORIGINS  页面还可以去的几个源，逗号分开（缺省没有：只许源站）。源站守卫在各自主机上做
+//   RBI_KEEP_PAGE_MS     一个人收完的那一页冻着最多留多久（毫秒），留给他的下一次收页（缺省 20000；0 = 不留，收完就关）。
+//                        只有边缘在放手时说了留的才留：访客自己的页。抠样子的收页、没登录的人不留
+//   RBI_KEEP_PAGE_MAX    同时最多留几页（缺省 8）。到了先关留得最久的；新来的收页不够用时也先关它们，所以留着的页不挡新来的
 const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
@@ -23,7 +26,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -95,11 +98,13 @@ if (require.main === module) {
   if (!/^https?:\/\/[^\s/]+/.test(originUrl)) { console.error('RBI_ORIGIN must be the origin address, for example https://example.test'); process.exit(2); }
   if (secret.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 characters'); process.exit(2); }
   const port = Number(process.env.RBI_COLLECT_PORT || 18136);
+  const whole = (name, fallback) => { const raw = process.env[name]; if (raw === undefined || raw === '') return fallback; const n = Number(raw); if (!Number.isInteger(n) || n < 0) { console.error(name + ' must be a whole number of 0 or more'); process.exit(2); } return n; };
   const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
   const service = createCollectorService({
     originUrl, secret, logger: { log: (...a) => log(...a.map((x) => String(x))) },
     edgeUrl: process.env.RBI_EDGE_URL, maxConcurrent: Number(process.env.RBI_MAX_PAGES || 16),
     requestOrigins: String(process.env.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
+    keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
   });
   const server = http.createServer((req, res) => {
     if (req.url === '/healthz') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, engine: service.stats() })); return; }

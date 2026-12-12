@@ -4,7 +4,8 @@
 //   页面静止后先来 dom-snapshot、再来 sync-ready；边缘转来的操作重放之后 collect → dom-snapshot + collect-done；
 //   页面的数据请求经 /rbi/data 转给边缘（带共享密钥和任务号；页面手里的替身令牌、Cookie 不转过去），边缘不转的页面收到 403；
 //   边缘没答上来（过了时限、连不上）不是“不转”：页面收到 504 / 502，记在 failed 里，不记在 denied 里；
-//   同时在收的页有上限（LIMIT）；release 或断线之后这一页关掉，在收的数回到 0；/healthz 里只有计数。
+//   同时在收的页有上限（LIMIT）；release 或断线之后这一页关掉，在收的数回到 0；/healthz 里只有计数；
+//   一个人留着的那一页（引擎开了 keepAliveMs）：放手时带 keep 才留，只留给他自己的下一次收页（hello 里 again），别的会话拿不到；到时间就关。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -224,4 +225,97 @@ test('collector service', { timeout: 240000 }, async (t) => {
     assert.deepEqual(Object.keys(got.json.engine).sort(), ['capturing', 'dataCalls', 'denied', 'engine', 'failed', 'refused']);
     assert.equal((await new Promise((resolve) => { http.get(url + '/x', (res) => { res.resume(); resolve(res.statusCode); }); })), 404);
   });
+});
+
+// 一个人留着的那一页：边缘放手时说留（release { keep: true }）才留；只交给同一个会话号、说了 again 的那一次收页；到时间就关
+test('a page kept for a person: only when the edge says so on release, and only for that person’s next capture', { timeout: 120000 }, async (t) => {
+  const chrome = await findChrome();
+  const origin = await startOrigin();
+  t.after(() => origin.close());
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const token = await new Promise((resolve, reject) => {
+    const body = JSON.stringify({ username: 'admin1', password: USERS.admin1.pw });
+    const req = http.request(origin.url + '/auth/login', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (res) => { readBody(res).then((text) => resolve(JSON.parse(text).token), reject); });
+    req.on('error', reject);
+    req.end(body);
+  });
+  const seen = [];
+  const edge = http.createServer(async (req, res) => { // 边缘那一半的替身：认 keep-<数字> 的任务号，通知数那个接口不转（403）
+    const reply = (status, obj) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method !== 'POST' || req.url !== '/rbi/data' || req.headers['x-collect-secret'] !== SECRET) return reply(403, { deny: true });
+    const b = JSON.parse(await readBody(req));
+    if (!/^keep-\d+$/.test(b.job) || b.call.url.includes('/api/notifications/')) return reply(403, { deny: true });
+    seen.push(b.job + ' ' + b.call.url.replace(origin.url, ''));
+    const u = new URL(b.call.url);
+    const up = await new Promise((resolve) => {
+      const r = http.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: b.call.method, headers: { accept: 'application/json', authorization: 'Bearer ' + token } }, (rs) => { const ch = []; rs.on('data', (c) => ch.push(c)); rs.on('end', () => resolve({ status: rs.statusCode, headers: { 'content-type': String(rs.headers['content-type'] || '') }, body: Buffer.concat(ch) })); });
+      r.on('error', () => resolve(null));
+      r.end();
+    });
+    if (!up) return reply(502, { deny: true });
+    reply(200, { status: up.status, headers: up.headers, body: up.body.toString('base64'), b64: true });
+  });
+  const edgeUrl = await listen(edge);
+  t.after(() => { edge.closeAllConnections(); edge.close(); });
+  const service = createCollectorService({ secret: SECRET, edgeUrl, maxConcurrent: 3, logger: quiet,
+    engine: createEngine({ originUrl: origin.url + '/', maxConcurrent: 3, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, quietMs: 200, logger: quiet, keepAliveMs: 1500, keepAliveMax: 2 }) });
+  const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
+  server.on('upgrade', service.handleUpgrade);
+  const url = await listen(server);
+  t.after(async () => { await service.close(); server.closeAllConnections(); await new Promise((r) => server.close(r)); });
+  const auth = { authorization: 'Bearer ' + SECRET };
+  const hello = (sid, job, again) => ({ type: 'hello', dpr: 1, w: 1400, h: 900, path: '/projects', lang: 'zh-CN', tz: 'Asia/Shanghai', collector: Object.assign({ sid, job, storage: { 'acme-token': FAKE, 'acme-role': 'admin' } }, again ? { again } : {}) });
+  const eng = () => service.stats().engine;
+
+  let c = await connect(url, auth); // 放手时没说留：照旧关掉
+  c.ws.send(JSON.stringify(hello('session-1', 'keep-1')));
+  assert.equal((await c.next()).type, 'dom-snapshot');
+  await c.next();
+  c.ws.send(JSON.stringify({ type: 'release' }));
+  assert.equal(await c.closed, 1000);
+  for (let i = 0; i < 40 && service.stats().capturing; i++) await wait(100);
+  assert.deepEqual([eng().kept, eng().active], [0, 0], 'not asked to keep: closed');
+
+  c = await connect(url, auth); // 说留：这一页冻着留给他
+  c.ws.send(JSON.stringify(hello('session-1', 'keep-2')));
+  assert.equal((await c.next()).type, 'dom-snapshot');
+  await c.next();
+  c.ws.send(JSON.stringify({ type: 'release', keep: true }));
+  assert.equal(await c.closed, 1000, 'the connection is closed all the same');
+  for (let i = 0; i < 40 && service.stats().capturing; i++) await wait(100);
+  assert.deepEqual([eng().kept, eng().active, service.stats().capturing], [1, 1, 0]);
+
+  c = await connect(url, auth); // 另一个人要同一页，也说了 again：拿不到他留着的那一页
+  c.ws.send(JSON.stringify(hello('session-2', 'keep-3', true)));
+  const his = await c.next();
+  assert.equal(his.type, 'dom-snapshot');
+  assert.match(his.html, /data-seen="none"/, 'a new page of his own');
+  await c.next();
+  c.ws.send(JSON.stringify({ type: 'release' }));
+  assert.equal(await c.closed, 1000);
+  assert.deepEqual([eng().reused, eng().kept], [0, 1], 'nobody used the page kept for him, and it is still there');
+
+  c = await connect(url, auth); // 他自己的下一次收页：接着用，数据请求按这一次的任务号转
+  const before = seen.length;
+  c.ws.send(JSON.stringify(hello('session-1', 'keep-4', true)));
+  const mine = await c.next();
+  assert.equal(mine.type, 'dom-snapshot');
+  assert.ok(mine.html.includes('Alpha'), 'his page');
+  assert.equal((await c.next()).type, 'sync-ready');
+  assert.equal(eng().reused, 1, 'used again');
+  assert.equal(eng().opened, 3, 'no fourth page was opened: ' + JSON.stringify(eng()));
+  c.ws.send(JSON.stringify({ type: 'dom', kind: 'click', path: pathOfId(mine.html, 'more') }));
+  c.ws.send(JSON.stringify({ type: 'collect', id: 1, wait: 300 }));
+  const after = await c.next();
+  assert.equal(after.type, 'dom-snapshot');
+  assert.ok(after.html.includes('Amber'), 'his click was replayed on the page kept for him');
+  assert.equal((await c.next()).type, 'collect-done');
+  assert.ok(seen.length > before && seen.slice(before).every((x) => x.startsWith('keep-4 ')), 'the page answers to this capture now: ' + JSON.stringify(seen.slice(before)));
+  c.ws.send(JSON.stringify({ type: 'release', keep: true }));
+  assert.equal(await c.closed, 1000);
+  for (let i = 0; i < 40 && service.stats().capturing; i++) await wait(100);
+  assert.equal(eng().kept, 1, 'kept again for him');
+
+  await wait(2000); // 到时间就关
+  assert.deepEqual([eng().kept, eng().active], [0, 0]);
 });

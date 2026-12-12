@@ -152,16 +152,17 @@ async function startOrigin(redirect, go) {
   return { url: 'http://127.0.0.1:' + server.address().port, st, close: async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)); } };
 }
 
-// 收 DOM 的服务：与线上的那一个同一份代码（service/collector.js），这里开在本进程里。引擎由这里建，测试用的浏览器不给沙箱
+// 收 DOM 的服务：与线上的那一个同一份代码（service/collector.js），这里开在本进程里。引擎由这里建，测试用的浏览器不给沙箱。
+// 一个人收完的页留着（与线上一样开着，见 service/collector.js 的 RBI_KEEP_PAGE_MS）
 async function startCollector(origin, edgeUrl, chrome) {
   const quiet = { log() {} };
-  const engine = createEngine({ originUrl: origin, maxConcurrent: 8, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, logger: quiet });
+  const engine = createEngine({ originUrl: origin, maxConcurrent: 8, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, logger: quiet, keepAliveMs: 20000, keepAliveMax: 4 });
   const service = createCollectorService({ engine, secret: SECRET, edgeUrl, maxConcurrent: 8 });
   const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
   server.on('upgrade', service.handleUpgrade);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  return { port: server.address().port, close: async () => { await service.close().catch(() => {}); server.closeAllConnections(); await new Promise((r) => server.close(r)); } };
+  return { port: server.address().port, stats: () => engine.stats(), close: async () => { await service.close().catch(() => {}); server.closeAllConnections(); await new Promise((r) => server.close(r)); } }; // stats：引擎的计数（用例看“留着的那一页有没有被接着用”）
 }
 
 function post(url, body, headers) {
@@ -215,7 +216,7 @@ async function startStack(opts) {
   const url = 'http://127.0.0.1:' + eport;
   // o.engine === 'local'：引擎开在边缘自己的进程里（RBI_ENGINE=local），不另起收 DOM 的服务
   const local = o.engine === 'local';
-  const engine = local ? { port: 0, close: async () => {} } : await startCollector(origin.url, url, chrome);
+  const engine = local ? { port: 0, stats: null, close: async () => {} } : await startCollector(origin.url, url, chrome);
   const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
     RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
     local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {});
@@ -260,7 +261,7 @@ async function startStack(opts) {
     await limit(origin.close().catch(() => {}), 'origin close');
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
   };
-  return { url, origin, state, logs, tail, req: call, login, admin, shapesFile, until, stop };
+  return { url, origin, state, logs, tail, req: call, login, admin, shapesFile, until, stop, engineStats: engine.stats }; // engineStats：收 DOM 的服务那边的引擎计数（引擎开在边缘自己进程里时没有）
 }
 
 // 从 body 往下数子元素的序号（与固定脚本、引擎同一种算法）：页面上某个元素的“结构位置”

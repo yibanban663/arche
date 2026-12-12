@@ -2,6 +2,7 @@
 // 引擎库对着一个合成源站（真浏览器）：
 //   拿回的文档里没有源站脚本；页面的数据请求交给宿主、由宿主拿真凭证去取，页面手里只有替身令牌，源站接口不会自己收到请求；
 //   每次收页都是新的浏览器上下文（本地存储不留给下一次），浏览器只启动一次；操作可以重放，宿主可以先对一眼再决定重放不重放；
+//   宿主说留的页（keepAliveMs）冻着留一小会儿：冻着的时候不跑脚本、不发请求，只交给同一个 key，到时间就关，新来的收页不等着它；
 //   页面只去源站和宿主点名的几个源：跳到别的主机被拒，点名的源可以取图片、样式；预置的本地存储只写在源站的文档里；脚本自己开的弹窗不开新页。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -63,6 +64,9 @@ async function miniOrigin() {
     if (u.pathname === '/store.html') return send('text/html; charset=utf-8', page('<p id="out"></p><script>document.getElementById("out").textContent = "token:" + (localStorage.getItem("acme-token") || "none") + " seen:" + (localStorage.getItem("seen") || "none"); localStorage.setItem("seen", "yes");</script>'));
     if (u.pathname === '/pop.html') return send('text/html; charset=utf-8', page('<p id="p">pop</p><script>setTimeout(function () { window.open("/projects"); }, 20);</script>'));
     if (u.pathname === '/page.html') return send('text/html; charset=utf-8', page('<p id="out"></p><script>document.getElementById("out").textContent = "token:" + (localStorage.getItem("acme-token") || "none");</script>'));
+    // 一个自己会走（计时器）、会发请求（每 400 毫秒一次）的页面：看冻着的页是不是真的停了。 visits = 这一页被打开过几次（记在本地存储里）
+    if (u.pathname === '/tick.html') return send('text/html; charset=utf-8', page('<p id="out"></p><script>window.__ticks = 0; setInterval(function () { window.__ticks++; }, 50); setInterval(function () { fetch("/api/poll"); }, 400);'
+      + 'var visits = Number(localStorage.getItem("visits")) || 0; document.getElementById("out").textContent = "visits:" + visits; localStorage.setItem("visits", String(visits + 1));</script>'));
     if (u.pathname === '/status.html') return send('text/html; charset=utf-8', page('<p id="out">waiting</p><script>fetch("/api/anything").then(function (r) { document.getElementById("out").textContent = "status " + r.status; }, function () { document.getElementById("out").textContent = "no answer"; });</script>')); // 把一个数据请求在页面那边看到的状态码写出来
     return send('text/html; charset=utf-8', page('<h1>' + u.pathname + '</h1>'));
   });
@@ -274,5 +278,87 @@ test('engine', { timeout: 240000 }, async (t) => {
   await t.test('the one-call capture closes the engine it made', async () => {
     const doc = await capture(opts(mini.url + '/'), { path: '/page.html', data: async () => null });
     assert.equal(doc.path, '/page.html');
+  });
+
+  // ---------- 宿主说留的页：冻着，只给同一个 key，到时间就关，新来的收页不等着它 ----------
+  await t.test('a kept page is frozen: while it is kept its timers do not run and it makes no data calls; used again, it is the same page and it runs again', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { keepAliveMs: 10000 }));
+    t.after(() => engine.close());
+    const calls = [];
+    const data = (call) => { calls.push(call.url); return { status: 200, headers: {}, body: '{}' }; };
+    const a = await engine.open({ path: '/tick.html', data, key: 'alice' });
+    await a.goto();
+    await a.settle();
+    const ticks1 = await a.page.evaluate(() => window.__ticks), calls1 = calls.length;
+    assert.equal(await a.keep(), true);
+    await new Promise((r) => setTimeout(r, 1000));
+    const b = await engine.open({ path: '/tick.html', data, key: 'alice', again: true });
+    assert.equal(b, a, 'the same page');
+    const ticks2 = await b.page.evaluate(() => window.__ticks), calls2 = calls.length;
+    assert.ok(ticks2 - ticks1 <= 3, 'its timer did not run while it was kept: ' + (ticks2 - ticks1) + ' ticks in a second (about 20 when it runs)');
+    assert.ok(calls2 - calls1 <= 1, 'and it made no data calls: ' + (calls2 - calls1));
+    await b.settle();
+    assert.ok((await b.page.evaluate(() => window.__ticks)) - ticks2 >= 3, 'thawed, it runs again');
+    assert.match((await b.snapshot()).html, /visits:0/, 'still the page as it was: not opened again');
+  });
+
+  await t.test('the page kept for one key is never given to another key: he gets a new page with nothing of the first in it', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { keepAliveMs: 10000 }));
+    t.after(() => engine.close());
+    const none = async () => null;
+    const a = await engine.open({ path: '/store.html', storage: { 'acme-token': 'alice-stand-in' }, data: none, key: 'alice' });
+    await a.goto();
+    await a.settle();
+    await a.snapshot();
+    await a.keep();
+    const his = await engine.capture({ path: '/store.html', storage: { 'acme-token': 'bob-stand-in' }, data: none, key: 'bob', again: true });
+    assert.ok(his.html.includes('token:bob-stand-in seen:none'), 'a new page: his own stand-in token, and the marker her page wrote is not there: ' + his.html.slice(0, 200));
+    assert.equal(engine.stats().reused, 0);
+    assert.equal(engine.stats().kept, 1, 'hers is still kept');
+    const back = await engine.open({ path: '/store.html', storage: { 'acme-token': 'alice-stand-in' }, data: none, key: 'alice', again: true });
+    assert.equal(back, a, 'hers goes back to her');
+    assert.match((await back.snapshot()).html, /token:alice-stand-in seen:none/);
+  });
+
+  await t.test('a kept page is closed when its time is up', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { keepAliveMs: 400 }));
+    t.after(() => engine.close());
+    const a = await engine.open({ path: '/page.html', data: async () => null, key: 'alice' });
+    await a.goto();
+    await a.settle();
+    await a.keep();
+    assert.equal(engine.stats().kept, 1);
+    await new Promise((r) => setTimeout(r, 900));
+    assert.equal(a.page.isClosed(), true, 'closed');
+    assert.deepEqual([engine.stats().kept, engine.stats().active], [0, 0]);
+    const again = await engine.capture({ path: '/store.html', storage: {}, data: async () => null, key: 'alice', again: true });
+    assert.match(again.html, /seen:none/, 'nothing of the page that was kept is left');
+  });
+
+  await t.test('a new capture never waits for a kept page: at the limit the kept page makes room', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { keepAliveMs: 10000, maxConcurrent: 1 }));
+    t.after(() => engine.close());
+    const a = await engine.open({ path: '/page.html', data: async () => null, key: 'alice' });
+    await a.goto();
+    await a.settle();
+    await a.keep();
+    const b = await engine.open({ path: '/page.html', data: async () => null });
+    assert.equal(a.page.isClosed(), true, 'the kept page was closed to make room');
+    assert.deepEqual([engine.stats().refused, engine.stats().active, engine.stats().kept], [0, 1, 0]);
+  });
+
+  await t.test('used again on another path, the kept page is opened there', async (t) => {
+    const engine = createEngine(opts(mini.url + '/', { keepAliveMs: 10000 }));
+    t.after(() => engine.close());
+    const a = await engine.open({ path: '/page.html', data: async () => null, key: 'alice' });
+    await a.goto();
+    await a.settle();
+    await a.keep();
+    const b = await engine.open({ path: '/store.html', storage: { 'acme-token': 'again' }, data: async () => null, key: 'alice', again: true });
+    assert.equal(b, a, 'the same page');
+    assert.equal(b.at('/store.html'), false, 'not there yet');
+    await b.goto();
+    assert.equal(b.at('/store.html'), true);
+    assert.equal((await b.snapshot()).path, '/store.html');
   });
 });

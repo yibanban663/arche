@@ -1,12 +1,16 @@
 'use strict';
 // 一次收页的对话（收 DOM 的服务这一边；另一边在边缘 edge/edge.js 的 collect 里）。
 // 边缘要一页 → 这里开一页、等页面静止、拍第一张 →（边缘先核对骨架：collect { id: 0 }，页面没动过就不再拍）→ 边缘转来访客的操作，这里重放、再拍一张 → 边缘放手，这一页关掉。
-//   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）
+//   一个人留着的那一页（hello 里 collector.again，这一页是他上一次收完留下的）：正停在要的这条路径上就不打开、不等、不拍——它是拍完就冻住的，
+//   最近那一张就是它现在的样子，第一张直接给这一张。停在别处，或者宿主要求从头做起（collector.fresh），先把它开到这条路径上。
+//   留不留由边缘在放手时说（release { keep }）
+//   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage, again?, fresh? } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）
 //                 dom { kind, path | id, value } / key { key, text, action }                  一次操作
 //                 collect { id, wait }                                                        等页面静止（至少 wait 毫秒）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
-//                 release                                                                    放手
-//   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType }
-//                 sync-ready   collect-done { id, ok, settled, path }   error { code }
+//                 release { keep? }                                                           放手；keep: true 这一页留给同一个人的下一次收页
+//   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, kept? }
+//                 sync-ready { kept? }   collect-done { id, ok, settled, path }   error { code }
+//   kept: true 只在接着用他留着的那一页、而且没有重新打开时带：这一页上之前做过什么，宿主那边记得的是对的
 // 页面里的数据请求不发给源站，交给 answer(job, page, call)：宿主拿真凭证去取，把答复喂回来；返回空值页面就收到 403。
 // 这一层不碰网络：消息都是对象，边缘把引擎开在自己进程里的时候直接调 message()。
 const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType'];
@@ -26,7 +30,7 @@ class CaptureChannel {
   // 一条消息。同一连接上的按来的先后处理（操作要先于后面那一次拍）。
   // 放手不排队，来了就收：排在开页、等页面静止的后面，这一页还得接着开完——边缘叫停后台的一次收页（edge/lib/roles.js）要的是它马上关掉
   message(m) {
-    if (m && typeof m === 'object' && m.type === 'release') return this.close();
+    if (m && typeof m === 'object' && m.type === 'release') return this.close(m.keep === true);
     const run = () => this.handle(m);
     this.busy = this.busy.then(run, run);
     return this.busy;
@@ -60,14 +64,20 @@ class CaptureChannel {
     this.sess = await this.engine.open({
       path: page, storage: c.storage, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
       data: (call) => this.answer(c.job, page, call),
+      key: c.sid, again: c.again === true ? true : null, // 接着用这个人留着的那一页（见 lib/engine.js 的 keep）
     });
     if (this.closed) { try { await this.sess.close(); } catch (e) {} return; } // 等着开页的时候边缘已经放手了：开出来的这一页也关掉，不留
-    await this.sess.goto();
-    await this.sess.settle(); // 单页应用先是骨架，数据经宿主喂回来才上屏
-    const shot = await this.sess.firstSnapshot();
+    // 接着他留着的那一页、它就停在要的这条路径上、宿主也没说要重新打开：什么都不做，第一张就是它冻起来之前拍的最近那一张。
+    //   （解冻之后排着的定时器会跑，不去陪它等：等它静止，一直在动的页面比重新打开还慢）
+    const inPlace = !!(this.sess.reused && c.fresh !== true && this.sess.at(page));
+    let shot = inPlace ? this.sess.lastSnapshot() : null;
+    if (!inPlace) { await this.sess.goto(); await this.sess.settle(); } // 单页应用先是骨架，数据经宿主喂回来才上屏
     if (this.closed) return;
-    this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));
-    this.emit({ type: 'sync-ready' });
+    shot = shot || await this.sess.firstSnapshot();
+    if (this.closed) return;
+    // kept: true = 这一张就是他留着的那一页，没有重新打开过。宿主靠它知道这一页上哪些操作已经做过（见 edge/edge.js 的 collect）
+    this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), inPlace ? { kept: true } : {}));
+    this.emit({ type: 'sync-ready', kept: inPlace ? true : undefined });
   }
 
   // 任务号 0 = 宿主核对骨架的那一次（见上）。上一张拍了之后页面没再动过，就不用再等、再拍一张：直接说做完了，宿主拿上一张核对
@@ -86,13 +96,17 @@ class CaptureChannel {
 
   emit(message) { if (this.onmessage) this.onmessage(message); }
 
-  // 收掉：这一页连同它的上下文关掉，什么都不留。幂等
-  async close() {
+  // 收掉：这一页连同它的上下文关掉，什么都不留。幂等。
+  // keep：宿主说这一页留着（release 带 keep）——冻着留一小会儿，只交给同一个人的下一次收页（见 lib/engine.js 的 keep）。留不成照样关
+  async close(keep) {
     if (this.closed) return;
     this.closed = true;
     const sess = this.sess;
     this.sess = null;
-    if (sess) { try { await sess.close(); } catch (e) {} }
+    if (sess) {
+      const staying = keep && typeof sess.keep === 'function' ? await sess.keep().catch(() => false) : false;
+      if (!staying) { try { await sess.close(); } catch (e) {} }
+    }
     if (this.onclose) { const f = this.onclose; this.onclose = null; try { f(); } catch (e) {} }
   }
 }

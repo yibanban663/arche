@@ -3,6 +3,7 @@
 //   读不到（页面正忙，这一读超时了）算“还在变”：静止只能建立在实际读到的一张上，从读到那一刻起计时。
 //   读不到的结果不能当成“没变”——页面刚打开最忙的那一会儿读不到，一串数据请求还没发完就判成静止，拍下的是没画完的页。
 //   还有数据请求没完（答复还没交到页面手里）不算静止。
+//   最近拍成的那一张留着（lastSnapshot）：留着的页冻着不会变，接着用它的时候不必再拍。
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { CaptureSession } = require('../../lib/capture');
@@ -51,6 +52,18 @@ test('settle: a data request that is not finished keeps the page from being quie
   try { how = await sess.settle(); } finally { clearInterval(tick); }
   assert.equal(how, 'quiet');
   assert.ok(Date.now() - t0 >= 300 + 60 - 15, 'not before the request was over and the window had passed (took ' + (Date.now() - t0) + 'ms)');
+});
+
+test('lastSnapshot: nothing before a snapshot; after one it is that document, and a copy of it (a kept page is frozen right after its last snapshot: that picture is what it looks like)', async () => {
+  const sess = session(60, 3000);
+  assert.equal(sess.lastSnapshot(), null, 'nothing yet');
+  sess.page = { url: () => 'https://example.test/one', evaluate: async (what) => { const src = String(what); if (src.includes('snapshotReal')) return { title: 'T', html: '<p>x</p>', css: '' }; if (src.includes('setPaint')) return true; return src.includes('function') ? 'k1.k2' : null; } }; // 读样子的回一串记号，拍的那一下回一份文档
+  const doc = await sess.snapshot();
+  const again = sess.lastSnapshot();
+  assert.equal(again.html, doc.html, 'the same document');
+  assert.notEqual(again, doc, 'another object');
+  again.html = 'changed';
+  assert.equal(sess.lastSnapshot().html, '<p>x</p>', 'a copy: changing what you were given does not change what is kept');
 });
 
 // “最近一张拍了之后页面动过没有”（lib/capture.js 的 unchangedSinceShot）。不开浏览器：读页面此刻样子的那一读用替身
