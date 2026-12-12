@@ -588,10 +588,11 @@ function checkRows(tpl, rows, elems, path, ctx, side) {
     const j = tn.t === 'text' ? texts.findIndex((v, i) => fits[i] && v.trim() && v.trim() !== tn.v.trim()) : texts.findIndex((v, i) => fits[i] && !outside(i) && v.trim() !== fill(i));
     if (j < 0) continue;
     const shown = texts[j].trim(), want = fill(j); // 核不上的那一行：页面上实际的字、按这一行的答复该填出来的字
+    const differ = texts.filter((v, i) => fits[i] && !outside(i) && v.trim() !== (tn.t === 'text' ? String(tn.v) : fill(i)).trim()).length; // 一共几行核不上（只有个数）：一行的是数据变了，行行都是的是指针找错了
     const i = up.c.indexOf(tn);
     if (i >= 0) up.c[i] = { t: 'blank' }; // 这一格在行样子里留空
     blanks++;
-    ops.note(ctx, at, 'blank-cell', ' side=' + side + ' row=' + j + '/' + texts.length + ' shown=' + shown.length + ' filled=' + want.length + ' shownInJson=' + own.exact.has(shown) + ' shownFake=' + ops.FAKE_STR.test(shown) + ' kind=' + ops.kindOf(shown) + '/' + ops.kindOf(want) + (tn.x && tn.x.some((x) => x && typeof x === 'object') ? ' key=' + keyNameOf(tn.x.find((x) => x && typeof x === 'object').ptr) : ' fixed=1'));
+    ops.note(ctx, at, 'blank-cell', ' side=' + side + ' row=' + j + '/' + texts.length + ' shown=' + shown.length + ' filled=' + want.length + ' shownInJson=' + own.exact.has(shown) + ' shownFake=' + ops.FAKE_STR.test(shown) + ' kind=' + ops.kindOf(shown) + '/' + ops.kindOf(want) + (tn.x && tn.x.some((x) => x && typeof x === 'object') ? ' key=' + keyNameOf(tn.x.find((x) => x && typeof x === 'object').ptr) : ' fixed=1') + ' differ=' + differ + '/' + texts.length);
   }
   ctx.blanked += blanks;
   if (blanks && !slotsLeft(tpl)) ops.rejectAt(ctx, 'list', path, ' no-slots-left');
@@ -789,9 +790,9 @@ function enumCells(row, rowsA, rowsB, ea, eb, path, k, ctx, rowCtx, tell) {
   for (const here of mine) {
     const { tn, up } = here, there = other.get(tn);
     if (!there || up.c.indexOf(tn) < 0 || (up.a || []).some((x) => x[0] === 'data-rbi-rel')) continue;
-    const fixed = tn.t === 'text', sides = [[here, ea, 0], [there, eb, 1]], cands = [], labels = new Set(); // fixed：两份底行上写的同一个字，留在行样子里了；每一行写的字都一样的那种（固定的字）不动
-    for (const [cell] of sides) for (let j = 0; j < cell.texts.length; j++) if (cell.fits[j]) labels.add(cell.texts[j].trim());
-    if (labels.size > ENUM_VALUES || labels.size < (fixed ? 2 : 1)) continue; // 写出来的字种类太多的（名字这一类）：先排掉，不对它一张张试对照表
+    const fixed = tn.t === 'text', sides = [[here, ea, 0], [there, eb, 1]], cands = [], labels = new Set(), kinds = []; // fixed：两份底行上写的同一个字，留在行样子里了；每一行写的字都一样的那种（固定的字）不动
+    for (const [cell] of sides) { const own = new Set(); for (let j = 0; j < cell.texts.length; j++) if (cell.fits[j]) { own.add(cell.texts[j].trim()); labels.add(cell.texts[j].trim()); } kinds.push(own.size); }
+    if (Math.min(kinds[0], kinds[1]) > ENUM_VALUES || labels.size < (fixed ? 2 : 1)) continue; // 写出来的字种类太多的（名字这一类：两份都是一行一个字）：先排掉，不对它一张张试对照表。只看一份的（换了数据的那一份认不得的值一行写一个“字.值”）不排：另一份也许只有一两种
     for (const p of paths) {
       const table = new Map(), seen = new Map(), own = new Map(); // own：这个值写出来的字是页面自己的（不是答复里的值，也不是拿答复里的值拼出来的）
       let ok = true;

@@ -376,6 +376,23 @@ test('a number with a magnitude unit (12.3万, 2.3亿; 856 written as it is): th
   assert.ok(hours.stats.lists === 1 && hours.stats.blanked >= 1 && fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]).endsWith('<i></i></li></ul>'), 'hours are not a power of ten: the cell stays empty, with nothing of anyone else’s in it: ' + hours.stats.blanked + ' ' + fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]));
 });
 
+test('a status word where the real data has one status, in a long list: the swapped data writes a different word on every row (15 of them). The quick way out for columns with too many different words (names) has to look at each side on its own — the table still holds only the one value the real data has. The notes also say how many rows did not match (a count only)', () => {
+  const opts = (text) => Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480, perturbed: true }, text ? { text: true } : {});
+  const rec = (items, cell) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(ZS)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: '<ul>' + items.map((it) => '<li><b>' + it.name + '</b>' + cell(it) + '</li>').join('') + '</ul>' }, star });
+  const pert = perturb.create(); pert.keep = 'admin';
+  const A = Array.from({ length: 16 }, (_, i) => ({ id: i + 1, name: 'Thing ' + (i + 1), state: 'done' })); // 页面：认得的状态写 Done，认不得的写 unknown.值
+  const word = (it) => '<em>' + (it.state === 'done' ? 'Done' : 'unknown.' + it.state) + '</em>';
+  const on = shape.extract(rec(A, word), rec(pert.json({ things: A }).things, word), 'single', opts(true));
+  assert.deepEqual([on.stats.lists, on.stats.enums, on.stats.blanked], [1, 1, 0], 'the list stays and the status word is a slot: ' + on.notes.join(' | '));
+  assert.equal(bare(shape.fillShape(on, { json: [meOf(WW), { things: [{ id: 51, name: 'Zeta', state: 'done' }, { id: 52, name: 'Eta', state: 'open' }] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Zeta</b><em>Done</em></li><li><b>Eta</b><em></em></li></ul>', 'his own status word; a status the table never saw: empty');
+  noSecrets(JSON.stringify(on));
+  const five = [1, 2, 3, 4, 5].map((i) => ({ id: i, name: 'Thing ' + i, word: i === 2 || i === 4 ? 'Plain' : 'Shown' })); // 页面在两行上写的是算出来的字，答复里对不上
+  const mixed = shape.extract(rec(five, (it) => '<i>' + (it.word === 'Plain' ? 'Computed' : it.word) + '</i>'), rec(pert.json({ things: five }).things, (it) => '<i>' + (it.word === 'Plain' ? 'Computed' : it.word) + '</i>'), 'single', opts(true));
+  const line = mixed.notes.find((x) => / blank-cell side=A /.test(x)) || '';
+  assert.ok(/ side=A row=1\/5 .* differ=2\/5$/.test(line) && !/Plain|Shown|Computed/.test(line), 'the notes say how many rows did not match, and no text of the page: ' + line);
+  assert.ok(mixed.stats.blanked === 1 && bare(shape.fillShape(mixed, { json: [meOf(WW), { things: [{ id: 9, name: 'Zeta', word: 'Plain' }] }], pathSegs: [], scrub: null }).html).endsWith('<i></i></li></ul>'), 'that cell is left empty, as before');
+});
+
 test('numbers: shown as they are in the answer → slots (also inside links); an API address that embeds the account’s own id', () => {
   const things = (user, id) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify({ id: user.id, display_name: user.display_name }) }, { url: '/api/things', body: JSON.stringify({ things: [{ id, name: 'Alpha' }] }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: `<a href="/things/${id}">Open</a><b>Item ${id}</b><span class="who">${user.display_name}</span>` }, star });
   const s = pair(things(ZS, 100), things(LS, 56));
