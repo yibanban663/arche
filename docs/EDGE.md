@@ -87,6 +87,16 @@ RBI_COLLECT_URL=ws://collector:18136/ws node edge/edge.js
 - 从预取来的那一页换上来之后，他在这一页上点按、输入，这一页的骨架跟着交给边缘（`skel`）。
 - 计数：`warm`（预取要了几次）、`warmOk`（填好给他的）、`warmHit`（短缓存里现成的）、`warmSkip`（没什么可预取的）。开着时给访客的文档里多一行 `<meta name="rbi-prefetch" content="1">`，固定脚本看它才去要；`__rbiDebug()` 里多 `warmKept`、`warmOff`、`warmFail`、`warming`、`refreshed`（悄悄换成重新取的那一份几次）、`skel`（长度）。
 
+## 没走过的页
+
+清单里有、这个角色却没走过的页（他的页面上哪都没有链接通到它），直接输地址打开是 404。缺省就是这样。开着直达兜底（`RBI_REACH=1`）时放他进来按人收一次：
+
+- **用的是他自己的凭证**：源站给不给他这一页，是源站的事。收成了，这一页就是他走过的页（和样子一起存盘，重启不丢），以后照常。不拿别的角色的样子、别人的文档填给他。
+- **只是“打开一页”**：整页打开、应用内换页不带操作的才算；预取、点按、交回操作不走兜底。
+- **清单外的照旧 404**：兜底不是绕过清单的路。
+- **收不成的**（源站把这一页带到别处、超时、出错）：同一条路径试过一次之后 `RBI_REACH_WAIT_MS`（缺省 30 秒）里不再试，这一页也不算他走过的；每个角色每分钟最多试 `RBI_REACH_MAX`（缺省 3）次。
+- 计数 `reachTry`（`/rbi/admin/state` 的 `shapes` 里）；日志里一行 `direct open of a page this role has not walked to`。
+
 ## 清单和样子
 
 - **清单**（`manifest.json`）：哪些页面可以给、哪些接口可以转、哪些资源可以给。还没有清单是侦察模式：每页都给，照着页面真正发出的请求学；`POST /rbi/admin/learn {"on":false}` 关掉之后，清单以外的不给、不转。
@@ -135,6 +145,8 @@ RBI_COLLECT_URL=ws://collector:18136/ws node edge/edge.js
 | `RBI_SHAPE_YIELD_MS` | `15000` | 后台收样子让了路之后过多久再试 |
 | `RBI_SHAPE_PARK_MS` | `1000` | 等样子的访客最多等多久；过了就照常为他收一页 |
 | `RBI_PREFETCH` | 关 | `1`：预取——访客可能要去某一页时先把这一页填好留着（见上面“预取”） |
+| `RBI_REACH` | 关 | `1`：直达兜底——清单里有、这个角色还没走过的页，直接输地址打开时按人收一次（见上面“没走过的页”） |
+| `RBI_REACH_WAIT_MS` / `RBI_REACH_MAX` | `30000` / `3` | 直达兜底：同一条路径试过一次之后多久里不再试；每个角色每分钟最多试几次 |
 | `RBI_SHELL_PATH` / `RBI_SHELL_CHECK_MS` | 登录页 / `60000` | 盯源站外壳的哪一页、多久看一次 |
 | `RBI_SCRUB_ORIGIN` | 开 | `0`：页面文字里出现的源站地址不换成圆点 |
 | `RBI_TEMPLATE_ACCOUNTS` | 无 | 模板账号（JSON） |

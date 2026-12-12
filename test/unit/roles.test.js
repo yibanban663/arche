@@ -26,7 +26,7 @@ function setup(plan, retryMs, tweak, timing) { // tweak = { real, fake }：改�
     SITE: { loginPath: '/login', homePath: '/projects' }, shape: shapePath, retryMs: retryMs === undefined ? 600000 : retryMs, tzMin: 480, log: (...a) => lines.push(a.join(' ')),
     star,
     scrub: (t) => t,
-    quietMs: timing && timing.quietMs, gateMs: timing && timing.gateMs, yieldMs: timing && timing.yieldMs, parkMs: timing && timing.parkMs,
+    quietMs: timing && timing.quietMs, gateMs: timing && timing.gateMs, yieldMs: timing && timing.yieldMs, parkMs: timing && timing.parkMs, reachWaitMs: timing && timing.reachWaitMs, reachWindowMs: timing && timing.reachWindowMs, reachMax: timing && timing.reachMax,
     collect: async (actor, full, actions, perturb, opts) => {
       calls.push({ perturb: !!perturb, settle: opts && opts.settle });
       if (timing && timing.hold) await timing.hold(calls.length, !!perturb, opts);
@@ -554,4 +554,33 @@ test('a visitor needs the engine while the background is collecting for the shap
   await wait(60);
   assert.equal(t.calls.length, 2, 'after the wait the shape is collected again: ' + JSON.stringify(t.calls));
   assert.equal(t.roles.state().ok, 1, 'and published');
+});
+
+test('a page in the manifest that this role has not walked to: with the fallback on he may try it once — not twice for the same path inside the wait, not more than three times a role in a minute; trying does not by itself make the page his', async () => {
+  const t = setup([], undefined, null, { reachWaitMs: 80, reachWindowMs: 200, reachMax: 3 });
+  assert.equal(t.roles.mayReach('admin', '/x'), true);
+  assert.equal(t.roles.mayReach('admin', '/x'), false, 'the same path again inside the wait: no');
+  assert.equal(t.roles.mayReach('admin', '/y'), true, 'another path: its own try');
+  assert.equal(t.roles.mayReach('admin', '/z'), true);
+  assert.equal(t.roles.mayReach('admin', '/w'), false, 'three a minute for this role: no more');
+  assert.equal(t.roles.mayReach('viewer', '/w'), true, 'another role has its own three');
+  assert.equal(t.roles.reachable('admin', '/x'), false, 'a try is not a walk: the page is not his until a page was collected for him');
+  await wait(130);
+  assert.equal(t.roles.mayReach('admin', '/x'), false, 'the wait for that path is over, but this role has used up its three inside the minute');
+  assert.equal(t.roles.mayReach('viewer', '/w'), true, 'a role that has tries left may try that path again once its wait is over');
+  await wait(150);
+  assert.equal(t.roles.mayReach('admin', '/x'), true, 'the minute is over: three more');
+  assert.equal(t.roles.mayReach('admin', '/w'), true);
+  assert.equal(t.roles.state().reachTry, 7, 'each try is counted');
+});
+
+test('a try that did not collect a page: the shape record that try left behind is withdrawn, so the page does not count as his; the try itself still counts for the wait', async () => {
+  const t = setup([{ fail: true }], undefined, null, { reachWaitMs: 80 });
+  assert.equal(t.roles.mayReach('admin', '/projects'), true);
+  await t.roles.page(ZS, '/projects', false, { perPerson: () => Promise.reject(Object.assign(new Error('collect failed'), { reason: 'collect' })), direct: async () => ({}), filled: (make) => make() }).catch(() => {}); // 这一次没收成：他没拿到页面
+  await tick();
+  assert.equal(t.roles.reachable('admin', '/projects'), true, 'the failed try left a record behind: a page this role tried is a page it knows');
+  t.roles.reachFailed('admin', '/projects'); // 边缘在这一次请求失败时说的（见 edge.js 的 pageFor）
+  assert.equal(t.roles.reachable('admin', '/projects'), false, 'withdrawn: he has not really been there');
+  assert.equal(t.roles.mayReach('admin', '/projects'), false, 'and the try still counts for the wait');
 });

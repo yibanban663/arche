@@ -18,7 +18,7 @@ const drawnEnough = (again, first) => shapeLib.weight(again.page && again.page.h
 module.exports = function createRoleShapes(deps) {
   const D = deps;
   const retryMs = Number(deps.retryMs) > 0 ? Number(deps.retryMs) : 600000;
-  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set() };
+  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reachTry: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set(), reach: new Map(), reachUse: new Map() }; // reach、reachUse：直达兜底试过的（见 mayReach）
   const key = (role, sp) => String(role || '') + '\u0000' + sp;
   const name = (k) => String(k).replace('\u0000', ' ');
   const roleOf = (actor) => String((actor && actor.user && actor.user.role) || '');
@@ -450,6 +450,28 @@ module.exports = function createRoleShapes(deps) {
     return !!(set && set.has(sp));
   }
 
+  // ---------- 没走过的页，直接输地址来 ----------
+  // 清单里有、这个角色却哪都没有链接通到它（他没走过）：照旧不给。开着直达兜底（RBI_REACH，见 edge.js 的 pageAllowed）才放他进来按人收一次——
+  // 用的是他自己的凭证，源站给不给是源站的事；收成了，这一页就是他走过的页（见 notePage），以后照常。
+  //   同一条路径试过一次、这一页还没因此变成他走得到的（多半没收成）：一段时间里不再试。每个角色每分钟最多试几次。
+  //   不让它变成绕过清单的路：清单外的照旧不给（调用处先看清单）；预取、点按不走这里
+  const REACH_WAIT = Number(deps.reachWaitMs) > 0 ? Number(deps.reachWaitMs) : 30000, REACH_WINDOW = Number(deps.reachWindowMs) > 0 ? Number(deps.reachWindowMs) : 60000, REACH_MAX = Number(deps.reachMax) > 0 ? Number(deps.reachMax) : 3;
+  function mayReach(role, sp) { // 这个角色这一回可以直接试这一页吗（试了记一笔）
+    const now = Date.now(), last = S.reach.get(key(role, sp));
+    if (last && now - last < REACH_WAIT) return false; // 刚试过，这一页还不是他走得到的：等一阵
+    const used = (S.reachUse.get(role) || []).filter((t) => now - t < REACH_WINDOW);
+    if (used.length >= REACH_MAX) return false; // 这个角色这一分钟里试得够多了
+    used.push(now);
+    S.reach.set(key(role, sp), now);
+    S.reachUse.set(role, used);
+    S.stats.reachTry++;
+    return true;
+  }
+  function reachFailed(role, sp) { // 直达兜底这一次没收成：这一页不能因此就算他走过的。样子那边的记录是这一次建的，撤掉；试过的那一笔留着（等一段再试）
+    const last = S.reach.get(key(role, sp)), st = S.shapes.get(key(role, sp));
+    if (last && st && st.fail && st.at >= last) S.shapes.delete(key(role, sp));
+  }
+
   // ---------- 配了模板账号的角色：有人来之前收一遍 ----------
   // 模板账号由边缘进程的环境变量提供，一对角色一组。边缘自己向源站换凭证，收完放手；凭证、账号都不进日志、清单、样子
   async function precollect() {
@@ -541,7 +563,7 @@ module.exports = function createRoleShapes(deps) {
   const start = () => { const p = precollect(); if (p && p.catch) p.catch((e) => D.log('precollect failed:', String((e && e.message) || e).slice(0, 120))); };
 
   return {
-    page, warm, noteAction, whereTo, reachable, precollect, begin, stopBackground,
+    page, warm, mayReach, reachFailed, noteAction, whereTo, reachable, precollect, begin, stopBackground,
     // 一份收下来的页面（不管抠不抠样子）：记下这个角色从它上面走得到哪些页。他看过的这一页本身也记下——重启以后也记得。
     // （清单里的页、这个角色却哪都没有链接通到它：原来只在这一次运行里记得，重启之后就成了 404）
     notePage: (actor, job) => { if (job && job.page && job.page.html) noteLinks(roleOf(actor), pageLinks(job.page.html, job.landed)); },
@@ -568,7 +590,7 @@ module.exports = function createRoleShapes(deps) {
     // 存下来的这一份：v 是文件的版本。2：样子里的样式带着样式表正文（1：那时边缘不会去源站取，样式是空的）
     dump: () => ({ v: 2, shell: S.shell, shapes: [...S.shapes].filter(([, v]) => v.ok).map(([k, v]) => [k, v.shape]), links: [...S.links].map(([k, v]) => [k, [...v]]), go: [...S.go].map(([k, v]) => [k, v.to, v.hs]) }),
     state: () => {
-      const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell };
+      const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, reachTry: S.stats.reachTry, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell };
       for (const [role, v] of S.links) out.links[role.slice(0, 40)] = v.size;
       for (const [k, v] of S.shapes) {
         if (v.ok) { out.ok++; out.pages.push({ role: v.shape.role.slice(0, 40), page: v.shape.pathShape, slots: v.shape.stats.slots, lists: v.shape.stats.lists, dropped: v.shape.stats.dropped, blanked: v.shape.stats.blanked || 0, tables: v.shape.stats.tables || 0, recipes: Object.keys(v.shape.recipes).length, ageMs: Date.now() - v.shape.at }); }
