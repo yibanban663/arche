@@ -151,12 +151,13 @@
       apply(o.j, actions, 'push');
     }).catch(function () { fail(); }).then(next);
   }
-  function go(p, nav) {
+  // back = 浏览器的前进、后退：告诉边缘这是回到刚离开的那一页（边缘手里有他离开时的那一份就原样给他）
+  function go(p, nav, back) {
     nav = nav || 'push';
-    if (busy) { queued = { p: p, nav: nav }; return; } // 手上这一次还没完：记下，完了就去（以前直接丢掉：点了没反应）
+    if (busy) { queued = { p: p, nav: nav, back: back }; return; } // 手上这一次还没完：记下，完了就去（以前直接丢掉：点了没反应）
     if (leaving) return;
     busy = true; show(true);
-    call('/rbi/page?path=' + encodeURIComponent(p)).then(function (o) {
+    call('/rbi/page?path=' + encodeURIComponent(p) + (back ? '&back=1' : '')).then(function (o) {
       if (expired(o.status)) return;
       if (queued) return; // 他又要去别处了：这一页换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
@@ -168,7 +169,7 @@
     busy = false;
     if (leaving) return;
     var q = queued;
-    if (q) { queued = null; go(q.p, q.nav); return; }
+    if (q) { queued = null; go(q.p, q.nav, q.back); return; }
     if (version === sent || HELD || !pending.length) show(false); else flush();
   }
   function setRoot(el, which, cls, attrs, style) {
@@ -432,10 +433,10 @@
 
   armClocks();
 
-  // 浏览器的前进、后退：地址变了就向边缘要那一页（地址栏不动）。手上还有事没完：记下，完了再去——地址栏已经在那儿了，页面得跟过去
+  // 浏览器的前进、后退：地址变了就向边缘要那一页（地址栏不动），带着 back=1。手上还有事没完：记下，完了再去——地址栏已经在那儿了，页面得跟过去
   window.addEventListener('popstate', function () {
     var now = location.pathname + location.search + location.hash;
     if (now.split('#')[0] === base.split('#')[0]) return;
-    go(now, 'replace');
+    go(now, 'replace', true);
   });
 })();

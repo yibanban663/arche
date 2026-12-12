@@ -1,22 +1,29 @@
 'use strict';
 // 收 DOM 的服务里一次收页的对话（service/channel.js）。引擎是替身，不开浏览器。
-// 放手（release）不排队：边缘叫停后台的一次收页（见 edge/lib/roles.js）要的是这一页马上关掉；排在开页、等页面静止的后面，就不是叫停了
+// 放手（release）不排队：边缘叫停后台的一次收页（见 edge/lib/roles.js）要的是这一页马上关掉；排在开页、等页面静止的后面，就不是叫停了。
+// 一个人留着的那一页（hello 里 again）：引擎交回他留着的页时，不再打开、不再等——第一张就是它冻起来之前拍的最近那一张；放手时带 keep 才留
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { CaptureChannel } = require('../../service/channel');
 
 const tick = () => new Promise((r) => setImmediate(r));
 const HELLO = { type: 'hello', path: '/a', collector: { sid: 's', job: 'j', storage: {} } };
+const SHOT = { path: '/a', title: 't', html: '<html></html>', css: '' };
 
-// 替身引擎：开出来的那一页每走一步记一笔（calls）、关一次记一笔（closed）。
-// gates：哪一步握着不放；shut：握着的那一步放了之后是不是像被关页打断那样出错
-function fake(gates, shut) {
+// 替身引擎：开出来的那一页每走一步记一笔（calls）、关一次记一笔（closed）、留一次记一笔（kept）。拍过的那几张记在 shots 里
+// gates：哪一步握着不放；shut：握着的那一步放了之后是不是像被关页打断那样出错；reuse：这一次该接着用哪一页留着的那一页（没有就不给）
+function fake(gates, shut, reuse) {
   const engine = { pages: [] };
   engine.open = async (job) => {
-    const s = { job, closed: 0, calls: [], gates: Object.assign({ open: null, goto: null, settle: null }, gates || {}), shut: shut || (() => false) };
+    if (reuse) { const old = reuse(job); if (old) { old.reused = true; old.calls.push('reused:' + job.path + ':' + String(job.again) + ':' + job.key); return old; } }
+    const s = { job, closed: 0, calls: [], shots: [], where: null, reused: false, kept: false, still: false, gates: Object.assign({ open: null, goto: null, settle: null }, gates || {}), shut: shut || (() => false) };
     for (const step of ['goto', 'settle']) s[step] = async function () { this.calls.push(step); if (this.gates[step]) { await this.gates[step]; if (this.shut()) throw new Error('Target closed'); } if (step === 'settle') return 'quiet'; };
-    s.firstSnapshot = s.snapshot = async () => ({ path: '/a', title: 't', html: '<html></html>', css: '' });
-    s.unchangedSinceShot = async () => false;
+    s.snapshot = async function () { this.calls.push('snapshot'); this.shots.push(SHOT); return SHOT; };
+    s.firstSnapshot = async function () { this.calls.push('first'); this.shots.push(SHOT); return SHOT; };
+    s.lastSnapshot = function () { this.calls.push('last'); return this.shots.length ? this.shots[this.shots.length - 1] : null; };
+    s.unchangedSinceShot = async function () { return this.still; }; // still：拍了上一张之后页面没动过
+    s.at = function (path) { return this.where === path; };
+    s.keep = async function () { this.kept = true; return true; };
     s.act = async () => true;
     s.close = async function () { this.closed++; };
     if (s.gates.open) await s.gates.open;
@@ -89,4 +96,72 @@ test('other messages still take their turn: a collect sent while the page is set
   letGo();
   await ch.busy;
   assert.deepEqual(got, ['dom-snapshot', 'sync-ready', 'dom-snapshot', 'collect-done:1']);
+});
+
+test('release with keep: the page is kept for that person instead of being closed; a release without keep closes it', async () => {
+  const engine = fake();
+  const ch = new CaptureChannel(engine, async () => null);
+  ch.message(HELLO);
+  await tick(); await tick();
+  await ch.message({ type: 'release', keep: true });
+  assert.deepEqual([engine.pages[0].closed, engine.pages[0].kept], [0, true], 'kept, not closed');
+  const other = new CaptureChannel(engine, async () => null);
+  other.message(HELLO);
+  await tick(); await tick();
+  await other.message({ type: 'release' });
+  assert.deepEqual([engine.pages[1].closed, engine.pages[1].kept], [1, false], 'not asked to keep: closed');
+});
+
+test('the page a person kept is used for his next capture: on the same path nothing is opened again and nothing is waited for — the first picture is the last one taken on it (none taken yet: one is taken now); on another path it is opened there', async () => {
+  let page = null;
+  const engine = fake(undefined, undefined, (job) => (job.again ? page : null)); // 引擎：他留着的那一页
+  const ch = new CaptureChannel(engine, async () => null);
+  ch.message(HELLO);
+  await tick(); await tick();
+  page = engine.pages[0];
+  assert.deepEqual([page.job.key, page.job.again], ['s', null], 'the first capture only says whose page it is');
+  assert.deepEqual(page.calls, ['goto', 'settle', 'first'], 'opened, settled, one picture taken');
+  const before = page.calls.length;
+  page.where = '/a'; // 留着的那一页正停在这条路径上
+  ch.message(Object.assign({}, HELLO, { collector: { sid: 's', job: 'k', storage: {}, again: true } }));
+  await tick(); await tick();
+  assert.deepEqual(page.calls.slice(before), ['reused:/a:true:s', 'last'], 'not opened again, not waited for: the first picture is the one taken before it was frozen');
+  page.shots.length = 0; // 宿主留了一页可从没拍过的
+  const mid = page.calls.length;
+  ch.message(Object.assign({}, HELLO, { collector: { sid: 's', job: 'l', storage: {}, again: true } }));
+  await tick(); await tick();
+  assert.deepEqual(page.calls.slice(mid), ['reused:/a:true:s', 'last', 'first'], 'nothing to give: one is taken now, still without opening or waiting');
+  const last = page.calls.length;
+  ch.message(Object.assign({}, HELLO, { path: '/b', collector: { sid: 's', job: 'm', storage: {}, again: true } }));
+  await tick(); await tick();
+  assert.deepEqual(page.calls.slice(last), ['reused:/b:true:s', 'goto', 'settle', 'first'], 'on another path: opened there');
+  ch.message(Object.assign({}, HELLO, { collector: { sid: 's', job: 'n', storage: {} } }));
+  await tick(); await tick();
+  assert.equal(engine.pages.length, 2, 'no again: a new page');
+  assert.deepEqual([engine.pages[1].job.key, engine.pages[1].job.again], ['s', null]);
+});
+
+test('kept: the host is told when the picture is of the page kept for him and nothing was opened again; collector.fresh has it opened on that path again first, from the top, and then it is not his kept page any more', async () => {
+  let page = null;
+  const engine = fake(undefined, undefined, (job) => (job.again ? page : null)); // 引擎：他留着的那一页
+  const ch = new CaptureChannel(engine, async () => null);
+  const got = [];
+  ch.onmessage = (m) => got.push([m.type, m.kept]);
+  ch.message(HELLO);
+  await tick(); await tick();
+  page = engine.pages[0];
+  assert.deepEqual(got, [['dom-snapshot', undefined], ['sync-ready', undefined]], 'the first capture is nobody’s kept page');
+  page.where = '/a'; // 留着的那一页正停在这条路径上
+  got.length = 0;
+  const before = page.calls.length;
+  ch.message(Object.assign({}, HELLO, { collector: { sid: 's', job: 'k', storage: {}, again: true } }));
+  await tick(); await tick();
+  assert.deepEqual(page.calls.slice(before), ['reused:/a:true:s', 'last'], 'nothing opened again, nothing waited for');
+  assert.deepEqual(got, [['dom-snapshot', true], ['sync-ready', true]], 'said on both: this is his kept page as it is, so what was done on it before still counts');
+  got.length = 0;
+  const mid = page.calls.length;
+  ch.message(Object.assign({}, HELLO, { collector: { sid: 's', job: 'l', storage: {}, again: true, fresh: true } }));
+  await tick(); await tick();
+  assert.deepEqual(page.calls.slice(mid), ['reused:/a:true:s', 'goto', 'settle', 'first'], 'fresh: opened again on this path, from the top');
+  assert.deepEqual(got, [['dom-snapshot', undefined], ['sync-ready', undefined]], 'and not said to be the kept page: what was done on it before does not count');
 });

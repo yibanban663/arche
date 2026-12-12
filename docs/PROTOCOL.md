@@ -6,7 +6,7 @@
 
 - `GET /ws`，请求头 `authorization: Bearer <共享密钥>`。路径不对、密钥不对的连接直接断开，不开任何页。
 - 消息都是 JSON 文本，一条上限 2 MiB。
-- 一条连接就是一次收页：`hello` → 第一张 → 操作 → 再拍 → 放手。连接断了，这一页就关了。
+- 一条连接就是一次收页：`hello` → 第一张 → 操作 → 再拍 → 放手。连接断了，这一页就关了。放手时边缘说留的（`release { keep: true }`），这一页冻着留给同一个人的下一次收页（见下面 `again`）。
 
 ## 一次收页
 
@@ -15,8 +15,8 @@ sequenceDiagram
   participant E as 边缘
   participant C as 收 DOM 的服务
   participant O as 源站
-  E->>C: hello { path, storage, collector: { sid, job } }
-  C->>O: 打开这一页（页面脚本开始跑）
+  E->>C: hello { path, storage, collector: { sid, job, again?, fresh? } }
+  C->>O: 打开这一页（这个人留着的那一页正停在要的路径上、也没要求从头做，就不打开，解冻，第一张用最近那一张）
   O-->>C: 数据请求
   C->>E: POST /rbi/data { job, call }
   E->>O: 拿这个人的真凭证去取
@@ -24,23 +24,23 @@ sequenceDiagram
   E-->>C: { status, headers, body }
   C-->>O: 喂回页面
   C-->>E: dom-snapshot（页面静止之后）
-  C-->>E: sync-ready
+  C-->>E: sync-ready { kept? }
   E->>C: dom / key（访客的操作）
   E->>C: collect { id, wait }
   C-->>E: dom-snapshot
   C-->>E: collect-done { id, ok, settled, path }
-  E->>C: release
+  E->>C: release { keep? }
 ```
 
 ## 边缘 → 服务
 
 | type | 字段 | 用途 |
 |---|---|---|
-| `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED` |
+| `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage, again?, fresh? }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED`。`collector.again: true`：接着用这个会话号留着的那一页。它正停在 `path` 上：不打开、不等、不拍，解冻之后第一张就是它冻起来之前拍的最近那一张（回话里带 `kept`）；停在别处，先把它打开到 `path`。`collector.fresh`：接着用的时候也先把它打开到 `path`，从头做起——宿主要在新打开的这一页上对骨架，或者要把一串操作从头重放 |
 | `dom` | `kind, path?, id?, value?` | 一次操作：`click`、`input`、`change`。有结构位置就用位置，没有就用编号 |
 | `key` | `key, text?, action?` | 一次按键；`action: 'up'` 是抬起 |
 | `collect` | `id, wait` | 等页面静止（至少 `wait` 毫秒）再拍一张。`id: 0` 是边缘核对骨架的那一次：第一张拍了之后页面没再动过（元素的次序没变、中间没有做过操作、没有数据请求在途或者刚回来）就不再等、不再拍，只回 `collect-done`，边缘拿第一张核对 |
-| `release` | 无 | 放手：这一页关掉 |
+| `release` | `keep?` | 放手：这一页关掉。`keep: true`：这一页冻着留给这个会话号（服务得开着 `RBI_KEEP_PAGE_MS`）；到时间就关，新来的收页不够用时也先关它，留不成照样关。只给访客自己的页说留 |
 
 同一条连接上的消息按来的先后处理：操作先于后面那一次拍。
 
@@ -48,8 +48,8 @@ sequenceDiagram
 
 | type | 字段 | 用途 |
 |---|---|---|
-| `dom-snapshot` | `path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType` | 一份没有源站脚本的文档。每一次收页的每一张都带样式（这里不留会话状态） |
-| `sync-ready` | 无 | 第一张已经发了 |
+| `dom-snapshot` | `path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, kept?` | 一份没有源站脚本的文档。每一次收页的每一张都带样式（这里不留会话状态）。`kept: true` 只出现在接着用他留着的那一页、而且没有重新打开的时候：这一张就是上一次的那一张，这一页上之前替他做过的操作都还在 |
+| `sync-ready` | `kept?` | 第一张已经发了。`kept` 同上 |
 | `collect-done` | `id, ok, settled, path` | `collect` 做完了。`settled` 是 `quiet`（页面静止了）或 `timeout`（等满了） |
 | `error` | `code, terminal?` | `COLLECTOR_DENIED`（没给够东西，带 `terminal`）、`LIMIT`（同时在收的页到了上限）、`NAVIGATION_BLOCKED`（要的地址或源站跳去的地方不在许可的源里）、`TIMEOUT`（哪一步没在时限内完成）、`SNAPSHOT`（拍不出文档）、`CLOSED`（引擎已经关了）、`CAPTURE_FAILED`（别的错）。出错之后这一页就关了 |
 
@@ -58,7 +58,7 @@ sequenceDiagram
 1. 收到第一张 `dom-snapshot`：没有操作要转、也不要求多等，这一张就是结果，放手。
 2. 否则等到 `sync-ready`：访客手上是填好的页面时先 `collect { id: 0, wait: 200 }`，拿他真实的页面对一对骨架（页面没动过就是第一张，动过才再拍一张）；对得上再转操作，对不上把真实页面给他、操作丢掉。
 3. 转操作（`dom`、`key`），然后 `collect { id: 1, wait: 300 }`；`collect-done` 之后拿最近一张。
-4. `release`。
+4. `release`（访客自己的页收成了带 `keep: true`）。
 
 ## 页面里的数据请求
 

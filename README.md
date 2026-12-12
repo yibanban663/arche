@@ -64,7 +64,7 @@ Both paths keep origin scripts off the visitor. They differ in what the visitor 
 
 ## This repository
 
-The engine is a library. The edge calls it only when a new page must be captured. Importing the package does not listen or start a browser. A host creates an engine instance and closes it. That instance is the engine behind the edge, not a browser kept for each visitor.
+The engine is a library. The edge calls it only when a new page must be captured. Importing the package does not listen or start a browser. A host creates an engine instance and closes it. That instance is the engine behind the edge, not a browser kept for each visitor. A host may let a page it has just captured stay for a few seconds, frozen, for that same person's next capture (`keepAliveMs`, see [API.md](docs/API.md)); that has a time limit and a count limit, and never holds up a new capture.
 
 ```
 lib/       the engine: createEngine(options) opens one page and returns a document without origin scripts   docs/API.md

@@ -16,6 +16,8 @@ test('engine options have one required field and safe defaults', () => {
   assert.equal(c.stepTimeoutMs, 20000);
   assert.equal(c.snapshotTimeoutMs, 10000);
   assert.equal(c.bodyMaxChars, 1024 * 1024);
+  assert.equal(c.keepAliveMs, 0); // nothing is kept unless the host asks for it
+  assert.equal(c.keepAliveMax, 8);
   assert.equal(c.chromiumSandbox, true);
   assert.deepEqual(c.viewport, { width: 1400, height: 900 });
   assert.equal(c.page.noPaint, 'opacity');
@@ -34,6 +36,7 @@ test('invalid options fail before anything is created', () => {
     { originUrl: '' }, { originUrl: 'file:///tmp/a' }, { originUrl: 'http://user:password@localhost/' }, { originUrl: 'not a url' },
     { ...o, maxConcurrent: 0 }, { ...o, maxConcurrent: 1.5 }, { ...o, maxConcurrent: 257 }, { ...o, quietMs: -1 }, { ...o, maxWaitMs: 50 },
     { ...o, bridgeTimeoutMs: 100 }, { ...o, stepTimeoutMs: 500 }, { ...o, snapshotTimeoutMs: 10 }, { ...o, bodyMaxChars: 10 },
+    { ...o, keepAliveMs: -1 }, { ...o, keepAliveMs: 1.5 }, { ...o, keepAliveMs: 3600001 }, { ...o, keepAliveMax: -1 }, { ...o, keepAliveMax: 257 }, { ...o, keepAliveMax: 2.5 },
     { ...o, chromiumSandbox: 'no' }, { ...o, requestOrigins: 'https://a.example' }, { ...o, requestOrigins: [42] }, { ...o, requestOrigins: ['ftp://a.example'] }, { ...o, requestOrigins: ['https://u:p@a.example'] },
     { ...o, viewport: 1400 }, { ...o, viewport: [] }, { ...o, viewport: { width: 100 } }, { ...o, viewport: { width: 3000, height: 900 } },
     { ...o, launchOptions: [] }, { ...o, logger: 5 }]) {

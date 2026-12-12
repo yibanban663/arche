@@ -84,6 +84,9 @@ const MAX_SESSIONS = int('RBI_MAX_SESSIONS', 2000);
 const UPSTREAM_TIMEOUT_MS = int('RBI_UPSTREAM_TIMEOUT_MS', 15000);
 const PAGE_TTL_MS = int('RBI_PAGE_TTL_MS', 5000); // 收下的页面给多长时间
 const PAGE_CACHE_MAX = int('RBI_PAGE_CACHE_MAX', 200);
+// 引擎开在本进程里时（RBI_ENGINE=local）：一个人收完的那一页冻着最多留多久、同时最多留几页（与收 DOM 的服务那边的 RBI_KEEP_PAGE_MS / RBI_KEEP_PAGE_MAX 同义）
+const whole = (name, fallback) => { const v = Number(process.env[name]); return Number.isInteger(v) && v >= 0 ? v : fallback; };
+const KEEP_MS = whole('RBI_KEEP_PAGE_MS', 20000), KEEP_MAX = whole('RBI_KEEP_PAGE_MAX', 8);
 const TEST_SESSIONS = process.env.RBI_TEST_SESSIONS === '1'; // 只在试运行（只绑回环）时有：压测用的会话接口
 const SHAPES = process.env.RBI_SHAPES !== '0'; // 登录后按角色留样子（缺省开）
 const SHAPE_RETRY_MS = int('RBI_SHAPE_RETRY_MS', 600000); // 抠不干净的页面过多久再试
@@ -97,7 +100,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, cacheHit: 0, cacheWait: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -201,7 +204,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) } });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -236,13 +239,16 @@ function collect(job) {
       finished = true;
       if (timer) clearTimeout(timer);
       jobs.delete(id);
-      try { chan.send({ type: 'release' }); } catch (e) {} // 放手：这一页关掉
+      const keep = !err && !!job.keep; // 他的页收成了就留一小会儿（见 collectPage）
+      try { chan.send({ type: 'release', keep }); } catch (e) {} // 放手：这一页关掉，或者留给他
+      if (keep) job.keptAsked = true;
       setTimeout(() => { try { chan.kill(); } catch (e) {} }, 150);
       if (err) reject(err); else resolve(Object.assign({}, last, extra || {}));
     };
     job.abort = () => finish(new Fail(503, 'stopped')); // 调用方要它停：按出错收尾，页马上放开
     const sendActions = () => {
-      for (const a of job.actions) {
+      const from = job.stayed ? job.skip || 0 : 0; // 接着他留着的那一页做：前面已经替他做过的不再做一遍（那一页已经不在了的话，那边会重新打开，从头做）
+      for (const a of job.actions.slice(from)) {
         if (a.kind === 'key') { chan.send({ type: 'key', key: a.key, text: a.text }); chan.send({ type: 'key', key: a.key, action: 'up' }); }
         else chan.send({ type: 'dom', kind: a.kind, path: a.path, id: a.path ? undefined : a.id, value: a.value, html: a.html }); // 有结构位置就用位置，引擎照它找元素
       }
@@ -257,12 +263,14 @@ function collect(job) {
         return;
       }
       if (m.type === 'dom-snapshot') {
+        if (m.kept === true) job.stayed = true; // 这一张就是他留着的那一页，没有重新打开过
         if (m.css) css = m.css; // 样式没变时引擎不重发，留最近一份
         last = { path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType };
         if (!job.actions.length && !job.settle) finish(null); // 没有操作要转：等页面静止后的第一张就是结果（要求多等一会儿的见下面 collect）
         return;
       }
       if (m.type === 'sync-ready') {
+        if (m.kept === true) job.stayed = true;
         if (!checked) { chan.send({ type: 'collect', id: 0, wait: 200 }); return; } // 访客手上是填好的页面：先拿他真实的页面对一对骨架再重放（页面没动过，那边不再拍，就是第一张）
         if (job.actions.length) sendActions();
         else if (job.settle) chan.send({ type: 'collect', id: 1, wait: job.settle }); // 为抠样子重收的那一对：要求引擎多等一会儿页面静止
@@ -281,7 +289,7 @@ function collect(job) {
     };
     chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage);
     timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
-    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage } });
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null } });
   });
 }
 
@@ -476,16 +484,62 @@ async function toPage(r, full) {
   try { return tidy(await withSheets(r), { path: r.path || full, held: SITE.held.includes(landed) }); }
   catch (e) { throw notClean(e); }
 }
+// 他留着的那一页，边缘这边记一笔（见下 collectPage）。那一页真正还在不在，以收 DOM 的服务回话里的 kept 为准
+//   path     它停在哪儿
+//   applied  在这条路径新打开之后已经替他做过的操作。固定脚本交来的操作是从这一页新打开算起的一串（见 public/rbi.js 的 pending），这一串的开头就是它们
+//   page     上一次发给他的那一份：应用内回到刚离开的那一页时原样再给他（见 leftPage）
+const keptPage = (session) => (session.kept && Date.now() - session.kept.at <= KEEP_MS ? session.kept : null);
+const startsWith = (done, list) => done.length <= list.length && done.every((a, i) => JSON.stringify(a) === JSON.stringify(list[i]));
+// 留着的几份文档有上限（和同时留着的页同一个数）：多了先丢放得最久的那一份
+const keptDocs = [];
+function noteKeptDoc(rec) {
+  for (let i = keptDocs.length - 1; i >= 0; i--) if (keptDocs[i].rec === rec) keptDocs.splice(i, 1);
+  keptDocs.push({ rec, at: Date.now() });
+  while (keptDocs.length > KEEP_MAX) { const old = keptDocs.shift().rec; old.page = null; old.holder = null; }
+}
+// 浏览器的前进、后退回到刚离开的那一页（固定脚本发 GET /rbi/page?…&back=1），正好是他留着的那一页停着的那条路径：上一次发给他的那一份还在，
+//   原样再给他，不找引擎。和浏览器自己的后退一样：回到刚离开的那一页，看到的就是离开时的样子。
+//   点链接再去不算：那是重新打开，照旧拿新页。只在他没在这一页上做过操作时这样给：做过的，固定脚本手里那一串操作是照“这一页新打开的样子”算的，
+//   对不上，照旧走平常的路
+function leftPage(session, wanted) {
+  const p = safePath(wanted);
+  const left = session && p ? keptPage(session) : null;
+  if (!left || !left.page || left.applied.length || left.path !== p.split('#')[0] || !pageAllowed(session, left.path.split('?')[0])) return null;
+  stats.leftHit++;
+  if (!left.holder) left.holder = { gz: null };
+  return { text: Buffer.from(JSON.stringify(left.page)), holder: left.holder };
+}
 // 按人收页（现在的做法）。rec.job 交回这一次的任务；pre = 访客手上那份填好的页面的骨架（有点击要重放时先对一对）
+// 他自己的页（登录了的访客，不是为抠样子收的）收成了就留一小会儿：冻着，他的下一次操作接着用，不用重新打开、不用等它静止。
+//   只留给他自己（按会话号），到时间就关，人多了先关；见 ../lib/engine.js 的 keep
+// 带着操作的请求，只有“他手上就是这一页（不是填好的页）、要的还是这一页停着的路径、这一页做过的正好是这一串的开头”才接着用、只做剩下的：
+//   别的情况都先把那一页重新打开到这条路径，这一串从头做一遍。他手上是填好的页时更要重新打开——骨架要拿新打开的真实页面对
 async function collectPage(session, full, anonymous, held, list, rec, pre) {
   const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || anonymous, page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
+  const mine = session ? keptPage(session) : null; // 他留着的那一页
+  if (session) {
+    job.keep = true;
+    if (list.length && mine) { // 带着操作的要在他真实的那一页上重放：有留着的那一页就接着用它的上下文
+      job.again = true;
+      job.inPlace = !pre && mine.path === full && startsWith(mine.applied, list);
+      job.fresh = !job.inPlace;
+      job.skip = job.inPlace ? mine.applied.length : 0;
+    }
+  }
   if (session && roles) job.record = new Map(); // 转发过的答复留给抠样子用（第一个来的人的那一页就是其中一份；只留在内存里）
   if (pre && list.length) job.precheck = pre;
   if (rec) rec.job = job;
-  const r = await render(job);
+  let r, kept = null;
+  try { r = await render(job); }
+  catch (e) { if (session) session.kept = job.keptAsked ? { path: null, applied: [], at: Date.now() } : null; throw e; } // 留下了却没能发给他：那一页做到哪儿说不准，记成不知道，下一次从头做
+  if (session) { // 这一下之后他就是留着这一页的人：记下它停在哪儿、替他做过什么
+    const landed = String(r.path || full).split('#')[0];
+    kept = session.kept = { path: landed, applied: landed !== full || r.drop ? [] : list.map((a) => JSON.parse(JSON.stringify(a))), at: Date.now() };
+  }
   if (session && session.skel) session.skel.delete(full); // 他现在看的是真实页面
   const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {});
   job.page = page;
+  if (kept) { kept.page = page; noteKeptDoc(kept); } // 留着他回到刚离开的这一页时用（见 leftPage）
   if (job.record && roles) { try { roles.notePage(session, job); if (list.length && !job.wrote && !perPersonOnly(shape(String(job.landed || '').split(/[?#]/)[0]))) roles.noteAction(session, job); } catch (e) { log('note for shapes failed:', String(e && e.message || e).slice(0, 120)); } } // 给样子用的收尾出错，不挡访客。操作之后落地的那一页：没带写操作才另找时间重走一遍来抠
   return page;
 }
@@ -958,7 +1012,7 @@ const server = http.createServer(async (req, res) => {
       return sendBuffer(res, req, 200, Buffer.from(sc.text), jsHeaders, once(sc));
     }
     if ((req.method === 'POST' && (p === '/rbi/act' || p === '/rbi/page')) || (req.method === 'GET' && p === '/rbi/page')) {
-      const b = req.method === 'POST' ? await readJson(req, 1024 * 1024) : { path: u.searchParams.get('path') || '/' };
+      const b = req.method === 'POST' ? await readJson(req, 1024 * 1024) : { path: u.searchParams.get('path') || '/', back: u.searchParams.get('back') === '1' }; // GET 是固定脚本要一页（应用内换页）；back=1 是浏览器的前进、后退
       if (tooFast('act', String((sessionOf(req) || {}).sid || req.socket.remoteAddress), 240, 60000)) return sendJson(res, 429, { ok: false, msg: 'too many requests' });
       const session = sessionOf(req);
       const want = p === '/rbi/page' ? String(b.path || '/') : String(b.base || SITE.loginPath); // 没登录的人只有登录页
@@ -968,6 +1022,7 @@ const server = http.createServer(async (req, res) => {
       // 他手上是边缘填好的页面时，点之前先对骨架：记下的骨架随请求交给收页任务
       const pre = p === '/rbi/act' && session && session.skel ? (session.skel.get(want) || null) : null;
       scriptNow(); // 给他的是拼好的文档：脚本文件换了的话，先作废拼好的旧文档
+      if (b.back === true) { const left = leftPage(session, want); if (left) return sendBuffer(res, req, 200, left.text, JSON_HEADERS, once(left.holder)); } // 浏览器的前进、后退回到他留着的那一页：上一次那一份原样再给他，不找引擎
       const got = await pageFor(session, want, actions, pre);
       if (session && got && got.r) {
         if (p === '/rbi/act' && got.r.filled && got.r.path && got.r.path !== want) { if (session.skel) session.skel.delete(want); noteDoc(session, got.r.path, got.r); } // 只是去另一页的操作：他现在看的是落地那一页（填好的），骨架记在它名下；出发那一页的记号作废（他已经不在那一页上了）

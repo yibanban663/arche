@@ -19,6 +19,10 @@ export interface EngineOptions {
   snapshotTimeoutMs?: number;
   /** Largest request body handed to the host, in characters. Larger ones are not forwarded. Default 1 MiB. */
   bodyMaxChars?: number;
+  /** How long a page may be kept after its capture, frozen, for the next capture with the same `key` (see `again`). 0 keeps nothing (default). A kept page never blocks a new capture: at the limit it is closed first. */
+  keepAliveMs?: number;
+  /** Pages kept at the same time, at most. The one kept longest is closed first. Default 8. */
+  keepAliveMax?: number;
   /** Keep Chromium's sandbox (default true). Disable only where user namespaces are unavailable; a compromised renderer then runs with the host's privileges. */
   chromiumSandbox?: boolean;
   /** Default 1400 x 900. */
@@ -70,6 +74,10 @@ export interface CaptureJob {
   langs?: string;
   /** Time zone id, for example Asia/Shanghai. */
   tz?: string;
+  /** With `keepAliveMs` on: whose page this is. `session.keep()` keeps the page for the next capture that gives the same key and `again`. Never give two people the same key. */
+  key?: string;
+  /** Use the page kept for `key`. `true`: wherever it is; when it is not on the wanted path yet, the host opens that path on it first (`at()`). */
+  again?: true;
 }
 
 /** A document without origin scripts. Same-origin stylesheets appear as one @import each; the host fetches their text itself. */
@@ -91,7 +99,7 @@ export interface CapturedDocument {
   dropped?: true;
 }
 
-/** One page being captured. Nothing is kept once it is closed. */
+/** One page being captured. Nothing is kept once it is closed; `keep()` holds on to it for a moment, frozen. */
 export interface CaptureSession {
   /** Opens the page. Resolves with the path it landed on; rejects with code NAVIGATION_BLOCKED when the page (or a redirect) leaves the allowed origins. */
   goto(): Promise<string>;
@@ -99,10 +107,20 @@ export interface CaptureSession {
   settle(quiet?: number): Promise<'quiet' | 'timeout'>;
   /** Takes the document as it is now. */
   snapshot(): Promise<CapturedDocument>;
+  /** The last document `snapshot()` returned on this page, or null when there was none. A kept page is frozen right after its last snapshot, so this is what it looks like. */
+  lastSnapshot(): CapturedDocument | null;
   /** One action: { type: 'dom', kind: 'click' | 'input' | 'change', path?, id?, value? } finds the element by structural path or id; { type: 'key', key, text?, action?: 'down' | 'up' } presses a key. Resolves with whether the element was found. */
   act(action: object): Promise<boolean>;
   /** goto, settle, first snapshot, precheck, actions, settle, snapshot. */
   run(): Promise<CapturedDocument>;
+  /** Keeps this page, frozen, for the next capture with the same `key` (needs `keepAliveMs`). It is closed when that time is up. Resolves false when the page was closed instead of kept. */
+  keep(): Promise<boolean>;
+  /** True when the page did not move since the last snapshot: same element order, no action since, no data call in flight or just finished. */
+  unchangedSinceShot(): Promise<boolean>;
+  /** True when this page is on `path` (same path and query; the hash does not count). */
+  at(path: string): boolean;
+  /** True when this session is a kept page taken over by this capture. */
+  readonly reused: boolean;
   /** Idempotent. Closes the page with its browser context. */
   close(): Promise<void>;
 }
@@ -116,11 +134,17 @@ export interface EngineStats {
   peak: number;
   ms: number;
   launches: number;
+  /** Captures that took over a kept page. */
+  reused: number;
+  /** Kept pages closed without being used again: their time was up, they made room, or they were gone. */
+  keptClosed: number;
   browser: boolean;
+  /** Pages kept right now. They count as active. */
+  kept: number;
 }
 
 export interface Engine {
-  /** Opens one page. The caller must close the session. Rejects with code LIMIT while `maxConcurrent` pages are open. */
+  /** Opens one page. The caller must close the session. Rejects with code LIMIT while `maxConcurrent` pages are open; pages kept for later make room first. */
   open(job: CaptureJob): Promise<CaptureSession>;
   capture(job: CaptureJob): Promise<CapturedDocument>;
   /** Idempotent; closes the pages being captured and the browser. */
