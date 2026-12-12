@@ -26,7 +26,7 @@ function setup(plan, retryMs, tweak, timing) { // tweak = { real, fake }：改�
     SITE: { loginPath: '/login', homePath: '/projects' }, shape: shapePath, retryMs: retryMs === undefined ? 600000 : retryMs, tzMin: 480, log: (...a) => lines.push(a.join(' ')),
     star,
     scrub: (t) => t,
-    quietMs: timing && timing.quietMs, gateMs: timing && timing.gateMs, yieldMs: timing && timing.yieldMs,
+    quietMs: timing && timing.quietMs, gateMs: timing && timing.gateMs, yieldMs: timing && timing.yieldMs, parkMs: timing && timing.parkMs,
     collect: async (actor, full, actions, perturb, opts) => {
       calls.push({ perturb: !!perturb, settle: opts && opts.settle });
       if (timing && timing.hold) await timing.hold(calls.length, !!perturb, opts);
@@ -491,6 +491,47 @@ test('somebody waiting for the collection of that page does not wait for the qui
   const got = await waiting;
   second.end();
   assert.ok(got.filled, 'he is served from the shape he waited for');
+});
+
+test('the first visitor was given his page from the short cache (nothing was collected for him again): there is no new record to take a shape from — that is not a rejection, and the next visitor whose page is collected brings the collection for the shape', async () => {
+  const t = setup([{ drawn: true }, { drawn: true }]);
+  await t.roles.page(ZS, '/projects', false, { perPerson: () => Promise.resolve({ perPerson: true }), direct: async () => ({ perPerson: true }), filled: (make) => make() }); // 短缓存里的那一份：没有重新收，没有记录
+  await tick();
+  let st = t.roles.state();
+  assert.equal(st.rejected, 0, 'not a rejection' + t.lines.join('\n'));
+  assert.deepEqual(st.pages, [], 'nothing is recorded for this page: it is as if nobody had come yet — ' + JSON.stringify(st.pages));
+  await t.open(WW); // 下一个人：他的页是重新收的，顺手收样子
+  await tick();
+  assert.equal(t.calls.length, 1, 'the collection for the shape');
+  assert.equal(t.roles.state().ok, 1, 'and the shape is there for the ones after him');
+});
+
+test('a visitor waiting for the collection of that page does not wait for ever: past parkMs he gets a page collected for himself, and the background gives way to him', async () => {
+  let began;
+  const onItsWay = new Promise((r) => { began = r; });
+  const t = setup([{ drawn: false }, { drawn: true }, { drawn: true }], undefined, null, { quietMs: 20, gateMs: 5000, yieldMs: 150, parkMs: 80,
+    hold: (n, perturbed, opts) => (n === 1 && perturbed ? new Promise((resolve, reject) => { opts.stop.abort = () => reject(new Error('stopped for a visitor')); began(); }) : null) }); // 后台第一次收页握在手里：能叫停
+  await t.open(ZS);
+  const second = t.roles.begin(); // 第二个人来了：挂着等这一次
+  const waiting = t.open(WW, second);
+  await onItsWay;
+  await tick();
+  assert.equal(t.calls.length, 1, 'he waits a little: no collection of his own yet');
+  const got = await Promise.race([waiting, new Promise((r) => setTimeout(() => r(null), 600))]);
+  assert.ok(got, 'he was kept waiting for the whole collection');
+  assert.equal(got.perPerson, true, 'it took too long: a page was collected for him instead');
+  assert.equal(t.state.per, 2);
+  t.roles.stopBackground(); // 访客要用引擎了：边缘在收页之前叫停后台（见 edge.js 的 render）
+  await wait(120);
+  assert.deepEqual(t.roles.state().pages.map((x) => [x.page, x.failed]), [['/projects', 'yield']], 'the background gave way: not a rejection, it will be tried again');
+  // 他不陪后台等了、改为自己收页：从这一刻起他就是“在用引擎的访客”。别的页这时要收样子，照常等他空下来
+  const other = () => t.roles.page(ZS, '/other', false, { perPerson: (rec) => { if (rec) rec.job = { landed: '/other', page: REAL(ZS).page, record: REAL(ZS).record }; return Promise.resolve({ perPerson: true }); }, direct: async () => ({ perPerson: true }), filled: (make) => make() });
+  other();
+  await tick();
+  assert.equal(t.calls.length, 1, 'no collection for the shape of another page while his own collection is under way' + t.lines.join('\n'));
+  second.end();
+  await wait(300);
+  assert.ok(t.calls.length >= 2, 'once his request is over (and the quiet time), it is collected: ' + JSON.stringify(t.calls));
 });
 
 test('a visitor needs the engine while the background is collecting for the shape: that collection is stopped there and then (the page is let go at once). It counts as giving way, not as a rejection, and the next visitor after the wait brings it back', async () => {

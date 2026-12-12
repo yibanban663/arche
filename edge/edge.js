@@ -692,6 +692,7 @@ if (SHAPES) {
   roles = createRoleShapes({
     SITE, shape, retryMs: SHAPE_RETRY_MS, log, tzMin: PAGE_TZ_MIN,
     quietMs: int('RBI_SHAPE_QUIET_MS', 1500), gateMs: int('RBI_SHAPE_GATE_MS', 30000), yieldMs: int('RBI_SHAPE_YIELD_MS', 15000), // 后台收样子给访客让路的三个时长
+    parkMs: int('RBI_SHAPE_PARK_MS', 1000), // 等样子的访客最多等多久：过了就照常为他收页
     star: isStar,
     scrub: (t) => scrubText(t),
     collect: (actor, full, actions, perturb, opts) => collectRecorded(actor, full, actions, perturb, opts),

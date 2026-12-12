@@ -45,6 +45,9 @@ module.exports = function createRoleShapes(deps) {
   const QUIET = Number(deps.quietMs) > 0 ? Number(deps.quietMs) : 1500;
   const GATE_MAX = Number(deps.gateMs) > 0 ? Number(deps.gateMs) : 30000;
   const YIELD_WAIT = Number(deps.yieldMs) > 0 ? Number(deps.yieldMs) : 15000;
+  //   等样子  同角色同页的第一个人触发了收样子，后来的人挂着等这一次（他等的就是它）。但不一直等：抠样子要连着收几遍（一边没画完还要
+  //           再收一对），十来秒；等过 PARK 这么久还没收完，就照常为他收一页——访客真要用引擎，后台那一次当场让路（见 stopBackground）
+  const PARK_MAX = Number(deps.parkMs) > 0 ? Number(deps.parkMs) : 1000;
   const pause = (ms) => new Promise((r) => setTimeout(r, ms));
   const live = () => { for (const v of S.inflight) if (!v.parked) return true; return false; }; // 有访客的请求还没回，而且不是在等后台收页
   const waiting = () => { for (const v of S.inflight) if (v.parked) return true; return false; }; // 有访客挂着等某一次后台收页
@@ -79,6 +82,7 @@ module.exports = function createRoleShapes(deps) {
     S.liveAt = Date.now();
     return {
       park: () => { me.parked = true; if (!live()) S.liveAt = Math.max(me.before, S.lastEnd); },
+      unpark: () => { me.parked = false; S.liveAt = Date.now(); }, // 不等了、自己要用引擎：从这一刻起他是“在用”的访客，别的后台收页照常让着他
       end: () => { S.inflight.delete(me); S.lastEnd = S.liveAt = Date.now(); },
     };
   }
@@ -254,17 +258,26 @@ module.exports = function createRoleShapes(deps) {
         first.then(() => { if (rec.job && rec.job.page) addVariant(st.shape, { landed: rec.job.landed || full, record: rec.job.record ? [...rec.job.record.values()] : [] }); }, () => {});
         return first;
       }
-      if (st && st.pending) { if (visitor) visitor.park(); await st.pending.then(() => null, () => null); continue; } // 同角色同页正在收样子：等这一次，不各自再占名额。他等的就是这一次：不算访客在用
+      if (st && st.pending) { // 同角色同页正在收样子：等这一次，不各自再占一个收页名额。他等的就是这一次：不算访客在用
+        if (visitor) visitor.park();
+        const done = await Promise.race([st.pending.then(() => true, () => true), pause(PARK_MAX).then(() => false)]); // 最多等 PARK_MAX（见上）
+        if (!done && S.shapes.get(skey) === st) { if (visitor) visitor.unpark(); return d.perPerson(); } // 还没收完：不陪它了，照常为他收一页
+        continue;
+      }
       if (st && st.fail && Date.now() - st.fail.at < (st.fail.wait || retryMs)) return d.perPerson(); // 抠不干净、或者上一对没画完：退回按人收页，过一阵再试
       // 这个角色、这一页还没有样子：第一个来的人照常为他收一页；同时起一次收样子，别人等这一次
       const rec = {};
       const entry = { pending: null, at: Date.now() };
       const first = d.perPerson(rec);
       entry.pending = first.then(() => {
-        if (!rec.job || !rec.job.page) return null;
+        if (!rec.job || !rec.job.page) return null; // 他拿到的是短缓存里的那一份（边缘没有重新收）：没有新的记录可抠
         if (spOf(rec.job.landed || full) !== sp) { S.shapes.set(skey, { redirect: spOf(rec.job.landed), at: Date.now() }); return null; } // 样子只记它真正收下来的那一页
         return build(actor, skey, sp, { landed: rec.job.landed || full, page: rec.job.page, record: rec.job.record ? [...rec.job.record.values()] : [] });
-      }).then((sh) => { if (sh) ok(skey, sh); else if (!(S.shapes.get(skey) || {}).redirect) fail(skey, { reason: 'nothing' }); }, (e) => fail(skey, e));
+      }).then((sh) => {
+        if (sh) return ok(skey, sh);
+        if ((S.shapes.get(skey) || {}).redirect) return; // 源站把这一页带到了别处：记下的是它
+        if (S.shapes.get(skey) === entry) S.shapes.delete(skey); // 没有新的记录可抠：不算抠失败（不进那一段冷却）。这一页当作还没有人来过，下回有人重新收了这一页再抠
+      }, (e) => fail(skey, e));
       S.shapes.set(skey, entry);
       return first;
     }

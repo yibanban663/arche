@@ -193,8 +193,12 @@ test('in a real browser: what the visitor does while the page is still busy is k
 
   // ① 填好的页面（边缘自己的编号）上头一回点按：回来的是引擎收的页面（另一套编号），排着的第二下照样找得到那个按钮
   const whole = async () => (await stack.admin('GET', '/rbi/admin/state')).json;
+  // 他头几步走得快：这一页的样子刚开头就让给了他（lib/roles.js“后台收样子给访客让路”“等样子的访客不一直等”）。
+  // 自己那份过期之后再打开一次，这一回停在上面：等这一页的样子有了
+  await sleep(5500);
+  assert.equal((await stack.req('POST', '/rbi/page', { cookie: who.cookie, body: { path: '/projects' } })).status, 200, stack.tail());
   assert.ok(await stack.until(async () => { const s = (await whole()).shapes; const x = s && s.pages.find((p) => p.role === 'admin' && p.page === '/projects'); return x && !x.failed; }, 180000), 'shape for /projects' + stack.tail());
-  await sleep(5500); // 他头一回打开时按人留下的那几份过期：接下来拿到的是填好的页面
+  await sleep(5500); // 他这一回打开时按人留下的那一份过期：接下来拿到的是填好的页面
   await page.goto(stack.url + '/projects', { waitUntil: 'load', timeout: 60000 });
   const filled = await idle((v) => v.path === '/projects' && v.rows === 3 && v.own > 0);
   assert.ok(filled, 'the page filled from the shape, with the edge’s own ids' + stack.tail());
