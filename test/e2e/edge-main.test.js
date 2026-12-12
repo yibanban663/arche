@@ -98,7 +98,7 @@ test('role shapes: the first visitor of a role triggers the collection, everyone
   assert.ok(d2.json.html.includes('Bob Admin') && !d2.json.html.includes('Alice Admin'));
   assert.ok(!/data-xy-id="[0-9]|type="hidden"/.test(d1.json.html) && /data-xy-id="r[0-9]+"/.test(d1.json.html), 'filled documents carry the edge’s own element ids, no engine ids and no hidden fields');
   const shapesFile = path.join(stack.state, 'shapes.json');
-  await stack.until(() => { try { return fs.statSync(shapesFile).size > 100; } catch (e) { return false; } }, 15000);
+  await stack.until(() => { try { return fs.readFileSync(shapesFile, 'utf8').indexOf('"pathShape":"/projects"') >= 0; } catch (e) { return false; } }, 15000); // 等样子落了盘：写盘晚一步，文件里只有学到的链接时下面那条断言是空的
   const disk = fs.readFileSync(shapesFile, 'utf8');
   assert.ok(!/Alpha|Bravo|Aurora|Banner|Alice Admin|Bob Admin|proj_100|proj_200|private answer/.test(disk), 'the shapes file has none of the list texts');
   assert.ok(!/elsewhere\\.example|javascript:/.test(disk), 'and nothing of the dirty block either');

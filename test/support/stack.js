@@ -17,12 +17,13 @@ const SECRET = 'test-secret-0123456789abcdef-only-for-tests';
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'); // 一个像素
 const SPRITE = '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="i" viewBox="0 0 8 8"><rect width="8" height="8" fill="rgb(18,52,86)"></rect></symbol></svg>'; // 图标文件：里面一个编号为 i 的方块
 
+const deal = (id, name, status) => ({ id, name, status }); // /deals 的一行：状态 on / off / hold，页面上照状态写 Running / Stopped / On hold
 const USERS = {
-  admin1: { pw: 'u1', role: 'admin', display: 'Alice Admin', base: 100, projects: ['Alpha', 'Aurora', 'Atlas', 'Amber'], zone: 'Asia/Shanghai' },
-  admin2: { pw: 'u2', role: 'admin', display: 'Bob Admin', base: 200, projects: ['Bravo', 'Banner', 'Birch', 'Beech'], zone: 'America/New_York' },
-  admin3: { pw: 'u3', role: 'admin', display: 'Carol Admin', base: 300, projects: ['Charlie', 'Charm', 'Chinook', 'Cedar'], zone: 'Asia/Tokyo' },
-  viewer1: { pw: 'v1', role: 'viewer', display: 'Vera Viewer', base: 400, projects: ['Victor', 'Violet', 'Valley'], zone: 'Europe/Berlin' },
-  viewer2: { pw: 'v2', role: 'viewer', display: 'Wendy Viewer', base: 500, projects: ['Willow', 'Winter', 'West'], zone: 'Asia/Kolkata' },
+  admin1: { pw: 'u1', role: 'admin', display: 'Alice Admin', base: 100, projects: ['Alpha', 'Aurora', 'Atlas', 'Amber'], zone: 'Asia/Shanghai', balance: 1234567.5, deals: [deal(1, 'Alpha', 'on'), deal(2, 'Beta', 'off'), deal(3, 'Gamma', 'on'), deal(4, 'Delta', 'off')] },
+  admin2: { pw: 'u2', role: 'admin', display: 'Bob Admin', base: 200, projects: ['Bravo', 'Banner', 'Birch', 'Beech'], zone: 'America/New_York', balance: 42, deals: [deal(11, 'Bravo', 'on'), deal(12, 'Banner', 'off'), deal(13, 'Birch', 'on'), deal(14, 'Beech', 'off')] },
+  admin3: { pw: 'u3', role: 'admin', display: 'Carol Admin', base: 300, projects: ['Charlie', 'Charm', 'Chinook', 'Cedar'], zone: 'Asia/Tokyo', balance: 987654.25, deals: [deal(31, 'Charlie', 'off'), deal(32, 'Charm', 'on'), deal(33, 'Chinook', 'hold')] },
+  viewer1: { pw: 'v1', role: 'viewer', display: 'Vera Viewer', base: 400, projects: ['Victor', 'Violet', 'Valley'], zone: 'Europe/Berlin', balance: 7.5, deals: [deal(41, 'Victor', 'on'), deal(42, 'Violet', 'off')] },
+  viewer2: { pw: 'v2', role: 'viewer', display: 'Wendy Viewer', base: 500, projects: ['Willow', 'Winter', 'West'], zone: 'Asia/Kolkata', balance: 1234, deals: [deal(51, 'Willow', 'off'), deal(52, 'Winter', 'on')] },
 };
 const projectsOf = (u, offset, limit) => {
   const all = u.projects.map((name, i) => ({ id: 'proj_' + (u.base + i), name, status: 'active', owner: u.display, desc: 'Description of ' + name, next: 'proj_' + (u.base + ((i + 1) % u.projects.length)) }));
@@ -42,6 +43,7 @@ const projectsOf = (u, offset, limit) => {
 // bodyAttrs = 页面的 body 自己带一个 class 和一句样式（给“原地换不动 body 自己的属性”的用例）；
 // st.slow = { 接口地址: 毫秒 }：这些接口答复前先等这么久（让一次收页足够慢，测得了“手上在忙的时候又点了别的”）
 // /graphics 页：一张图片、一个图标文件里的图标、一个字体文件，和一个名字像图片、源站给的却是页面的文件（给“资源只给引用过的站内文件”的用例）
+// /wallet 页：问一个接口，把余额照页面自己的写法写出来（千分位、两位小数）——答复里没有页面上这个字（给“页面自己写出来的字”的用例）
 const DIRTY_HTML = '<div class="dirty"><script>window.__dirtyScript = 1;</script><a href="https://elsewhere.example/x" onclick="window.__dirtyClick = 1">off-site</a><img src="https://elsewhere.example/p.png" onerror="window.__dirtyErr = 1"><iframe src="https://elsewhere.example/frame"></iframe><object data="https://elsewhere.example/o"></object><embed src="https://elsewhere.example/e"><img srcset="https://elsewhere.example/a.png 1x"><style>.dirty{background:url(https://elsewhere.example/bg.png)} .dirty em{color:blue}</style><p onclick="window.__dirtyP = 1">text <em>here</em></p><a href="/projects">in site</a><form action="https://elsewhere.example/f"></form><svg><a xlink:href="javascript:window.__dirtySvg = 1"><circle r="3"></circle></a></svg></div>';
 function appJs(dirty, go, icon, form, fewer, chain) {
   return `(function () {
@@ -59,6 +61,7 @@ function appJs(dirty, go, icon, form, fewer, chain) {
   var showAdmin = function () { page = '/admin'; return api('/api/admin/stats').then(function (s) { extra = '<h1>Admin</h1><ul class="stats"><li>Users: ' + s.users + '</li><li>Mode: ' + s.mode + '</li></ul>'; render(); }); };
   var goBtn = root.querySelector('#toadmin'); if (goBtn) goBtn.onclick = function () { history.pushState({}, '', '/admin'); showAdmin().catch(function () {}); }; // 不是链接的按钮：只去另一页
   var clock = root.querySelector('.clock'), pad = function (n) { return (n < 10 ? '0' : '') + n; }; // 侧栏里的实时时钟：每秒变
+  var money = function (n) { return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }; // 金额照页面自己的写法：千分位、两位小数
   var drawClock = function () { var d = new Date(); clock.textContent = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
   drawClock(); setInterval(drawClock, 1000);
   var sclock = root.querySelector('.sclock');
@@ -101,6 +104,8 @@ function appJs(dirty, go, icon, form, fewer, chain) {
     var d = /^\\/projects\\/(proj_\\d+)$/.exec(page);
     if (d) return api('/api/projects/' + d[1]).then(function (it) { extra = '<h1>' + esc(it.name) + '</h1><p class="desc">' + esc(it.desc) + '</p><a href="/projects/' + it.id + '/edit">Edit</a> <a class="next" href="/projects/' + it.next + '">Next</a>'; render(); });
     if (page === '/graphics') { extra = '<img id="pic" src="/img/q.png" width="8" height="8"><img id="notpic" src="/img/page.png" width="8" height="8"><svg id="ic" width="8" height="8"><use id="ic-a" href="icons.svg#i"></use></svg><svg id="ic2" width="8" height="8"><use id="ic-b" href="/icons.svg#i"></use></svg><style>@font-face{font-family:F;src:url(/fonts/f.woff2)}</style><p id="ff" style="font-family:F">graphics</p>'; render(); return null; }
+    if (page === '/wallet') return api('/api/wallet').then(function (w) { extra = '<h1>Wallet</h1><p class="bal">Balance: <b id="bal">' + money(w.balance) + '</b></p>'; render(); }); // 余额：页面上写出来的字答复里没有
+    if (page === '/deals') return api('/api/deals').then(function (r) { extra = '<h1>Deals</h1><ul class="deals">' + r.deals.map(function (it) { return '<li><b>' + esc(it.name) + '</b><small>' + (it.status === 'on' ? 'Running' : it.status === 'off' ? 'Stopped' : 'On hold') + '</small></li>'; }).join('') + '</ul>'; render(); }); // 一行里的状态是页面照答复里的值写出来的字（答复里没有这个字）
     render();
   }).catch(function () { extra = '<p class="err">failed</p>'; render(); });
 })();`;
@@ -152,6 +157,8 @@ async function startOrigin(redirect, go) {
         const pm = /^\/api\/projects\/(proj_\d+)$/.exec(u.pathname);
         if (pm) { const it = projectsOf(user, 0, 99).items.find((x) => x.id === pm[1]); return it ? json(res, 200, it) : json(res, 404, { detail: 'no such project' }); }
         if (u.pathname === '/api/admin/stats') return user.role === 'admin' ? json(res, 200, { users: 42, mode: 'strict' }) : json(res, 403, { detail: 'forbidden' });
+        if (u.pathname === '/api/wallet') return json(res, 200, { balance: user.balance }); // 答复里是一个数；页面上写出来的是带千分位的字
+        if (u.pathname === '/api/deals') return json(res, 200, { deals: user.deals }); // 答复里是状态的值；页面上写出来的是照状态写的字
         if (u.pathname === '/api/sessions/7/messages') return json(res, 200, { id: 7, content: 'private answer for ' + user.display });
         if (u.pathname === '/api/notifications/count') return json(res, 200, { count: 3 });
         if (u.pathname === '/api/chain') return json(res, 200, { ok: true }); // 点了第一步之后才问的：答复回来，第二步的按钮才画出来（st.slow 可以让它慢）
@@ -195,6 +202,19 @@ function post(url, body, headers) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// 两套环境前后各给一份文档，比它们是不是一字不差之前先去掉会变的那几处：时钟那一格里的字是填的那一刻的时间（data-rbi-clock、data-rbi-live、data-rbi-tz、data-rbi-rel 的元素；页面上由访客的时钟自己走）
+const stripClock = (h) => {
+  const s = String(h);
+  let out = '', last = 0, m, skip = false;
+  const re = /<[^>]*>/g;
+  while ((m = re.exec(s))) {
+    out += skip ? '' : s.slice(last, m.index);
+    skip = m[0].charAt(1) !== '/' && /\sdata-rbi-(?:clock|live|tz|rel)(?=[\s=>])/.test(m[0]);
+    out += m[0];
+    last = m.index + m[0].length;
+  }
+  return (out + (skip ? '' : s.slice(last))).replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T'); // 合成站点的时钟写出来的时刻：按人收的页里就是收那一刻的字
+};
 async function until(check, ms, step) {
   for (const end = Date.now() + (ms || 30000); Date.now() < end;) {
     try { const v = await check(); if (v) return v; } catch (e) {}
@@ -234,7 +254,7 @@ async function startStack(opts) {
   const engine = local ? { port: 0, stats: null, close: async () => {} } : await startCollector(origin.url, url, chrome, o.keepMs);
   const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
     RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
-    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）
+    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}, o.shapeText ? { RBI_SHAPE_TEXT: '1' } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）；o.shapeText 样子里认页面自己写出来的字（缺省关：这些格子留空）
   if (!o.templates) delete env.RBI_TEMPLATE_ACCOUNTS; // 环境里不该带着别的模板账号
   if (!o.prefetch) delete env.RBI_PREFETCH;
   if (!o.reach) delete env.RBI_REACH;
@@ -244,6 +264,7 @@ async function startStack(opts) {
   if (!o.pageTtlMs) delete env.RBI_PAGE_TTL_MS;
   if (!o.noShapes) delete env.RBI_SHAPES;
   if (!o.sanitizeWorkers) delete env.RBI_SANITIZE_WORKERS;
+  if (!o.shapeText) delete env.RBI_SHAPE_TEXT;
   if (!local) delete env.RBI_ENGINE; // 环境里不该带着别的接法
   const child = spawn(process.execPath, ['edge.js'], { cwd: EDGE_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const logs = [];
@@ -298,4 +319,4 @@ function pathOfId(htmlText, id) {
   nodes.forEach((n, i) => walk(n, String(i)));
   return found;
 }
-module.exports = { startStack, startOrigin, USERS, pathOfId, until, sleep, findChrome, PNG };
+module.exports = { startStack, startOrigin, USERS, pathOfId, until, sleep, findChrome, PNG, stripClock };

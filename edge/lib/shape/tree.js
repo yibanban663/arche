@@ -285,7 +285,7 @@ function listNode(rowsA, rowsB, a, ctx, path, start) {
     };
     const wa = over(ea, ops.denyFor(ctx.A.apis[arr.k].pathname)), wb = over(eb, ops.denyFor(ctx.B.apis[arr.k].pathname));
     if (!wa || !wb) continue;
-    const rowCtx = ops.makeCtx(ctx.A, ctx.B, ctx.mode, { rel: true, rowTop: true, ixA: wa.ix, ixB: wb.ix, exA: wa.ex, exB: wb.ex, stringsA: wa.strings, first: ops.firstChars(wa.ix), elemsA: ea, elemsB: eb, arrK: arr.k, now: ctx.now, tzMin: ctx.tzMin, until: ctx.until });
+    const rowCtx = ops.makeCtx(ctx.A, ctx.B, ctx.mode, { rel: true, rowTop: true, ixA: wa.ix, ixB: wb.ix, exA: wa.ex, exB: wb.ex, stringsA: wa.strings, first: ops.firstChars(wa.ix), elemsA: ea, elemsB: eb, arrK: arr.k, now: ctx.now, tzMin: ctx.tzMin, until: ctx.until, text: ctx.text });
     let row;
     try { row = rowTemplate(rowsA, rowsB, rowCtx, rowPath, (w) => note(w, arr)); }
     catch (e) { if (e.reason && e.reason !== 'unfinished' && e.reason !== 'blocked' && e.reason !== 'slow') { last = e; note('tpl ' + e.reason + '@' + String(e.at || '').slice(rowPath.length) + ' ' + String(e.info || '').replace(/^node=\S+/, '').slice(0, 110), arr); if (e.reason === 'text' && e.info) last.info += rowOffsets(rowsA, rowsB, ea, eb, String(e.at || '').slice(rowPath.length), ctx.tzMin); continue; } throw e; }
@@ -303,11 +303,12 @@ function listNode(rowsA, rowsB, a, ctx, path, start) {
     }
     if (!varying(row, rowsA, rowsB, ea2, eb2, ctx.tzMin, zA, zB)) { note('same', arr); continue; } // 各行都一样：那是固定的几块，不是数据
     reconcile(row, rowsA, rowsB, ea2, eb2, rowPath, ctx.tzMin, zA, zB, ctx);
+    const nEnum = enumCells(row, rowsA, rowsB, ea2, eb2, rowPath, arr.k, ctx, rowCtx, (w) => ops.pageNote(ctx, rowPath, 'enum', ' ' + w)); // 留空的格里，是“页面照一个值写出来的字”的：记下对照表，这一格也成槽
     const blanks0 = ctx.blanked; // 核对每一行以后留空的格记在整页的账上，行里的留空数要加上这一段
     try { checkRows(row, rowsA, ea2, rowPath, ctx, 'A'); checkRows(row, rowsB, eb2, rowPath, ctx, 'B'); } catch (e) { if (e.reason === 'text' || e.reason === 'list') { e.real = true; last = e; ctx.rowFail = e; note('check ' + String(e.at || '').slice(rowPath.length) + ' ' + String(e.info || '').replace(/^node=\S+/, '').replace(/arrays=\d+ lens=[\d,]*/, '').slice(0, 110), arr); continue; } throw e; } // 留空以后行样子里一个槽都不剩：这个数组不对
     const rowBlank = rowCtx.blanked + (ctx.blanked - blanks0);
     ops.pageNote(ctx, rowPath, 'list', ' rows=' + rowsA.length + '/' + rowsB.length + ' cells=' + rowCtx.textCells + ' blank=' + rowBlank + (sort ? ' sorted' : '')); // 认出了一个列表：几行、几格文字、几格留空（只有个数）
-    ctx.slots += rowCtx.slots; ctx.dropped += rowCtx.dropped; ctx.cuts += rowCtx.cuts; ctx.dateSlots += rowCtx.dateSlots || 0; ctx.blanked += rowCtx.blanked; ctx.textCells += rowCtx.textCells; ctx.tables += rowCtx.tables; ctx.lists++;
+    ctx.slots += rowCtx.slots; ctx.dropped += rowCtx.dropped; ctx.cuts += rowCtx.cuts; ctx.dateSlots += rowCtx.dateSlots || 0; ctx.numSlots = (ctx.numSlots || 0) + (rowCtx.numSlots || 0); ctx.enumSlots = (ctx.enumSlots || 0) + nEnum; ctx.blanked += rowCtx.blanked; ctx.textCells += rowCtx.textCells; ctx.tables += rowCtx.tables; ctx.lists++;
     ctx.listNote = [];
     for (const x of rowCtx.notes) ops.pageNote(ctx, '', x); // 行里拿掉了什么：并回整页的记录（这里的 note 是记“试认列表的经过”的那个同名的局部函数，得用整页的那个）
     const after = (a.c || [])[(a.c || []).indexOf(rowsA[0]) + 1]; // 第一行后面的空白：照原样留在行与行之间
@@ -418,7 +419,7 @@ function rowTemplate(rowsA, rowsB, ctx, rowPath, tell) {
 }
 // 行样子里的每一格文字对到每一行上：{ 模板里的这一格, 它在模板里的上一层, 各行实际的字, 各行的答复元素, fits: 这一行有没有这一格 }
 //   各行的格子不一样多、格子里的块不一样多的：每一行按底行对格子（alignCells），不按先后位置
-function rowCells(tpl, rows, elems, at) {
+function rowCells(tpl, rows, elems, at, want) { // want：要哪几种格（缺省是带着字或者槽的；看留空的格时另给）
   const kidsOf = (n) => (n.c || []).filter((c) => !ops.isHidden(c));
   const out = [];
   const info = ROW_CELLS.get(tpl);
@@ -437,7 +438,7 @@ function rowCells(tpl, rows, elems, at) {
         cellOf = (j) => (maps[j] && maps[j][bi] >= 0 ? kidsOf(rs[j])[maps[j][bi]] : null);
       } else { fits = rs.map((r) => !!r && i < kidsOf(r).length); cellOf = (j) => kidsOf(rs[j])[i]; }
       if (!fits.some(Boolean)) continue;
-      if (tn.t === 'text' || tn.x) out.push({ tn, up: t, at: p + '/' + i, texts: rs.map((r, j) => (fits[j] ? String((cellOf(j) || {}).v || '') : '')), es, fits });
+      if (want ? want(tn) : tn.t === 'text' || tn.x) out.push({ tn, up: t, at: p + '/' + i, texts: rs.map((r, j) => (fits[j] ? String((cellOf(j) || {}).v || '') : '')), es, fits });
       else if (tn.e) {
         const next = [], es2 = [];
         rs.forEach((r, j) => { if (!fits[j]) return; const c = cellOf(j); if (c) { next.push(c); es2.push(es[j]); } });
@@ -581,7 +582,9 @@ function checkRows(tpl, rows, elems, path, ctx, side) {
   for (const { tn, up, at, texts, es, fits } of rowCells(tpl, rows, elems, path)) {
     if (tn.t === 'text' && !tn.v && (up.a || []).some((x) => x[0] === 'data-rbi-rel')) continue; // 相对时间的一格：拿每一行核过了（见 relRows），字由访客的脚本写
     const fill = (i) => (tn.t === 'text' ? tn.v : tn.x.map((x) => (typeof x === 'string' ? x : text(x, es[i]))).join(''));
-    const j = tn.t === 'text' ? texts.findIndex((v, i) => fits[i] && v.trim() && v.trim() !== tn.v.trim()) : texts.findIndex((v, i) => fits[i] && v.trim() !== fill(i));
+    const enums = tn.x ? tn.x.filter((x) => x && typeof x === 'object' && x.enum) : [];
+    const outside = (i) => enums.length > 0 && enums.every((x) => ops.slotGet(x, null, es[i], ctx.tzMin, zoneOf) === undefined); // 照一个值写出来的字（见 enumCells）：这一行的值不在对照表里，本来就该留空，不算核不上
+    const j = tn.t === 'text' ? texts.findIndex((v, i) => fits[i] && v.trim() && v.trim() !== tn.v.trim()) : texts.findIndex((v, i) => fits[i] && !outside(i) && v.trim() !== fill(i));
     if (j < 0) continue;
     const shown = texts[j].trim(), want = fill(j); // 核不上的那一行：页面上实际的字、按这一行的答复该填出来的字
     const i = up.c.indexOf(tn);
@@ -678,6 +681,25 @@ function reconcile(row, rowsA, rowsB, ea, eb, path, tz, zA, zB, ctx) {
       continue;
     }
     if (s.date) continue;
+    if (s.num) { // 格式化过的数字（见 bind.js 的 numSlot）：哪一处、照哪一种写法，拿每一行核——只留对每一行（这一行的答复里有这个值的）都填得出页面上实际的字的
+      const cands = [];
+      for (const q of [s].concat(s.alt || [])) {
+        const k = q.k !== undefined ? q.k : q[0], ptr = q.ptr !== undefined ? q.ptr : q[1];
+        for (const t of (q === s ? [s.num].concat(s.numAlts || []) : [q[2] || s.num])) if (!cands.some((c) => c.k === k && c.ptr === ptr && ops.num.same(c.t, t))) cands.push({ k, ptr, t });
+      }
+      const keep = cands.filter((c) => {
+        for (let j = 0; j < es.length; j++) { if (!fits[j]) continue; const v = val({ k: c.k, ptr: c.ptr, num: c.t }, es[j]); if (v !== null && texts[j].trim() !== segs.map((x) => (x === s ? v : x)).join('').trim()) return false; }
+        return true;
+      });
+      if (!keep.length) { const i = up.c.indexOf(tn); if (i >= 0) up.c[i] = { t: 'blank' }; ops.note(ctx, path, 'num-blank', ' places=' + cands.length + ' rows=' + es.length); continue; } // 哪一处都填不出某一行的字：这一格留空，其余的格照常
+      const best = keep[0];
+      s.k = best.k; s.ptr = best.ptr; s.num = best.t;
+      const ways = keep.filter((c) => c.k === best.k && c.ptr === best.ptr);
+      if (ways.length > 1) s.numAlts = ways.slice(1).map((c) => c.t); else delete s.numAlts; // 这一处还认不准的写法：另一份的行再核一遍
+      const rest = keep.filter((c) => c.k !== best.k || c.ptr !== best.ptr);
+      if (rest.length) s.alt = rest.map((c) => [c.k, c.ptr, c.t]); else delete s.alt; // 别处也说得通的都记着：填的时候这个人在几处的值写出来不一样就留空
+      continue;
+    }
     const was = s.tf || '';
     const cands = [];
     for (const q of [s].concat(s.alt || [])) for (const tf of ['', was, 'cap', 'up', 'lo']) {
@@ -696,6 +718,79 @@ function reconcile(row, rowsA, rowsB, ea, eb, path, tz, zA, zB, ctx) {
     const rest = keep.slice(1).filter((c) => c.tf === best.tf); // 转法不同的不记成候选：留着只会让说不清的情况变多
     if (rest.length) s.alt = s.cut ? rest.map((c) => [c.k, c.ptr, c.cut[0], c.cut[1], c.tf]) : rest.map((c) => [c.k, c.ptr]); else delete s.alt;
   }
+}
+
+// ---------- 页面照一个值写出来的字 ----------
+// 行里的一格是页面脚本照这一行某个字段的值写出来的字（状态 Running / Stopped）。答复里没有这个字，原来的办法绑不上，这一格留空；
+// 两份底行上碰巧写的是同一个字的，样子里先留着这个字，核对每一行（checkRows）时才看得出别的行不一样、留空。核对之前先看一遍：说得成对照表的，这一格就是槽
+// 把两份的每一行放在一起看：哪个字段满足“同一个值在哪一行里写出来的字都一样”，而且至少两个不同的值、每个值在两行以上见过（或者两份里都见过）——
+// 它就是“值 → 写出来的字”的对照表。样子里只记这张表：值记摘要（groupId，见上），字是页面自己的写法，不是谁的数据。
+// 来的人的值不在表里：这一格留空。好几个字段都说得通的都记上（alt）：这个人在几处写出来的字不一样就留空。
+// 写出来的字里带着哪一份答复里的值（“某某的订单”这样拼出来的）的、是口令一类的键的、太长的：不做这张表。
+// 返回改成了几格
+const ENUM_VALUES = 12, ENUM_LABEL = 40;
+function enumCells(row, rowsA, rowsB, ea, eb, path, k, ctx, rowCtx, tell) {
+  if (!ctx.text) return 0; // 没开（RBI_SHAPE_TEXT）：这种格子照旧留空
+  const want = (tn) => tn.t === 'blank' || tn.t === 'text'; // 留空的格；两份底行上碰巧是同一个字的格也算——别的行上不是这个字，核对每一行时才留空（见 checkRows）
+  const mine = rowCells(row, rowsA, ea, path, want);
+  if (!mine.length) return 0;
+  const other = new Map(rowCells(row, rowsB, eb, path, want).map((x) => [x.tn, x])); // 同一个格子在那一份上的各行（哪一行都没有这一格的，那一份里就没有它）
+  const paths = new Set(), deny = ops.denyFor(ctx.A.apis[k].pathname); // 元素里各个值的位置（标量，深到四层；口令一类的键不要）
+  const walk = (v, p, key, d) => {
+    if (paths.size > 300) return;
+    if (v === null || v === undefined) return;
+    if (typeof v === 'object') { if (d >= 4) return; if (Array.isArray(v)) v.slice(0, 3).forEach((x, i) => walk(x, p + '/' + i, key, d + 1)); else for (const name of Object.keys(v)) walk(v[name], p + '/' + escKey(name), name, d + 1); return; }
+    if (typeof v === 'string' && deny(key, v)) return;
+    paths.add(p);
+  };
+  for (const e of ea.slice(0, 8).concat(eb.slice(0, 8))) walk(e, '', '', 0);
+  if (!paths.size) return 0;
+  const safe = new Map(); // 写出来的字能不能留在样子里（它自己不是哪一份答复里的值）：算一次
+  const labelOk = (label) => {
+    if (safe.has(label)) return safe.get(label);
+    let ok = label.length <= ENUM_LABEL && label.indexOf('\n') < 0 && !ctx.A.blocked.has(label) && !ctx.B.blocked.has(label);
+    if (ok) for (const s of ctx.A.strings.concat(ctx.B.strings)) if (s.length <= label.length && findStr(label, s) >= 0) { ok = false; break; }
+    safe.set(label, ok);
+    return ok;
+  };
+  let found = 0;
+  for (const here of mine) {
+    const { tn, up } = here, there = other.get(tn);
+    if (!there || up.c.indexOf(tn) < 0 || (up.a || []).some((x) => x[0] === 'data-rbi-rel')) continue;
+    const fixed = tn.t === 'text', sides = [[here, ea, 0], [there, eb, 1]], cands = [], labels = new Set(); // fixed：两份底行上写的同一个字，留在行样子里了；每一行写的字都一样的那种（固定的字）不动
+    for (const [cell] of sides) for (let j = 0; j < cell.texts.length; j++) if (cell.fits[j]) labels.add(cell.texts[j].trim());
+    if (labels.size > ENUM_VALUES || labels.size < (fixed ? 2 : 1)) continue; // 写出来的字种类太多的（名字这一类）：先排掉，不对它一张张试对照表
+    for (const p of paths) {
+      const table = new Map(), seen = new Map();
+      let ok = true;
+      for (const [cell, , which] of sides) {
+        for (let j = 0; j < cell.es.length && ok; j++) {
+          if (!cell.fits[j]) continue;
+          const raw = getPtr(cell.es[j], p), label = cell.texts[j].trim();
+          if (raw === null || raw === undefined || typeof raw === 'object' || !label || !labelOk(label) || label === String(raw)) { ok = false; break; }
+          const key = ops.groupId(ops.sortKey(raw, ctx.tzMin) || ['x', String(raw)]);
+          if (table.has(key) ? table.get(key) !== label : table.size >= 400) { ok = false; break; } // 同一个值写出来的字不一样；值的种类太多
+          table.set(key, label);
+          const was = seen.get(key) || [0, 0];
+          was[which]++;
+          seen.set(key, was);
+        }
+      }
+      const keep = ok ? [...table].filter(([key]) => { const n = seen.get(key); return Math.max(n[0], n[1]) >= 2 || (n[0] >= 1 && n[1] >= 1); }) : []; // 见得够多的值才进表：一份里两行以上，或者两份里都见过。只见过一行的说不准（一个账号收两次时第二份的值是换过的，各不相同）
+      if (keep.length < 2 || keep.length > ENUM_VALUES || new Set(keep.map((x) => x[1])).size < 2) continue; // 至少两个值、写出来的字至少两种（每一行都是同一个字的是固定的字，不动它）
+      cands.push({ ptr: p, table: keep });
+    }
+    if (!cands.length) continue;
+    cands.sort((x, y) => (x.ptr < y.ptr ? -1 : x.ptr > y.ptr ? 1 : 0));
+    const slot = { k, ptr: cands[0].ptr, enum: cands[0].table };
+    if (cands.length > 1) slot.alt = cands.slice(1).map((x) => [k, x.ptr, x.table]);
+    up.c[up.c.indexOf(tn)] = { x: [slot] };
+    rowCtx.slots++;
+    if (!fixed && rowCtx.blanked > 0) rowCtx.blanked--;
+    found++;
+    tell('enum values=' + cands[0].table.length + ' places=' + cands.length + ' rows=' + here.es.length + '/' + there.es.length);
+  }
+  return found;
 }
 
   ops.alignEl = alignEl;
@@ -725,6 +820,7 @@ function reconcile(row, rowsA, rowsB, ea, eb, path, tz, zA, zB, ctx) {
   ops.rowOrder = rowOrder;
   ops.relRows = relRows;
   ops.reconcile = reconcile;
+  ops.enumCells = enumCells;
   ops.sigOf = sigOf;
   ops.EDGES = EDGES;
   ops.varying = varying;

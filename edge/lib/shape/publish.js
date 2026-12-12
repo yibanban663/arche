@@ -164,7 +164,7 @@ function extract(A, B, mode, opts) {
   const o = opts || {};
   if (mode === 'single' && o.perturbed !== true) ops.reject('unperturbed'); // 一个账号收两次：第二份必须是换了数据收的
   if (mode === 'pair' && A === B) ops.reject('accounts');
-  const ctx = ops.makeCtx(A, B, mode, { apiName: o.apiName, now: o.now, tzMin: o.tzMin, until: o.until || Date.now() + ops.BUDGET_MS }); // 占着边缘的时间有上限：过了这一页先按人收
+  const ctx = ops.makeCtx(A, B, mode, { apiName: o.apiName, now: o.now, tzMin: o.tzMin, text: o.text === true, until: o.until || Date.now() + ops.BUDGET_MS }); // 占着边缘的时间有上限：过了这一页先按人收。text：认不认页面自己写出来的字（缺省不认，照旧留空）
   if (A.css !== B.css) { // 样式两边就不一样：说不好里面有没有带着谁的东西。排查用：各多长、第几个字起不一样、各在第几段（不出内容）
     const ca = String(A.css), cb = String(B.css), sep = '/*__xy_css_segment_v76__*/';
     let first = 0;
@@ -177,7 +177,7 @@ function extract(A, B, mode, opts) {
     e.reason = 'blank'; e.at = ''; e.info = ' blanked=' + ctx.blanked + '/' + ctx.textCells + ' tables=' + ctx.tables + ' cuts=' + ctx.cuts;
     throw e;
   }
-  const out = { v: 1, role: A.role, pathShape: o.pathShape || '', css: A.css, docType: A.docType, doc, apis: recipeOf(A, B, ctx), recipes: {}, at: Date.now(), stats: { slots: ctx.slots, lists: ctx.lists, dropped: ctx.dropped, clocks: ctx.clocks, cuts: ctx.cuts, dates: ctx.dateSlots || 0, blanked: ctx.blanked, tables: ctx.tables }, notes: ctx.notes.slice(0, 40), tz: ctx.tzMin || 0 };
+  const out = { v: 1, role: A.role, pathShape: o.pathShape || '', css: A.css, docType: A.docType, doc, apis: recipeOf(A, B, ctx), recipes: {}, at: Date.now(), stats: { slots: ctx.slots, lists: ctx.lists, dropped: ctx.dropped, clocks: ctx.clocks, cuts: ctx.cuts, dates: ctx.dateSlots || 0, nums: ctx.numSlots || 0, enums: ctx.enumSlots || 0, blanked: ctx.blanked, tables: ctx.tables }, notes: ctx.notes.slice(0, 40), tz: ctx.tzMin || 0 };
   residual(out, A, B, mode);
   out.needed = neededApis(out);
   out.links = linksOf(out, o.shape || ((p) => p));

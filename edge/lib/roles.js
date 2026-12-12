@@ -26,7 +26,7 @@ module.exports = function createRoleShapes(deps) {
   // 打开方式的键：路径形态 + 查询。编号不同、查询相同是同一种（编号取访客自己地址里的那一段）；
   // 样子里只记这个键，不记收样子那一次的完整地址（那是那个账号的东西）
   const vkey = (full) => { const parts = String(full || '/').split('?'); return D.shape(parts[0]) + (parts.length > 1 ? '?' + parts.slice(1).join('?') : ''); };
-  const opt = (sp) => ({ shape: D.shape, apiName: (pn) => 'GET ' + D.shape(pn), pathShape: sp, tzMin: D.tzMin || 0 });
+  const opt = (sp) => ({ shape: D.shape, apiName: (pn) => 'GET ' + D.shape(pn), pathShape: sp, tzMin: D.tzMin || 0, text: D.text === true }); // text：样子里认不认“页面自己写出来的字”（格式化过的数字、照一个值写出来的字），边缘的 RBI_SHAPE_TEXT
   const sameAccount = (a, b) => {
     const name = (x) => String((x && x.user && x.user.username) || '');
     return !a || !b || a === b || String(a.token || '') === String(b.token || '') || (!!name(a) && name(a) === name(b));
@@ -593,7 +593,7 @@ module.exports = function createRoleShapes(deps) {
       const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, reachTry: S.stats.reachTry, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell };
       for (const [role, v] of S.links) out.links[role.slice(0, 40)] = v.size;
       for (const [k, v] of S.shapes) {
-        if (v.ok) { out.ok++; out.pages.push({ role: v.shape.role.slice(0, 40), page: v.shape.pathShape, slots: v.shape.stats.slots, lists: v.shape.stats.lists, dropped: v.shape.stats.dropped, blanked: v.shape.stats.blanked || 0, tables: v.shape.stats.tables || 0, recipes: Object.keys(v.shape.recipes).length, ageMs: Date.now() - v.shape.at }); }
+        if (v.ok) { out.ok++; out.pages.push({ role: v.shape.role.slice(0, 40), page: v.shape.pathShape, slots: v.shape.stats.slots, lists: v.shape.stats.lists, dropped: v.shape.stats.dropped, nums: v.shape.stats.nums || 0, enums: v.shape.stats.enums || 0, blanked: v.shape.stats.blanked || 0, tables: v.shape.stats.tables || 0, recipes: Object.keys(v.shape.recipes).length, ageMs: Date.now() - v.shape.at }); }
         else if (v.pending) out.pending++;
         else if (v.redirect) { out.failed++; out.pages.push({ role: k.split('\u0000')[0].slice(0, 40), page: k.split('\u0000')[1], failed: 'redirect', ageMs: Date.now() - v.redirect.at }); }
         else if (v.fail) { out.failed++; out.pages.push({ role: k.split('\u0000')[0].slice(0, 40), page: k.split('\u0000')[1], failed: v.fail.reason, ageMs: Date.now() - v.fail.at }); }

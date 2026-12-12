@@ -3,22 +3,9 @@
 //   开着时边缘给的文档要和关着时一字不差——样子填好的页、按人收的页、带着脚本和外站地址要净化的页；计数里说有几页是在线程里做的
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { startStack, until, sleep } = require('../support/stack');
+const { startStack, until, sleep, stripClock: strip } = require('../support/stack');
 
 const FIELDS = ['title', 'html', 'css', 'docAttrs', 'bodyAttrs', 'docStyle', 'bodyStyleAttr', 'docClass', 'bodyClass', 'docType'];
-// 时间那一格里的字是填的那一刻的时间（data-rbi-clock、data-rbi-live、data-rbi-rel 的元素；页面上由访客的时钟自己走）：两套环境前后跑，各是各的时刻。比的时候不算
-const strip = (h) => {
-  const s = String(h);
-  let out = '', last = 0, m, skip = false;
-  const re = /<[^>]*>/g;
-  while ((m = re.exec(s))) {
-    out += skip ? '' : s.slice(last, m.index);
-    skip = m[0].charAt(1) !== '/' && /\sdata-rbi-(?:clock|live|tz|rel)(?=[\s=>])/.test(m[0]);
-    out += m[0];
-    last = m.index + m[0].length;
-  }
-  return (out + (skip ? '' : s.slice(last))).replace(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/g, 'T'); // 合成站点的时钟写出来的时刻：按人收的页里就是收那一刻的字
-};
 // 学出清单、关掉侦察、等列表页的样子有了（见 edge-prefetch.test.js）；管理页和 /dirty 不用样子（按人收：谁来了都为他收一页）
 async function ready(stack) {
   const whole = async () => (await stack.admin('GET', '/rbi/admin/state')).json;
