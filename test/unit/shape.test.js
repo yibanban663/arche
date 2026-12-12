@@ -325,6 +325,24 @@ test('a badge: the element around a label the page writes from a value carries a
   assert.equal(fill(team, mine.slice(1, 2)), '<ul><li><b>Eta</b><i class="tag">Running</i></li></ul>', 'a class with an answer’s value in it is not bound');
 });
 
+test('what a real list page leaves empty — each one a slot with it on: a short number in a list the page has sorted itself (one digit is too short for the value table, and the first row shown is not the first element of the answer); a number inside words (“/ 5 notes”); how many rows there are, counted by the page itself (“5 in all / 5 items”: the number is the length of an array, not a value); a status word where the real data has one status only (the swapped data shows the page writes something else for other values). With it off they stay empty', () => {
+  const opts = (text) => Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480, perturbed: true }, text ? { text: true } : {});
+  const row = (id, name, views, notes, state) => ({ id, name, views, notes, state });
+  const A = [row(31, 'Birch', 240, 12, 'done'), row(12, 'Cedar', 58, 4, 'done'), row(53, 'Acorn', 7, 5, 'done'), row(24, 'Elm', 612, 30, 'done'), row(45, 'Delta', 3, 9, 'done')];
+  const page = (items) => '<p>' + items.length + ' in all / ' + items.length + ' items</p><ul>' + items.slice().sort((x, y) => (x.name < y.name ? -1 : 1)).map((it) => '<li><b>' + it.name + '</b><i>' + it.views + '</i><s>/ ' + it.notes + ' notes</s><em>' + (it.state === 'done' ? 'Done' : 'unknown.' + it.state) + '</em></li>').join('') + '</ul>'; // 页面照名字排序：头一行不是答复里的头一个元素
+  const rec = (items) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(ZS)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: page(items) }, star });
+  const pert = perturb.create(); pert.keep = 'admin';
+  const swapped = pert.json({ things: A });
+  const mine = [row(77, 'Zeta', 9, 2, 'done'), row(88, 'Eta', 120, 15, 'open'), row(99, 'Iota', 3000, 40, 'done')];
+  const fill = (s) => bare(shape.fillShape(s, { json: [meOf(WW), { things: mine }], pathSegs: [], scrub: null }).html);
+  const on = shape.extract(rec(A), rec(swapped.things), 'single', opts(true));
+  assert.deepEqual([on.stats.lists, on.stats.enums, on.stats.blanked], [1, 1, 0], 'the list stays and nothing is left empty: ' + on.notes.join(' | '));
+  assert.equal(fill(on), '<p>3 in all / 3 items</p><ul><li><b>Eta</b><i>120</i><s>/ 15 notes</s><em></em></li><li><b>Iota</b><i>3000</i><s>/ 40 notes</s><em>Done</em></li><li><b>Zeta</b><i>9</i><s>/ 2 notes</s><em>Done</em></li></ul>', 'his own numbers, how many rows he has, his own status word; a status the table never saw: empty');
+  noSecrets(JSON.stringify(on));
+  const off = shape.extract(rec(A), rec(swapped.things), 'single', opts(false));
+  assert.ok(off.stats.enums === 0 && off.stats.nums === 0 && off.stats.blanked >= 4, 'with it off these cells are left empty, as before: ' + off.notes.join(' | '));
+});
+
 test('numbers: shown as they are in the answer → slots (also inside links); an API address that embeds the account’s own id', () => {
   const things = (user, id) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify({ id: user.id, display_name: user.display_name }) }, { url: '/api/things', body: JSON.stringify({ things: [{ id, name: 'Alpha' }] }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: `<a href="/things/${id}">Open</a><b>Item ${id}</b><span class="who">${user.display_name}</span>` }, star });
   const s = pair(things(ZS, 100), things(LS, 56));

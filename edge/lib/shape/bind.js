@@ -24,31 +24,93 @@ function slotify(t, ctx) {
 }
 // 这几个段里有几个是槽
 const slotCount = (core) => (core && typeof core === 'object' ? (Array.isArray(core) ? core.filter((s) => s && typeof s === 'object').length : 1) : 0);
+// e 里值正好是 want 的各个位置（不能成为槽的键不算）
+const leavesOf = (e, want) => {
+  const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' && isFinite(v) ? String(v) : typeof v === 'boolean' ? String(v) : null);
+  const out = [];
+  const walk = (v, ptr, key) => {
+    const t = str(v);
+    if (t !== null) { if (t === want && !ops.isDenyKey(key) && out.length < 32) out.push(ptr); return; }
+    if (Array.isArray(v)) v.forEach((x, i) => walk(x, ptr + '/' + i, key));
+    else if (v && typeof v === 'object') for (const k of Object.keys(v)) walk(v[k], ptr + '/' + escKey(k), k);
+  };
+  walk(e, '', '');
+  return out;
+};
 // 行里的一个字（个位数、单个字母、真假值）：太短，没进“值 → 位置”的表。换个办法：这个答复数组的元素里，哪个位置上的值正好就是它。
 // 真实的这一份，第一行的元素上要正好是它（页面上的行就是答复的次序）；另一份的哪个元素上是它都行（换了数据的那份，页面自己排了次序）。
 // 好几处都是的都记上（alt），拿每一行再核。整页里（不在列表行里）的不这么认——核不了
 function shortSlot(va, vb, ctx) {
   if (!ctx.rel || !ctx.elemsA || !ctx.elemsA.length || !ctx.elemsB || !ctx.elemsB.length) return null;
-  const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' && isFinite(v) ? String(v) : typeof v === 'boolean' ? String(v) : null);
-  const leaves = (e, want, out) => { // e 里值正好是 want 的各个位置（不能成为槽的键不算）
-    const walk = (v, ptr, key) => {
-      const t = str(v);
-      if (t !== null) { if (t === want && !ops.isDenyKey(key) && out.length < 32) out.push(ptr); return; }
-      if (Array.isArray(v)) v.forEach((x, i) => walk(x, ptr + '/' + i, key));
-      else if (v && typeof v === 'object') for (const k of Object.keys(v)) walk(v[k], ptr + '/' + escKey(k), k);
-    };
-    walk(e, '', '');
-  };
-  const mine = [];
-  leaves(ctx.elemsA[0], va, mine);
+  const mine = leavesOf(ctx.elemsA[0], va);
   if (!mine.length) return null;
   const theirs = new Set();
-  for (const f of ctx.elemsB) { const l = []; leaves(f, vb, l); for (const q of l) theirs.add(q); }
+  for (const f of ctx.elemsB) for (const q of leavesOf(f, vb)) theirs.add(q);
   const both = mine.filter((q) => theirs.has(q));
   if (!both.length) return null;
   const slot = { k: ctx.arrK, ptr: both[0] };
   if (both.length > 1) slot.alt = both.slice(1).map((q) => [ctx.arrK, q]);
   return slot;
+}
+// 一段字里单独站着的一个不长的数（前后不是数字、千分位、小数点、百分号）：它在字里的起止。没有回 null
+const loneNumber = (t) => { const m = /(^|[^\d.,%])(\d{1,6})(?![\d.,%])/.exec(t); return m ? { start: m.index + m[1].length, end: m.index + m[1].length + m[2].length, text: m[2] } : null; };
+// 行里包在字中间的数（“/ 5 条”），或者单独一个太短的数（个位数没进值表），而且页面自己排了次序——头一行不是答复里的头一个元素，shortSlot 找不着。
+// 换个办法：两份各自的全部元素里，哪个位置上有元素正好是它（两边同一个位置）。说得上好几处的都记上（alt），拿每一行再核（见 tree.js 的 reconcile）。
+// 进了值表的照原来的办法。只在开关开着时认（RBI_SHAPE_TEXT）
+function shortNum(va, vb, ctx) {
+  if (!ctx.rel || !ctx.text || !ctx.elemsA || !ctx.elemsA.length || !ctx.elemsB || !ctx.elemsB.length) return null;
+  const n = loneNumber(va);
+  if (!n || ctx.exA.has(n.text)) return null;
+  const pre = va.slice(0, n.start), suf = va.slice(n.end);
+  if (!vb.startsWith(pre) || !vb.endsWith(suf) || vb.length <= pre.length + suf.length) return null;
+  const y = vb.slice(pre.length, vb.length - suf.length);
+  if (!/^\d{1,15}$/.test(y) || y === n.text) return null; // 两边一样：分不出是固定的字还是数据，不认
+  const mine = new Set();
+  for (const e of ctx.elemsA) for (const q of leavesOf(e, n.text)) mine.add(q);
+  const both = [];
+  for (const e of ctx.elemsB) for (const q of leavesOf(e, y)) if (mine.has(q) && !both.includes(q)) both.push(q);
+  if (!both.length) return null;
+  const slot = { k: ctx.arrK, ptr: both[0] };
+  if (both.length > 1) slot.alt = both.slice(1).map((q) => [ctx.arrK, q]);
+  ctx.numSlots = (ctx.numSlots || 0) + 1;
+  return [].concat(pre ? [pre] : [], [slot], suf ? [suf] : []);
+}
+// ---------- 页面自己数出来的个数 ----------
+// “共 46 条 / 46 条项目”：字里的数不是答复里的值，是答复里某个数组有几个元素。两份的这段字里数以外的部分一样；两份不一样的那些数，
+// 在真实的这一份里正好是某一个数组的长度、在另一份里正好是同一个数组的长度——每个数只说得通一个数组才认。
+// 两边一样的数当固定的字（分不出是页面写死的还是数据）。→ 个数槽 { k, ptr, count: true }。只在开关开着时认
+function countSlot(va, vb, ctx) {
+  if (!ctx.text) return null;
+  const cut = (t) => { // 这段字切成：文字、数、文字、数……
+    const out = [];
+    let last = 0, m;
+    const re = /(^|[^\d.,%])(\d{1,6})(?![\d.,%])/g; // 单独站着的一个不长的数（前后不是数字、千分位、小数点、百分号）；长数、小数、带千分位的不切出来，留在文字里
+    while ((m = re.exec(t))) {
+      const start = m.index + m[1].length, end = start + m[2].length;
+      out.push(t.slice(last, start), m[2]);
+      last = end;
+      re.lastIndex = end;
+    }
+    if (!out.length) return null;
+    out.push(t.slice(last));
+    return out;
+  };
+  const a = cut(va), b = cut(vb);
+  if (!a || !b || a.length !== b.length || a.length > 9) return null;
+  const bArr = new Map((ctx.B.arrays || []).map((x) => [x.k + ' ' + x.ptr, x.len]));
+  const parts = [];
+  let changed = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (i % 2 === 0) { if (a[i] !== b[i]) return null; parts.push(a[i]); continue; } // 数以外的文字两边一样
+    if (a[i] === b[i]) { parts.push(a[i]); continue; } // 两边一样的数：当固定的字
+    const fit = (ctx.A.arrays || []).filter((x) => x.len === +a[i] && bArr.get(x.k + ' ' + x.ptr) === +b[i]);
+    if (fit.length !== 1) return null;
+    parts.push({ k: fit[0].k, ptr: fit[0].ptr, count: true });
+    changed++;
+  }
+  if (!changed) return null;
+  ctx.numSlots = (ctx.numSlots || 0) + 1;
+  return parts;
 }
 // 两个值不同：整段是答复里的值（同一个指针）就是槽；不然找一个位置——前后的文字两边相同，中间各是答复里的值（同一个指针）。
 // 返回 { k, ptr } | [段…] | null
@@ -75,7 +137,7 @@ function bindDiff(va, vb, ctx) {
     if (!hit) continue;
     return [].concat(pre ? [pre] : [], [hit], suf ? [suf] : []);
   }
-  return cutSlot(va, vb, ctx) || dateSlot(va, vb, ctx) || numSlot(va, vb, ctx);
+  return cutSlot(va, vb, ctx) || dateSlot(va, vb, ctx) || numSlot(va, vb, ctx) || shortNum(va, vb, ctx) || countSlot(va, vb, ctx);
 }
 // ---------- 格式化过的数字 ----------
 // 两份上的字各是“一段字 + 一个数 + 一段字”（见 shape/num.js 的 split），前后的字两边相同；这个数是答复里同一个位置的值照同一种写法写出来的
