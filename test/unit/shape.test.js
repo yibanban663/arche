@@ -185,17 +185,116 @@ test('text the page computes (a label written from a status, a formatted amount,
   const s1 = single(one, again(meOf(ZS), listOf(A_ITEMS), null, null, true));
   assert.equal(s1.stats.lists, 1);
   assert.ok(bare(shape.fillShape(s1, { json: jsonOf(WW, C_ITEMS), pathSegs: [], scrub: null }).html).includes('<td>Zeta</td><td></td>'), 'with one account too');
-  // 格式化过的金额：真页上 “1,234.56”，换了数据的页上 “9,000,001.50”——对不到答复的哪个值
+  // 格式化过的金额：真页上 “1,234.56”，换了数据的页上 “9,000,001.50”。缺省对不到答复的哪个值，这一格留空；
+  // 开了认（RBI_SHAPE_TEXT，这里给 text: true）：两份认得出是同一个值、同一种写法，是槽（下一条用例管它）
   const money = (amount, text) => shape.makeRecord({ role: 'admin', path: '/wallet', calls: [{ url: '/api/wallet', body: JSON.stringify({ amount }) }], page: { title: 'Wallet', css: '', docAttrs: '', bodyClass: '', html: '<b>' + text + '</b>' }, star });
   const m = single(money(1234.56, '1,234.56'), money(9000001.5, '9,000,001.50'));
   assert.equal(m.stats.blanked, 1);
   assert.equal(bare(shape.fillShape(m, { json: [{ amount: 42.5 }], pathSegs: [], scrub: null }).html), '<b></b>', 'empty: the visitor is not shown an amount of somebody else');
+  const m2 = single(money(1234.56, '1,234.56'), money(9000001.5, '9,000,001.50'), { text: true });
+  assert.deepEqual([m2.stats.blanked, m2.stats.nums], [0, 1]);
+  assert.equal(bare(shape.fillShape(m2, { json: [{ amount: 42.5 }], pathSegs: [], scrub: null }).html), '<b>42.50</b>', 'with it on: the visitor’s own amount, written the way the page writes it');
   // 正文一类的长文字（不做成槽）截出来的摘要
   const long = 'This is the opening of a long description that the page cuts off after a few words. '.repeat(4);
   const notes = (note, text) => shape.makeRecord({ role: 'admin', path: '/notes', calls: [{ url: '/api/notes', body: JSON.stringify({ id: 7, body: note }) }], page: { title: 'Notes', css: '', docAttrs: '', bodyClass: '', html: '<h1>Notes</h1><p class="preview">' + text + '</p>' }, star });
   const n1 = single(notes(long, long.slice(0, 50)), notes('Xybcccccqz', 'Xybcccccqz'));
   assert.ok(n1.stats.blanked === 1 && bare(shape.fillShape(n1, { json: [{ id: 7, body: 'x'.repeat(300) }], pathSegs: [], scrub: null }).html) === '<h1>Notes</h1><p class="preview"></p>', 'the excerpt is left empty');
   assert.equal(pair(notes(long, long.slice(0, 50)), notes('A completely different description written by somebody else with other words', 'A completely different description written by s')).stats.blanked, 1);
+});
+
+test('numbers the page writes in its own way — thousands separators, a fixed number of decimals, a percent sign, a plus in front of a positive number, with fixed text around them — are slots too: the two collections must agree on which value it is and on the way of writing; the visitor sees his own value written the same way', () => {
+  // 这一条里的两份都开着认（RBI_SHAPE_TEXT：这里给 text: true）。缺省是关的——关着时这种格子照旧留空，见上一条用例
+  const on = { text: true }, pair = (a, b) => shape.extract(a, b, 'pair', Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480 }, on)), single = (a, b) => shape.extract(a, b, 'single', Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480, perturbed: true }, on));
+  const money = (n) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); // 1,234.56、42.00
+  const pct = (n) => (n * 100).toFixed(1) + '%'; // 12.5%
+  // 一格一个标签（h2、p、b、i）：挨着的同一种元素有三四个、其中两个带着数据，会被当成“对不上数组的数据行”整串留空（见 tree.js 的 rowsChain）
+  const page = (w) => `<h2 class="bal">Balance: ${money(w.balance)}</h2><p class="rate">Success rate ${pct(w.rate)}</p><b class="chg">Change: ${w.change > 0 ? '+' : ''}${money(w.change)}</b><i class="score">Score ${w.score}</i>`;
+  const wallet = (me, w, html) => shape.makeRecord({ role: me.role, path: '/wallet', page: { title: 'Wallet', css: '', docAttrs: '', bodyClass: '', html: html || page(w) }, calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/wallet', body: JSON.stringify(w) }], star });
+  const fill = (s, w) => bare(shape.fillShape(s, { json: [meOf(WW), w], pathSegs: [], scrub: null }).html);
+  // 整页里的（不在列表行里）
+  const s = pair(wallet(ZS, { balance: 1234.56, rate: 0.125, change: 12.5, score: 700 }), wallet(LS, { balance: 234.5, rate: 0.2, change: -7.25, score: 900 }));
+  assert.deepEqual([s.stats.lists, s.stats.blanked, s.stats.nums], [0, 0, 3], 'nothing is left empty; three cells are numbers written the page’s way: ' + s.notes.join(' | '));
+  noSecrets(JSON.stringify(s));
+  assert.ok(!JSON.stringify(s).includes('1,234') && !JSON.stringify(s).includes('234.50') && !JSON.stringify(s).includes('7.25'), 'no digit of either account is in the shape');
+  assert.equal(fill(s, { balance: 42, rate: 0.0567, change: -3, score: 400 }), '<h2 class="bal">Balance: 42.00</h2><p class="rate">Success rate 5.7%</p><b class="chg">Change: -3.00</b><i class="score">Score 400</i>', 'his own values, written the way the page writes them (a negative number never gets the plus)');
+  assert.equal(fill(s, { rate: 0.5, change: 0, score: 1 }), '<h2 class="bal">Balance: </h2><p class="rate">Success rate 50.0%</p><b class="chg">Change: 0.00</b><i class="score">Score 1</i>', 'a value he has no number for: the cell is empty, the others are filled (zero does not get the plus)');
+  assert.equal(fill(JSON.parse(JSON.stringify(s)), { balance: 42, rate: 0.0567, change: -3, score: 400 }), '<h2 class="bal">Balance: 42.00</h2><p class="rate">Success rate 5.7%</p><b class="chg">Change: -3.00</b><i class="score">Score 400</i>', 'the shape as it comes back from disk (written while the switch was on) fills the same with the switch off: filling reads only what the slot itself recorded');
+  // 同一个账号收两次，第二份的数据换过了
+  const one = single(wallet(ZS, { balance: 1234.56, rate: 0.125, change: 12.5, score: 700 }), wallet(ZS, { balance: 9000001.5, rate: 0.5, change: -9000002.25, score: 9000003 }));
+  assert.deepEqual([one.stats.blanked, one.stats.nums], [0, 3], one.notes.join(' | '));
+  assert.equal(fill(one, { balance: 42, rate: 0.0567, change: -3, score: 400 }), '<h2 class="bal">Balance: 42.00</h2><p class="rate">Success rate 5.7%</p><b class="chg">Change: -3.00</b><i class="score">Score 400</i>');
+  // 列表行里的：每一行拿它自己的答复再核一遍
+  const deals = (me, list) => shape.makeRecord({ role: me.role, path: '/deals', page: { title: 'Deals', css: '', docAttrs: '', bodyClass: '', html: `<table><tbody>${list.map((it) => `<tr><td>${it.name}</td><td class="amt">${money(it.amount)}</td><td class="pct">${pct(it.rate)}</td></tr>`).join('')}</tbody></table>` }, calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/deals', body: JSON.stringify({ deals: list }) }], star });
+  const r = pair(deals(ZS, [{ name: 'Alpha', amount: 1234567.5, rate: 0.125 }, { name: 'Beta', amount: 9876, rate: 0.5 }, { name: 'Gamma', amount: 42, rate: 0.333 }]), deals(LS, [{ name: 'Delta', amount: 2345678, rate: 0.25 }, { name: 'Epsilon', amount: 1234.25, rate: 0.075 }]));
+  assert.deepEqual([r.stats.lists, r.stats.blanked, r.stats.nums], [1, 0, 2], 'a list; its two number cells are slots: ' + r.notes.join(' | '));
+  noSecrets(JSON.stringify(r));
+  assert.equal(fill(r, { deals: [{ name: 'Zeta', amount: 7, rate: 0.5 }, { name: 'Eta', amount: 1234567.891, rate: 1 }] }), '<table><tbody><tr><td>Zeta</td><td class="amt">7.00</td><td class="pct">50.0%</td></tr><tr><td>Eta</td><td class="amt">1,234,567.89</td><td class="pct">100.0%</td></tr></tbody></table>', 'each row with its own values, rounded the way the page rounds');
+  // 好几个值都说得通：整页里的说不清是哪一个，留空；行里的都记上，这个人的这几个值一样才填，不一样留空
+  const both = (w) => `<b>${money(w.amount)}</b>`;
+  const amb = pair(wallet(ZS, { amount: 1234.56, mirror: 1234.56 }, both({ amount: 1234.56 })), wallet(LS, { amount: 234.5, mirror: 234.5 }, both({ amount: 234.5 })));
+  assert.deepEqual([amb.stats.blanked, amb.stats.nums], [1, 0], 'two values explain the text in both collections');
+  const twins = (me, list) => shape.makeRecord({ role: me.role, path: '/deals', page: { title: 'Deals', css: '', docAttrs: '', bodyClass: '', html: `<ul>${list.map((it) => `<li><i>${it.name}</i><b>${money(it.amount)}</b></li>`).join('')}</ul>` }, calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/deals', body: JSON.stringify({ deals: list }) }], star });
+  const tw = pair(twins(ZS, [{ name: 'Alpha', amount: 1234.56, mirror: 1234.56 }, { name: 'Beta', amount: 9876, mirror: 9876 }]), twins(LS, [{ name: 'Delta', amount: 234.5, mirror: 234.5 }, { name: 'Epsilon', amount: 1234.25, mirror: 1234.25 }]));
+  assert.deepEqual([tw.stats.lists, tw.stats.nums], [1, 1], tw.notes.join(' | '));
+  assert.equal(fill(tw, { deals: [{ name: 'Zeta', amount: 7, mirror: 7 }, { name: 'Eta', amount: 8, mirror: 9 }] }), '<ul><li><i>Zeta</i><b>7.00</b></li><li><i>Eta</i><b></b></li></ul>', 'the same in both places: filled; not the same: empty');
+  // 两份的写法对不上（一边固定两位小数、一边照值自己的小数位）：不是槽，留空。
+  // 值自己的小数位正好是页面写的那几位时，两种写法分不出来（12.50 也可能是值自己就有两位）：按“照值自己的”算，下一条用例的 raw 里另说
+  const fixed = (w) => `<b>${money(w.balance)}</b>`, raw = (w) => `<b>${w.balance.toLocaleString('en-US')}</b>`;
+  const mixed = pair(wallet(ZS, { balance: 12.5 }, fixed({ balance: 12.5 })), wallet(LS, { balance: 234.5 }, raw({ balance: 234.5 }))).stats;
+  assert.deepEqual([mixed.blanked, mixed.nums], [1, 0], 'the two collections do not agree on the way of writing: not a slot');
+  const same = pair(wallet(ZS, { balance: 1234567.5 }, raw({ balance: 1234567.5 })), wallet(LS, { balance: 2345.5 }, raw({ balance: 2345.5 })));
+  assert.deepEqual([same.stats.blanked, same.stats.nums], [0, 1], 'both write the value with its own decimals and thousands separators: a slot');
+  assert.equal(bare(shape.fillShape(same, { json: [meOf(WW), { balance: 9876543.21 }], pathSegs: [], scrub: null }).html), '<b>9,876,543.21</b>', 'as many decimals as the value has');
+  for (const wrap of [(n) => 'v' + n, (n) => n + '.5', (n) => n + ' / ' + n]) {
+    const st = pair(wallet(ZS, { balance: 1234.56 }, wrap(money(1234.56))), wallet(LS, { balance: 234.5 }, wrap(money(234.5)))).stats;
+    assert.deepEqual([st.blanked, st.nums], [1, 0], 'not one number on its own: left empty — ' + wrap('X'));
+  }
+  // 一段文字里哪个是数：千分位、小数位、百分号；紧挨着别的字母数字的不算，一段里有两个的不算
+  assert.deepEqual(shape.num.split('Total 1,234.56 USD'), { pre: 'Total ', token: '1,234.56', suf: ' USD' });
+  assert.deepEqual(shape.num.split('rate 12.5%'), { pre: 'rate ', token: '12.5%', suf: '' });
+  for (const t of ['v1.50', '12345,678.90', '12,34', '1,234.56 / 9,876.00', 'Score 700', '1.2.3', '5-3.50-6', '']) assert.equal(shape.num.split(t), null, t);
+});
+
+test('a label the page writes from a field’s value (Running / Stopped from a status) in list rows is a slot too: the shape keeps the table “value → the text the page writes”, learned from the rows of both collections — at least two values, each seen in two rows or on both sides; the values go in as digests. The visitor’s rows show his own status the page’s way; a value that is not in the table leaves the cell empty; two fields that both explain it must agree for him', () => {
+  const on = { text: true }, pair = (a, b) => shape.extract(a, b, 'pair', Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480 }, on)), single = (a, b) => shape.extract(a, b, 'single', Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480, perturbed: true }, on)); // 开着认（RBI_SHAPE_TEXT）；缺省关着时这一格照旧留空（见后面“大多是页面自己算出来的字”那一条）
+  const page = (rows) => `<ul>${rows.map((it) => `<li><b>${it.name}</b><small>${it.status === 'on' ? 'Running' : it.status === 'off' ? 'Stopped' : 'Paused'}</small></li>`).join('')}</ul>`;
+  const rec = (me, rows) => shape.makeRecord({ role: me.role, path: '/jobs', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/jobs', body: JSON.stringify({ jobs: rows }) }], page: { title: 'Jobs', css: '', docAttrs: '', bodyClass: '', html: page(rows) }, star });
+  const job = (id, name, status) => ({ id, name, status });
+  const s = pair(rec(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(103, 'Gamma', 'on'), job(104, 'Delta', 'off')]), rec(LS, [job(108, 'Epsilon', 'on'), job(109, 'Zeta', 'off')]));
+  assert.deepEqual([s.stats.lists, s.stats.enums, s.stats.blanked], [1, 1, 0], 'the list stays and the status cell is a slot: ' + s.notes.join(' | '));
+  assert.ok(!JSON.stringify(s).includes('"on"') && !JSON.stringify(s).includes('"off"'), 'the values themselves are not in the shape — only their digests and the text the page writes');
+  assert.equal(bare(shape.fillShape(s, { json: [meOf(WW), { jobs: [job(177, 'Theta', 'off'), job(188, 'Eta', 'on'), job(199, 'Iota', 'paused')] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Theta</b><small>Stopped</small></li><li><b>Eta</b><small>Running</small></li><li><b>Iota</b><small></small></li></ul>', 'his own statuses written the page’s way; a value that is not in the table: empty');
+  // 每个值只见过一次的：说不上“同一个值写出来是一样的字”，认不出对照表，照旧留空
+  const once = pair(rec(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off')]), rec(LS, [job(108, 'Epsilon', 'hold'), job(109, 'Zeta', 'wait')]));
+  assert.deepEqual([once.stats.lists, once.stats.enums, once.stats.blanked], [1, 0, 1], 'four values, each seen once: no table');
+  // 两个字段都说得通（状态，和跟着状态走的“是否开着”）：都记上；这个人在两处写出来的字不一样就留空
+  const twin = (id, name, status) => ({ id, name, status, enabled: status === 'on' });
+  const rec2 = (me, rows) => shape.makeRecord({ role: me.role, path: '/jobs', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/jobs', body: JSON.stringify({ jobs: rows }) }], page: { title: 'Jobs', css: '', docAttrs: '', bodyClass: '', html: page(rows) }, star });
+  const two = pair(rec2(ZS, [twin(101, 'Alpha', 'on'), twin(102, 'Beta', 'off'), twin(103, 'Gamma', 'on')]), rec2(LS, [twin(108, 'Epsilon', 'on'), twin(109, 'Zeta', 'off')]));
+  assert.deepEqual([two.stats.lists, two.stats.enums, two.stats.blanked], [1, 1, 0], 'one cell, two candidate fields: ' + two.notes.join(' | '));
+  assert.equal(bare(shape.fillShape(two, { json: [meOf(WW), { jobs: [{ id: 177, name: 'Theta', status: 'on', enabled: false }, { id: 188, name: 'Eta', status: 'off', enabled: false }] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Theta</b><small></small></li><li><b>Eta</b><small>Stopped</small></li></ul>', 'the two fields disagree for his first row: empty; agree for the second: filled');
+  // 没开（RBI_SHAPE_TEXT 缺省）：跟原来一样——这一格留空
+  const off = shape.extract(rec(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off')]), rec(LS, [job(108, 'Epsilon', 'on'), job(109, 'Zeta', 'off')]), 'pair', { shape: shapePath, pathShape: '/projects', tzMin: 480 });
+  assert.deepEqual([off.stats.lists, off.stats.enums, off.stats.blanked], [1, 0, 1], 'with it off: the cell is left empty, as before');
+  assert.equal(bare(shape.fillShape(off, { json: [meOf(WW), { jobs: [job(177, 'Theta', 'on')] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Theta</b><small></small></li></ul>');
+  // 开着也不动的两种：每一行写的字都一样的（固定的字）；写出来的字里带着答复里的值的（拼出来的）——照旧留空
+  const withPage = (htmlOf) => (me, rows) => shape.makeRecord({ role: me.role, path: '/jobs', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/jobs', body: JSON.stringify({ jobs: rows }) }], page: { title: 'Jobs', css: '', docAttrs: '', bodyClass: '', html: htmlOf(rows) }, star });
+  const fixedPage = withPage((rows) => `<ul>${rows.map((it) => `<li><b>${it.name}</b><i>Open</i></li>`).join('')}</ul>`), gluedPage = withPage((rows) => `<ul>${rows.map((it) => `<li><b>${it.name}</b><small>${it.name} is ${it.status === 'on' ? 'Running' : 'Stopped'}</small></li>`).join('')}</ul>`);
+  const rows = [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off')], more = [job(108, 'Epsilon', 'on'), job(109, 'Zeta', 'off')];
+  const keep = pair(fixedPage(ZS, rows), fixedPage(LS, more));
+  assert.deepEqual([keep.stats.enums, keep.stats.blanked], [0, 0], 'the same word on every row is fixed text, not a table');
+  assert.equal(bare(shape.fillShape(keep, { json: [meOf(WW), { jobs: [job(177, 'Theta', 'paused')] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Theta</b><i>Open</i></li></ul>', 'and stays there for a status the table never saw');
+  const glued = pair(gluedPage(ZS, rows), gluedPage(LS, more));
+  assert.deepEqual([glued.stats.enums, glued.stats.blanked], [0, 1], 'a label with an answer’s value in it: no table, left empty');
+  // 只有一个账号（线上的做法）：第二份是换了数据收的，状态都成了各不相同的假字，页面照它的缺省写法写。表从见得够多的值对出来：一份里两行以上，或者两份里都见过
+  const pert = perturb.create(); pert.keep = 'admin';
+  const swapped = (me, list) => { const d = pert.json({ jobs: list }); return shape.makeRecord({ role: me.role, path: '/jobs', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/jobs', body: JSON.stringify(d) }], page: { title: 'Jobs', css: '', docAttrs: '', bodyClass: '', html: page(d.jobs) }, star }); };
+  const four = [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(103, 'Gamma', 'on'), job(104, 'Delta', 'off')];
+  const solo = single(rec(ZS, four), swapped(ZS, four));
+  assert.deepEqual([solo.stats.lists, solo.stats.enums, solo.stats.blanked], [1, 1, 0], 'one account, the second collection with swapped data: ' + solo.notes.join(' | '));
+  assert.equal(bare(shape.fillShape(solo, { json: [meOf(WW), { jobs: [job(177, 'Theta', 'off'), job(188, 'Eta', 'on'), job(199, 'Iota', 'paused')] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Theta</b><small>Stopped</small></li><li><b>Eta</b><small>Running</small></li><li><b>Iota</b><small></small></li></ul>', 'his own statuses the page’s way; one the table never saw: empty');
+  const thrice = single(rec(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(103, 'Gamma', 'paused')]), swapped(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(103, 'Gamma', 'paused')]));
+  assert.deepEqual([thrice.stats.enums, thrice.stats.blanked], [0, 1], 'three values, each seen once: no table — left empty, as before');
 });
 
 test('numbers: shown as they are in the answer → slots (also inside links); an API address that embeds the account’s own id', () => {
@@ -539,6 +638,30 @@ test('a time the page writes out in its own way (2026/12/10 18:02:14, 12-10 18:0
   const mine = noon(12, 25);
   const o5 = shape.fillShape(clear, { json: [{ day: mine }, { day: mine }], pathSegs: [], scrub: null });
   assert.ok(bare(o5.html).includes('<b>' + day(mine) + '</b>'), 'the visitor’s month/day: ' + bare(o5.html));
+});
+
+test('a date written in Chinese with a zero-padded month and day (2026年01月05日), alone or with a time (2026年01月05日 08:05): a slot like the other ways of writing a date', () => {
+  const pad = (n) => (n < 10 ? '0' : '') + n;
+  const t = (mo, d, h, mi) => Date.UTC(2026, mo - 1, d, h - 8, mi, 0) / 1000; // 页面在东八区
+  const at = (sec) => { const x = new Date((sec + 480 * 60) * 1000); return { y: x.getUTCFullYear(), mo: x.getUTCMonth() + 1, d: x.getUTCDate(), h: x.getUTCHours(), mi: x.getUTCMinutes() }; };
+  const cn = (sec) => { const x = at(sec); return x.y + '年' + pad(x.mo) + '月' + pad(x.d) + '日'; }; // YYYY年MM月DD日
+  const cnt = (sec) => { const x = at(sec); return cn(sec) + ' ' + pad(x.h) + ':' + pad(x.mi); }; // YYYY年MM月DD日 HH:mm
+  const rec = (me) => shape.makeRecord({ role: 'admin', path: '/plan', calls: [{ url: '/auth/me', body: JSON.stringify(me) }], page: { title: 'Plan', css: '', docAttrs: '', bodyClass: '', html: '<b class="d">' + cn(me.born) + '</b><i class="t">' + cnt(me.seen) + '</i>' }, star });
+  const s = pair(rec({ id: 'u_1', display_name: 'Zhang San', role: 'admin', born: t(1, 5, 0, 0), seen: t(3, 9, 8, 5) }), rec({ id: 'u_2', display_name: 'Li Si', role: 'admin', born: t(11, 25, 0, 0), seen: t(2, 28, 14, 30) }));
+  assert.deepEqual([s.stats.dates, s.stats.blanked], [2, 0], 'both cells are time slots: ' + s.notes.join(' | '));
+  const HIM = { id: 'u_9', display_name: 'Wang Wu', role: 'admin', born: t(7, 8, 0, 0), seen: t(12, 1, 9, 3) };
+  assert.equal(bare(shape.fillShape(s, { json: [HIM], pathSegs: [], scrub: null }).html), '<b class="d">2026年07月08日</b><i class="t">2026年12月01日 09:03</i>', 'his own dates, padded the way the page pads them');
+});
+
+test('a row with nine cells of which two are text the page computes: those two cells are left empty and the other seven are filled with the visitor’s own values — two unmatched cells do not veto the row', () => {
+  const page = (rows) => `<table><tbody>${rows.map((it) => '<tr>' + [it.name, it.code, it.city, it.owner, it.status === 'on' ? 'Running' : 'Stopped', it.kind, it.team, it.note, it.status === 'on' ? 'Yes' : 'No'].map((c, i) => `<td class="c${i}">${c}</td>`).join('') + '</tr>').join('')}</tbody></table>`;
+  const rec = (me, rows) => shape.makeRecord({ role: me.role, path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/things', body: JSON.stringify({ things: rows }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: page(rows) }, star });
+  const row = (id, name, code, city, owner, status, kind, team, note) => ({ id, name, code, city, owner, status, kind, team, note });
+  const s = pair(rec(ZS, [row(101, 'Alpha', 'A-1001', 'Oslo', 'Zhang San', 'on', 'sensor', 'Core', 'First note'), row(102, 'Beta', 'A-1002', 'Lima', 'Zhang San', 'off', 'sensor', 'Core', 'Second note')]), rec(LS, [row(108, 'Delta', 'B-2001', 'Kyiv', 'Li Si', 'on', 'relay', 'Edge', 'Other note'), row(109, 'Epsilon', 'B-2002', 'Rome', 'Li Si', 'off', 'relay', 'Edge', 'Further note')]));
+  assert.deepEqual([s.stats.lists, s.stats.blanked], [1, 2], 'the list stays; two cells of the row are left empty: ' + s.notes.join(' | '));
+  assert.ok(!s.notes.some((n) => /blank-table|row-blanked/.test(n)), 'the row itself is not given up');
+  const out = bare(shape.fillShape(s, { json: [meOf(WW), { things: [row(177, 'Zeta', 'C-3001', 'Pune', 'Wang Wu', 'on', 'probe', 'Desk', 'His note')] }], pathSegs: [], scrub: null }).html);
+  assert.equal(out, '<table><tbody><tr><td class="c0">Zeta</td><td class="c1">C-3001</td><td class="c2">Pune</td><td class="c3">Wang Wu</td><td class="c4"></td><td class="c5">probe</td><td class="c6">Desk</td><td class="c7">His note</td><td class="c8"></td></tr></tbody></table>', out);
 });
 
 test('a clock that starts from the answer’s “server time” (with one account: the second collection’s start was moved to another day) is still a clock', () => {

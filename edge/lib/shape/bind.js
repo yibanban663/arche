@@ -1,5 +1,5 @@
 'use strict';
-// 两段文字怎么绑到接口答复上：原样、截取、时间、时钟、相对时间。不负责表格和列表。
+// 两段文字怎么绑到接口答复上：原样、截取、时间、时钟、相对时间、格式化过的数字。不负责表格和列表。
 module.exports = function (ops) {
 const html = ops.html;
 const crypto = ops.crypto;
@@ -75,7 +75,73 @@ function bindDiff(va, vb, ctx) {
     if (!hit) continue;
     return [].concat(pre ? [pre] : [], [hit], suf ? [suf] : []);
   }
-  return cutSlot(va, vb, ctx) || dateSlot(va, vb, ctx);
+  return cutSlot(va, vb, ctx) || dateSlot(va, vb, ctx) || numSlot(va, vb, ctx);
+}
+// ---------- 格式化过的数字 ----------
+// 两份上的字各是“一段字 + 一个数 + 一段字”（见 shape/num.js 的 split），前后的字两边相同；这个数是答复里同一个位置的值照同一种写法写出来的
+// → 数字槽 { k, ptr, num: 写法 }。两份的写法合不成一种的不算。整页里有好几个值都说得通的：说不清是哪一个，不算（这一格照旧留空）；
+// 行里的都记上（alt），拿每一行再核（见 tree.js 的 reconcile）。写法有两种都说得通的（小数位正好是值自己的）记成 numAlts，行里核；不在行里的按头一种
+const NUMY = /[.,%]/; // 快速筛：千分位、小数位、百分号一样都没有的字不归这里
+const NUM_LISTS = new WeakMap(); // 这一次对齐里两份各自的答复中所有的数：算一次记在 ctx 上
+function numListOf(ctx, side) {
+  let memo = NUM_LISTS.get(ctx);
+  if (!memo) NUM_LISTS.set(ctx, (memo = {}));
+  const key = side === 'B' ? 'b' : 'a';
+  if (memo[key]) return memo[key];
+  const out = [];
+  const walk = (v, k, ptr, key2, deny) => {
+    if (out.length >= 4000) return;
+    if (typeof v === 'number') { if (isFinite(v) && Math.abs(v) < 1e15) out.push({ k, ptr, v }); return; }
+    if (typeof v === 'string') { const n = ops.num.numberOf(v); if (isFinite(n) && !(deny && deny(key2, v))) out.push({ k, ptr, v: n }); return; } // 答复里写成数的一串字：页面把它当数用
+    if (Array.isArray(v)) { v.forEach((x, i) => walk(x, k, ptr + '/' + i, key2, deny)); return; }
+    if (v && typeof v === 'object') for (const name of Object.keys(v)) walk(v[name], k, ptr + '/' + escKey(name), name, deny);
+  };
+  if (ctx.rel) { // 行里：这个答复数组的各个元素，指针相对元素
+    const api = ctx.A.apis[ctx.arrK];
+    const deny = api ? ops.denyFor(api.pathname) : null;
+    for (const e of (side === 'B' ? ctx.elemsB : ctx.elemsA) || []) walk(e, ctx.arrK, '', '', deny);
+  } else {
+    (side === 'B' ? ctx.B : ctx.A).apis.forEach((api, k) => { // 整页：各个接口；同一个地址前面几次的答复也算（页面上的字可能是照早的那一次画的）
+      if (api.data === undefined) return;
+      const deny = ops.denyFor(api.pathname);
+      walk(api.data, k, '', '', deny);
+      for (const d of api.more || []) walk(d, k, '', '', deny);
+    });
+  }
+  memo[key] = out;
+  return out;
+}
+function numSlot(va, vb, ctx) {
+  if (!ctx.text) return null; // 没开（RBI_SHAPE_TEXT）：这种格子照旧留空
+  if (!NUMY.test(va) || !NUMY.test(vb)) return null;
+  const a = ops.num.split(va), b = ops.num.split(vb);
+  if (!a || !b || a.pre !== b.pre || a.suf !== b.suf) return null; // 数前后的字两边不一样：不是“固定文字包着一个数”
+  const values = (side) => { // 位置 → 这一份在这个位置上取到过的各个值
+    const m = new Map();
+    for (const c of numListOf(ctx, side)) { const l = m.get(c.k + ' ' + c.ptr); if (l) { if (l.length < 64 && !l.includes(c.v)) l.push(c.v); } else m.set(c.k + ' ' + c.ptr, [c.v]); }
+    return m;
+  };
+  const mine = values('A'), theirs = values('B');
+  const places = [];
+  for (const [key, la] of mine) {
+    const lb = theirs.get(key);
+    if (!lb) continue;
+    const both = [];
+    for (const v of la) {
+      const was = ops.num.ways(v, a.token);
+      if (!was.length) continue;
+      for (const v2 of lb) for (const y of ops.num.ways(v2, b.token)) for (const x of was) { const w = ops.num.merge(x, y); if (w && !both.some((z) => ops.num.same(z, w))) both.push(w); }
+    }
+    if (both.length) { const sp = key.indexOf(' '); places.push({ k: +key.slice(0, sp), ptr: key.slice(sp + 1), ways: ops.num.settle(both) }); }
+  }
+  if (!places.length) return null;
+  if (places.length > 1 && !ctx.rel) return null;
+  places.sort((x, y) => x.k - y.k || (x.ptr < y.ptr ? -1 : x.ptr > y.ptr ? 1 : 0));
+  const f = places[0], slot = { k: f.k, ptr: f.ptr, num: f.ways[0] };
+  if (f.ways.length > 1) slot.numAlts = f.ways.slice(1);
+  if (places.length > 1) slot.alt = places.slice(1).map((p) => [p.k, p.ptr].concat(p.ways.slice(0, 1)));
+  ctx.numSlots = (ctx.numSlots || 0) + 1;
+  return [].concat(a.pre ? [a.pre] : [], [slot], a.suf ? [a.suf] : []);
 }
 // 两边都是“时间写出来的字”（2026/12/10 18:02:14、12-10 18:02 这样的）：答复里同一个值（时间上的一刻）、同一种写法 → 时间槽 { k, ptr, date: 写法 }。
 // 写法从常见的那些里认，两份都得对得上。只认出一种才算数；认出好几种的（12/10 分不清是月日还是日月），在列表里再拿每一行核，不在列表里的不认。
@@ -402,6 +468,8 @@ const skMix = (kids) => { // 这一层里的元素各有哪几种骨架、各几
   ops.clockParse = clockParse;
   ops.clockKind = clockKind;
   ops.relSlot = relSlot;
+  ops.numSlot = numSlot;
+  ops.numListOf = numListOf;
   ops.alignText = alignText;
   ops.slotCount = slotCount;
   ops.DATEY = DATEY;

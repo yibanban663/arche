@@ -51,7 +51,7 @@ function fmtMs(ms, tpl, tzMin) {
   return zoneLib.format({ y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds() }, tpl);
 }
 // 常见的时间写法：月在前、日在前的都有（同一个值两种写法写出来一样的，只有月和日相同的日子）
-const DATE_TPLS = (() => { const out = ['HH:mm:ss', 'H:m:s', 'HH:mm', 'H:m', 'MMM D, YYYY', 'D MMM YYYY', 'MMM D, YYYY HH:mm', 'MMM D HH:mm', 'MMM D', 'D MMM']; for (const d of ['YYYY-MM-DD', 'YYYY-M-D', 'YYYY/MM/DD', 'YYYY/M/D', 'YYYY.MM.DD', 'YYYY年M月D日', 'MM-DD', 'M-D', 'MM/DD', 'M/D', 'MM.DD', 'DD/MM/YYYY', 'D/M/YYYY', 'DD-MM-YYYY', 'DD/MM', 'D/M', 'DD-MM', 'D-M', 'DD.MM']) { out.push(d); for (const t of ['HH:mm:ss', 'H:m:s', 'HH:mm', 'H:m']) { out.push(d + ' ' + t); out.push(d + 'T' + t); } } return out; })();
+const DATE_TPLS = (() => { const out = ['HH:mm:ss', 'H:m:s', 'HH:mm', 'H:m', 'MMM D, YYYY', 'D MMM YYYY', 'MMM D, YYYY HH:mm', 'MMM D HH:mm', 'MMM D', 'D MMM']; for (const d of ['YYYY-MM-DD', 'YYYY-M-D', 'YYYY/MM/DD', 'YYYY/M/D', 'YYYY.MM.DD', 'YYYY年M月D日', 'YYYY年MM月DD日', 'MM-DD', 'M-D', 'MM/DD', 'M/D', 'MM.DD', 'DD/MM/YYYY', 'D/M/YYYY', 'DD-MM-YYYY', 'DD/MM', 'D/M', 'DD-MM', 'D-M', 'DD.MM']) { out.push(d); for (const t of ['HH:mm:ss', 'H:m:s', 'HH:mm', 'H:m']) { out.push(d + ' ' + t); out.push(d + 'T' + t); } } return out; })();
 // 排查用：这一段字是不是答复里某个“时间上的一刻”照某种写法写出来的。只出个数和写法的名字：date=这一份对上的个数/另一份在同一个位置也对上的个数 写法
 function dateSource(ctx, ta, tb, tzMin) {
   // 只跟文字骨架相同的写法比（见 dateSlot），答复里的时刻列表算一次（见 dateListOf）：这一段是排查用的，不能比抠样子本身还贵
@@ -192,6 +192,20 @@ const ZONE_USED = new WeakMap();
 const zoneUsed = (q, side, rec) => { const u = ZONE_USED.get(q); if (u && u[side]) return u[side]; const api = rec.apis[q.zone[0]]; return zoneValue(api && api.data, q); };
 // zoneOf：时间槽的时区跟答复里的设置走的（s.zone = [接口, 指针]）时，给出这个人自己的时区名；没有、或不是时区名 → 这个人的说不清怎么填
 function slotGet(s, json, rel, tz, zoneOf) {
+  if (s.num) { // 格式化过的数字（见 bind.js 的 numSlot）：这个人的这个值，照认出的写法写出来。不是数：说不清怎么填（这一格留空）；几处候选对这个人的值写出来不一样的：说不清是哪一处
+    const one = (k, ptr, way) => { const n = ops.num.numberOf(getPtr(rel || json[k], ptr)); return isFinite(n) ? ops.num.write(n, way) : undefined; };
+    const v = one(s.k, s.ptr, s.num);
+    if (v === undefined) return v;
+    for (const alt of s.alt || []) { const w = one(alt[0], alt[1], alt.length > 2 ? alt[2] : s.num); if (w !== undefined && w !== v) return CLASH; }
+    return v;
+  }
+  if (s.enum) { // 页面照一个值写出来的字（见 tree.js 的 enumCells）：这个人的这个值在对照表里才写；不在：说不清怎么写（这一格留空）。几处候选写出来的字不一样的：说不清是哪一处
+    const one = (q) => { const raw = getPtr(rel || json[q.k], q.ptr); if (raw === null || raw === undefined || typeof raw === 'object') return undefined; const key = ops.groupId(ops.sortKey(raw, tz) || ['x', String(raw)]); const hit = q.enum.find((e) => e[0] === key); return hit ? hit[1] : undefined; };
+    const v = one(s);
+    if (v === undefined) return v;
+    for (const alt of s.alt || []) { const w = one({ k: alt[0], ptr: alt[1], enum: alt[2] }); if (w !== undefined && w !== v) return CLASH; }
+    return v;
+  }
   const zone = s.date && s.zone ? (zoneOf ? zoneOf(s) : null) : null;
   const one = (k, ptr, cut, tf, date) => {
     const raw = getPtr(rel || json[k], ptr);

@@ -92,6 +92,7 @@ const KEEP_MS = whole('RBI_KEEP_PAGE_MS', 20000), KEEP_MAX = whole('RBI_KEEP_PAG
 const PREFETCH = process.env.RBI_PREFETCH === '1'; // 预取：访客的鼠标指着站内链接，先把那一页填好留着（见下面“预取”）。缺省关
 const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、这个角色还没走过的页，直接输地址来时按人收一次（见 pageAllowed）。缺省关
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
+const SHAPE_TEXT = process.env.RBI_SHAPE_TEXT === '1'; // 样子里认“页面自己写出来的字”：格式化过的数字、列表行里照一个值写出来的字（见 docs/EDGE.md“页面自己写出来的字”）。缺省关：这些格子照旧留空
 const TEST_SESSIONS = process.env.RBI_TEST_SESSIONS === '1'; // 只在试运行（只绑回环）时有：压测用的会话接口
 const SHAPES = process.env.RBI_SHAPES !== '0'; // 登录后按角色留样子（缺省开）
 const SHAPE_RETRY_MS = int('RBI_SHAPE_RETRY_MS', 600000); // 抠不干净的页面过多久再试
@@ -774,6 +775,7 @@ if (SHAPES) {
       reachWaitMs: int('RBI_REACH_WAIT_MS', 30000), reachMax: int('RBI_REACH_MAX', 3), // 直达兜底：同一条路径试过一次多久里不再试、每个角色每分钟最多试几次
     star: isStar,
     scrub: (t) => scrubText(t),
+    text: SHAPE_TEXT,
     collect: (actor, full, actions, perturb, opts) => collectRecorded(actor, full, actions, perturb, opts),
     debug: process.env.RBI_DEBUG === '1',
     fetch: (actor, url, held) => fetchJson(actor, url, held),
