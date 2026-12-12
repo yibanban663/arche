@@ -10,6 +10,7 @@
   var META = function (name) { var m = document.querySelector('meta[name="' + name + '"]'); return m ? (m.getAttribute('content') || '') : ''; };
   var LOGIN = META('rbi-mode') === 'login';
   var HELD = META('rbi-held') === '1'; // 空壳页面：只给看，不收操作
+  var WARM = META('rbi-prefetch') === '1'; // 预取（docs/EDGE.md“预取”）：边缘开着，鼠标指着站内链接就先把那一页要来留着，点下去直接换上来
   var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
   var pending = []; // 自这一页以来访客做过、还没换成新 DOM 的操作
   var version = 0; // 访客每做一步加一（换 DOM 自己的整理不算）：发出去之后访客又动了，回来要再发一次
@@ -19,6 +20,14 @@
   var bar = null, toast = null, toastT = null, busyRule = null;
   var prevAttrs = { html: [], body: [] };
   var SKIP = { SCRIPT: 1, NOSCRIPT: 1, TEMPLATE: 1, META: 1 };
+  // 预取（WARM 开着才有）：
+  //   warmed    路径 → { at, j }：预取来的那一页，留着给他点的那一下（只用一次；留着的最多 WARM_KEEP 页）
+  //   warmAt    路径 → 上一次预取是什么时候：一条路径 WARM_WAIT 里只要一次（那一份被他用掉了就不算）
+  //   mySkel    手上这一份是预取来的那一页时它的骨架（只有标签）：点的时候带回去——他是自己换上来的，边缘那边不一定记着
+  //   warmOff   连着三次要不到：这一份文档里不再要（不出声，不影响他真点）
+  //   refreshed 预取来的那一页换上来之后，悄悄换成重新取的那一份的次数（见 refresh）
+  var warmed = {}, warmAt = {}, warmOrder = [], warmKept = 0, warmFail = 0, warming = 0, warmOff = !WARM, dwellT = null, mySkel = null, refreshed = 0, docGen = 0;
+  var WARM_WAIT = 5000, WARM_MAX = 2, WARM_KEEP = 12, WARM_FRESH = 800, DWELL = 50; // WARM_FRESH：预取来的那一页多久之内算“刚取的”，不用再要一份
 
   // 元素的结构位置：从 body 往下数子元素的序号（与引擎的 pathOf 同一算法）。不用元素编号：编号按出现先后发，
   // 前面多一个少一个元素就整体错位；结构位置只看目标自己这条线上的兄弟次序
@@ -127,7 +136,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -144,7 +153,7 @@
     var actions = pending.map(bare);
     sent = version;
     lastSent = actions.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); });
-    call('/rbi/act', { base: base, actions: actions }).then(function (o) {
+    call('/rbi/act', { base: base, actions: actions, skel: mySkel || undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）
       if (expired(o.status)) return;
       if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
@@ -156,6 +165,8 @@
     nav = nav || 'push';
     if (busy) { queued = { p: p, nav: nav, back: back }; return; } // 手上这一次还没完：记下，完了就去（以前直接丢掉：点了没反应）
     if (leaving) return;
+    var kept = back ? null : takeWarmed(p); // 预取来的那一页还在、还能用：就是它，不用再要（浏览器的前进、后退不算：那是要回到刚离开的那一页）
+    if (kept) { apply(kept.j, [], nav, kept.j.skel); refresh(p, kept); return; }
     busy = true; show(true);
     call('/rbi/page?path=' + encodeURIComponent(p) + (back ? '&back=1' : '')).then(function (o) {
       if (expired(o.status)) return;
@@ -171,6 +182,86 @@
     var q = queued;
     if (q) { queued = null; go(q.p, q.nav, q.back); return; }
     if (version === sent || HELD || !pending.length) show(false); else flush();
+  }
+  // 预取来的那一页：还在的话拿走（只用一次）。放得太久了（过了边缘说它能用的时间）就不用，照常去要
+  function takeWarmed(p) {
+    var k = p.split('#')[0], w = warmed[k];
+    if (!w) return null;
+    delete warmed[k];
+    delete warmAt[k]; // 这一份他用了：这一条路径可以再预取
+    warmOrder = warmOrder.filter(function (x) { return x !== k; });
+    if (!(typeof w.j.ttl === 'number' && w.j.ttl > 0) || Date.now() - w.at > w.j.ttl) return null;
+    return w;
+  }
+  // 预取来的那一页放了一小会儿才点的（数据是那之前取的）：先换上来，再悄悄要一份重新取的（refresh：丢掉他自己短缓存里的那一份）。
+  // 取回的和手上这一份不一样、他还没在这一页上做什么，才换上去；一样就什么都不动。不出声、不亮进度条
+  // 两份填好的页面是不是一样。以下这些不算内容：边缘自己编的元素编号（每填一次重编）；时间那一格里的字（元素上带着 data-rbi-clock、
+  // data-rbi-live、data-rbi-tz、data-rbi-rel 的：填进去的是填的那一刻的时间，每填一次都不一样，页面上由这里的时钟自己走）
+  function samePage(a, b) {
+    var strip = function (h) {
+      var s = String(h).replace(/ data-xy-id="r[0-9]+"/g, ''), out = '', last = 0, m, skip = false, re = /<[^>]*>/g; // 一个标签一个标签走过去：时间那一格开头到下一个标签之间的字不要
+      while ((m = re.exec(s))) {
+        out += skip ? '' : s.slice(last, m.index);
+        skip = m[0].charAt(1) !== '/' && /\sdata-rbi-(?:clock|live|tz|rel)(?=[\s=>])/.test(m[0]);
+        out += m[0];
+        last = m.index + m[0].length;
+      }
+      return out + (skip ? '' : s.slice(last));
+    };
+    return strip(a) === strip(b);
+  }
+  function refresh(p, kept) {
+    if (Date.now() - kept.at < WARM_FRESH) return; // 刚取的：不用
+    var gen = docGen;
+    call('/rbi/page', { path: p, refresh: true }).then(function (o) {
+      if (leaving || o.status !== 200 || !o.j || o.j.ok !== true || typeof o.j.html !== 'string' || samePage(o.j.html, kept.j.html)) return;
+      if (leaving || docGen !== gen || busy || queued || pending.length || dirty().length || base.split('#')[0] !== p.split('#')[0]) return; // 这中间换过文档（他点过了、去别处又回来了）、手上有事在忙、有没发出去的输入：不换他手里的
+      apply(o.j, [], 'replace');
+      refreshed++;
+    }, function () {});
+  }
+  // 预取：访客的鼠标指着哪个元素，里面那个“有真实去处的站内链接”就是他可能要去的页（和下面点按那一处同一个规矩）。去处就是手上这一页的不算
+  function linkOf(el) {
+    if (!WARM || !el || !el.closest) return null;
+    var a = el.closest('a'), href = a ? a.getAttribute('href') || '' : '', u = null;
+    try { u = href ? new URL(href, location.href) : null; } catch (x) { u = null; }
+    if (!u || u.origin !== location.origin || /^(?:#|javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href)) return null; // 这些一律不当去处
+    var p = u.pathname + u.search + u.hash;
+    if ((!u.hash && u.pathname === location.pathname && u.search === location.search) || p.split('#')[0] === base.split('#')[0]) return null; // 去处就是手上这一页
+    return p;
+  }
+  // 指着链接一小会儿（鼠标掠过的不算）就去要那一页。要到了留着给他点的那一下；要不到不出声——他真点的时候照常去要
+  function intent(el) {
+    if (!WARM || warmOff || busy || leaving || HELD || LOGIN || !el.isConnected) return;
+    var p = linkOf(el), k = p ? p.split('#')[0] : null, now = Date.now();
+    if (!k || (warmAt[k] && now - warmAt[k] < WARM_WAIT) || warming >= WARM_MAX) return; // 这一条路径刚要过；同时要着的不超过两个
+    warmAt[k] = now;
+    warming++;
+    var done = false, timer = setTimeout(function () { end(null); }, 15000); // 要的那一下一直没有回音：15 秒后不再占着名额
+    var end = function (o) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      warming--;
+      if (o && o.status === 200 && o.j && o.j.ok === true && typeof o.j.skel === 'string' && o.j.skel && typeof o.j.ttl === 'number') {
+        if (!warmed[k]) { warmOrder.push(k); if (warmOrder.length > WARM_KEEP) delete warmed[warmOrder.shift()]; }
+        warmed[k] = { at: now, j: o.j };
+        warmKept++;
+        warmFail = 0;
+      } else if (o && o.status === 204) warmFail = 0; // 这一页预取不了（还没有样子）：不算要不到
+      else warmFail++; // 没回音、出错的都算；401 是会话过期了，他真点的时候会知道
+      if (warmFail >= 3) warmOff = true; // 连着三次要不到：这一份文档里不再要
+    };
+    call('/rbi/page', { path: p, warm: true }).then(end, function () { end(null); });
+  }
+  // 鼠标指着、键盘聚焦到链接上、手指按到链接上，都算“可能要去”：过一小会儿还算，才真去要
+  function onIntent(e) {
+    var t = e.target;
+    if (t && t.nodeType !== 1) t = t.parentElement;
+    clearTimeout(dwellT);
+    if (!t) return;
+    var el = t;
+    dwellT = setTimeout(function () { intent(el); }, DWELL);
   }
   function setRoot(el, which, cls, attrs, style) {
     prevAttrs[which].forEach(function (n) { el.removeAttribute(n); });
@@ -196,8 +287,11 @@
       var st = document.createElement('style'); st.setAttribute('data-rbi', '1'); st.textContent = seg; head.appendChild(st);
     });
   }
-  // 换 DOM。actions = 换之前发出去的那串操作：页面没换地方时它们还得留着（下次从这一页重放要带上）
-  function apply(j, actions, nav) {
+  // 换 DOM。actions = 换之前发出去的那串操作：页面没换地方时它们还得留着（下次从这一页重放要带上）。
+  // skel = 这一份是预取来的那一页时它的骨架（见 takeWarmed）：手上换成了一份新的，上一份的骨架就不再算
+  function apply(j, actions, nav, skel) {
+    docGen++; // 换了一次文档（悄悄换上去的那一份要知道这中间换没换过，见 refresh）
+    mySkel = typeof skel === 'string' && skel ? skel : null;
     var focusId = null, focusPath = null, caret = null, typed = [], lost = 0;
     var ae = document.activeElement;
     if (ae && ae.getAttribute && ae !== document.body) { focusId = ae.getAttribute('data-xy-id'); focusPath = pathOf(ae); try { caret = ae.selectionEnd; } catch (e) { caret = null; } }
@@ -331,6 +425,13 @@
   }
   setInterval(function () { if (clocks.length) tick(); }, 1000);
   setInterval(function () { if (rels.length && !(relTick++ % 30)) tickRels(); }, 1000);
+
+  // 预取：鼠标指着链接（掠过的不算，见 onIntent）、键盘聚焦到链接上、手指按到链接上。只有边缘说了开着（文档里的 rbi-prefetch）才听
+  if (WARM) {
+    document.addEventListener('pointerover', onIntent, true);
+    document.addEventListener('focusin', onIntent, true);
+    document.addEventListener('touchstart', onIntent, true);
+  }
 
   // ① 链接：有真实去处的站内链接 = 去那一页；没有去处的（#）是页面上另有用处的，重放这次点按
   document.addEventListener('click', function (e) {

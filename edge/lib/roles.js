@@ -241,6 +241,16 @@ module.exports = function createRoleShapes(deps) {
     return Object.assign(page, { ok: true, path: full, held: !!held, filled: true });
   }
 
+  // ---------- 预取 ----------
+  // 访客可能要去某一页（固定脚本：鼠标指着链接），边缘先把这一页填好、按人留在短缓存里，他真点的时候直接换上来（见 edge.js 的 warmPage）。
+  //   只填样子已经有了、这次地址也记下过接口地址的页：不收页、不等正在收的样子、不碰后台（不占收页的名额，也不让谁让路）
+  //   回 null = 这一页预取不了，他真点的时候照常
+  function warm(actor, full, held, d) {
+    const st = S.shapes.get(key(roleOf(actor), spOf(full)));
+    if (!st || !st.ok || !st.shape.recipes[vkey(full)]) return null;
+    return Promise.resolve().then(() => d.filled(() => fill(actor, full, st.shape, held)));
+  }
+
   // ---------- 访客要某一页（没有点击、输入要重放）----------
   //   deps.perPerson(rec)   按人收页（现在的做法），rec.job 交回这一次的任务
   //   deps.filled(make)     填好的页，按人短时间留着
@@ -531,7 +541,7 @@ module.exports = function createRoleShapes(deps) {
   const start = () => { const p = precollect(); if (p && p.catch) p.catch((e) => D.log('precollect failed:', String((e && e.message) || e).slice(0, 120))); };
 
   return {
-    page, noteAction, whereTo, reachable, precollect, begin, stopBackground,
+    page, warm, noteAction, whereTo, reachable, precollect, begin, stopBackground,
     // 一份收下来的页面（不管抠不抠样子）：记下这个角色从它上面走得到哪些页。他看过的这一页本身也记下——重启以后也记得。
     // （清单里的页、这个角色却哪都没有链接通到它：原来只在这一次运行里记得，重启之后就成了 404）
     notePage: (actor, job) => { if (job && job.page && job.page.html) noteLinks(roleOf(actor), pageLinks(job.page.html, job.landed)); },
