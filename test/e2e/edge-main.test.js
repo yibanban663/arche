@@ -116,17 +116,16 @@ test('role shapes: the first visitor of a role triggers the collection, everyone
   assert.ok(d1.json.html.includes('href="/admin"'), 'the admin’s own navigation has the Admin link');
   const denied = await open(v1, '/admin');
   assert.equal(denied.status, 404, 'a path only the admin role has is not offered to the viewer');
-  // 这个角色还没有样子的页：两个人同时来。第一个来的人照常为他收一页（顺手抠样子），另一个等这一次；谁也拿不到第一个人那一页
+  // 这个角色还没有样子的页：两个人同时来。第一个来的人照常为他收一页（顺手抠样子），另一个等一小会儿；收一遍不止一小会儿，
+  // 他就照常为自己收一页，后台那一次当场让路（lib/roles.js“等样子的访客不一直等”）。谁也拿不到第一个人那一页
   const v2 = await stack.login('viewer2');
-  const vr0 = (await whole()).stats.renders;
   const [w1, w2] = await Promise.all([open(v1, '/projects'), open(v2, '/projects')]);
   for (const w of [w1, w2]) { assert.equal(w.status, 200, stack.tail()); assert.ok(NO_SCRIPT(w.json.html)); }
   assert.ok((w1.json.html.includes('Victor') && !w1.json.html.includes('Willow') && w2.json.html.includes('Willow') && !w2.json.html.includes('Victor')) || (w2.json.html.includes('Victor') && !w2.json.html.includes('Willow') && w1.json.html.includes('Willow') && !w1.json.html.includes('Victor')), 'each one gets his own rows and nobody else’s');
-  assert.ok(await stack.until(async () => { const x = await pageState('viewer', '/projects'); return x && !x.failed; }, 180000), 'the viewer gets a shape of his own role' + stack.tail());
-  assert.equal((await whole()).stats.renders - vr0, 2, 'one page for the first visitor + one more collection for the shape, however many people come' + stack.tail());
-  await sleep(5500);
-  const vp = await open(v1, '/projects');
+  await sleep(5500); // 他们自己那两份按人留的整页过期
+  const vp = await open(v1, '/projects'); // 他回来再打开一次（上一步里让了路的那一回是这时候补上的），停在这一页上等它的样子
   assert.ok(vp.json.html.includes('Victor') && !vp.json.html.includes('Alpha') && !/href="\/admin"/.test(vp.json.html), 'his page shows his rows and no admin navigation');
+  assert.ok(await stack.until(async () => { const x = await pageState('viewer', '/projects'); return x && !x.failed; }, 180000), 'the viewer gets a shape of his own role' + stack.tail());
   assert.equal((await open(v1, '/projects/proj_400')).status, 200);
   assert.ok(await stack.until(async () => { const x = await pageState('viewer', '/projects/*'); return !!x; }, 180000), 'detail shape of the viewer role' + stack.tail());
   await sleep(5500);
