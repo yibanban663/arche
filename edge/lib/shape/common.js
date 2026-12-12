@@ -70,6 +70,7 @@ function dateSource(ctx, ta, tb, tzMin) {
   }
   return ' date=' + hitA + '/' + hitBoth + (names.size ? ' ' + [...names].slice(0, 3).join('|') : '');
 }
+const skeleton = (t) => String(t == null ? '' : t).trim().slice(0, 24).replace(/[0-9]/g, '9').replace(/[a-z]/g, 'a').replace(/[A-Z]/g, 'A').replace(/\p{Script=Han}/gu, 'C').replace(/[\u3040-\u30ff]/g, 'J').replace(/\s+/g, '_').replace(/[^9aACJ.,:;/%+\-_()#@*]/g, 'x'); // 一段字长什么样：数字 9、小写 a、大写 A、汉字 C、假名 J、空白 _，常用的标点留着，别的都是 x（排查用：看不出写了什么）
 function describe(ctx, at) {
   try {
     const keyName = (ptr) => { const last = String(ptr).split('/').pop(); return /^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(last) ? last : '#'; }; // 位置的最后一段是键名才给看
@@ -149,7 +150,7 @@ function describe(ctx, at) {
         }
       }
     }
-    return 'node=' + head(a) + (head(b) !== head(a) ? '/' + head(b) : '') + (attr ? ' attr=@' + attr : '') + ' len=' + ta.trim().length + '/' + tb.trim().length
+    return 'node=' + head(a) + (head(b) !== head(a) ? '/' + head(b) : '') + (attr ? ' attr=@' + attr : '') + ' len=' + ta.trim().length + '/' + tb.trim().length + ' shape=' + skeleton(ta) + '/' + skeleton(tb)
       + ' kids=' + (a && a.tag ? shapeKids(a).length : '-') + '/' + (b && b.tag ? shapeKids(b).length : '-')
       + (ta.trim() ? ' sameCI=' + (ta.trim().toLowerCase() === tb.trim().toLowerCase()) + ' fakeInB=' + FAKE_STR.test(tb) + ' fakeNumInB=' + FAKE_NUM.test(tb) + ' inJsonCI=' + low.has(ta.trim().toLowerCase()) + ' kind=' + kind(ta.trim()) + '/' + kind(tb.trim()) : '')
       + ' arrays=' + arrs.length + (arrs.length ? ' lens=' + arrs.slice(0, 8).join(',') : '')
@@ -367,6 +368,7 @@ function findJson(t, ctx) {
   ops.FAKE_STR = FAKE_STR;
   ops.kindOf = kindOf;
   ops.script = script;
+  ops.skeleton = skeleton;
   ops.DATE_TPLS = DATE_TPLS;
   ops.pageNote = pageNote;
   ops.CLASH = CLASH;

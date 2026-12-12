@@ -242,6 +242,7 @@ function fillShape(shape, { json, pathSegs, scrub }) {
         const first = v.find((s) => typeof s === 'string') || '';
         const inSite = first.startsWith('/') && !first.startsWith('//'); // 只允许填回模板里已经有的那种站内路径
         raw = v.map((s) => (typeof s === 'string' ? s : isUrl ? (inSite ? piece(fromSlot(s)) : '') : fromSlot(s))).join('');
+        if (name === 'class') raw = raw.replace(/\s+/g, ' ').trim(); // 类名里照对照表写的那一段可以是空的（这个人的值不在表里）：多出来的空格去掉
       } else if (v && typeof v === 'object' && v.rel) { // 相对时间的一格：这个人自己的时间值（毫秒）、各种单位的写法记在元素上，字由访客的脚本照他的时间写
         if (ops.slotGet(v, json, rel, tz, zoneOf) === ops.CLASH) { unbound++; continue; } // 几处候选对这个人说的不一样：说不清
         const ms = ops.epochMs(getPtr(rel || json[v.k], v.ptr), tz, true); // 取原来的值（slotGet 给的是写出来的字，时间值在这儿要的是数或者 ISO 写法）

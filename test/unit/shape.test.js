@@ -240,8 +240,9 @@ test('numbers the page writes in its own way — thousands separators, a fixed n
   // 两份的写法对不上（一边固定两位小数、一边照值自己的小数位）：不是槽，留空。
   // 值自己的小数位正好是页面写的那几位时，两种写法分不出来（12.50 也可能是值自己就有两位）：按“照值自己的”算，下一条用例的 raw 里另说
   const fixed = (w) => `<b>${money(w.balance)}</b>`, raw = (w) => `<b>${w.balance.toLocaleString('en-US')}</b>`;
-  const mixed = pair(wallet(ZS, { balance: 12.5 }, fixed({ balance: 12.5 })), wallet(LS, { balance: 234.5 }, raw({ balance: 234.5 }))).stats;
+  const mixedAll = pair(wallet(ZS, { balance: 12.5 }, fixed({ balance: 12.5 })), wallet(LS, { balance: 234.5 }, raw({ balance: 234.5 }))), mixed = mixedAll.stats;
   assert.deepEqual([mixed.blanked, mixed.nums], [1, 0], 'the two collections do not agree on the way of writing: not a slot');
+  assert.ok(mixedAll.notes.some((n) => n.includes('shape=99.99/999.9')), 'for looking into it, the note says what shape the text has (digits 9), never the text: ' + mixedAll.notes.join(' | '));
   const same = pair(wallet(ZS, { balance: 1234567.5 }, raw({ balance: 1234567.5 })), wallet(LS, { balance: 2345.5 }, raw({ balance: 2345.5 })));
   assert.deepEqual([same.stats.blanked, same.stats.nums], [0, 1], 'both write the value with its own decimals and thousands separators: a slot');
   assert.equal(bare(shape.fillShape(same, { json: [meOf(WW), { balance: 9876543.21 }], pathSegs: [], scrub: null }).html), '<b>9,876,543.21</b>', 'as many decimals as the value has');
@@ -286,6 +287,8 @@ test('a label the page writes from a field’s value (Running / Stopped from a s
   assert.equal(bare(shape.fillShape(keep, { json: [meOf(WW), { jobs: [job(177, 'Theta', 'paused')] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Theta</b><i>Open</i></li></ul>', 'and stays there for a status the table never saw');
   const glued = pair(gluedPage(ZS, rows), gluedPage(LS, more));
   assert.deepEqual([glued.stats.enums, glued.stats.blanked], [0, 1], 'a label with an answer’s value in it: no table, left empty');
+  assert.ok(glued.notes.some((n) => n.includes('blank-kinds') && n.includes('Aaaa_aa_Aaaaaaa x2')), 'for looking into it, the notes say what shape the rows’ texts have (upper case A, lower case a, blank _) and how many rows each, never the text itself: ' + glued.notes.join(' | '));
+  assert.ok(!glued.notes.join(' ').includes('Alpha') && !glued.notes.join(' ').includes('Running'), 'no text in the notes');
   // 只有一个账号（线上的做法）：第二份是换了数据收的，状态都成了各不相同的假字，页面照它的缺省写法写。表从见得够多的值对出来：一份里两行以上，或者两份里都见过
   const pert = perturb.create(); pert.keep = 'admin';
   const swapped = (me, list) => { const d = pert.json({ jobs: list }); return shape.makeRecord({ role: me.role, path: '/jobs', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/jobs', body: JSON.stringify(d) }], page: { title: 'Jobs', css: '', docAttrs: '', bodyClass: '', html: page(d.jobs) }, star }); };
@@ -295,6 +298,31 @@ test('a label the page writes from a field’s value (Running / Stopped from a s
   assert.equal(bare(shape.fillShape(solo, { json: [meOf(WW), { jobs: [job(177, 'Theta', 'off'), job(188, 'Eta', 'on'), job(199, 'Iota', 'paused')] }], pathSegs: [], scrub: null }).html), '<ul><li><b>Theta</b><small>Stopped</small></li><li><b>Eta</b><small>Running</small></li><li><b>Iota</b><small></small></li></ul>', 'his own statuses the page’s way; one the table never saw: empty');
   const thrice = single(rec(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(103, 'Gamma', 'paused')]), swapped(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(103, 'Gamma', 'paused')]));
   assert.deepEqual([thrice.stats.enums, thrice.stats.blanked], [0, 1], 'three values, each seen once: no table — left empty, as before');
+});
+
+test('a badge: the element around a label the page writes from a value carries a class that follows the same value (badge on / badge off). The classes every row has stay as they are; the ones that follow the value go into the same kind of table and are written back for the visitor with his own value. A class that is the same on every row, one that does not follow the value, or one that is not the page’s own is not touched', () => {
+  const on = { text: true }, pair = (a, b) => shape.extract(a, b, 'pair', Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480 }, on)); // 开着认（RBI_SHAPE_TEXT）
+  const pageOf = (clsOf) => (rows) => `<ul>${rows.map((it) => `<li><b>${it.name}</b><i class="${clsOf(it)}">${it.status === 'on' ? 'Running' : it.status === 'off' ? 'Stopped' : 'Paused'}</i></li>`).join('')}</ul>`;
+  const mk = (me, rows, clsOf) => shape.makeRecord({ role: me.role, path: '/jobs', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(me)) }, { url: '/api/jobs', body: JSON.stringify({ jobs: rows }) }], page: { title: 'Jobs', css: '', docAttrs: '', bodyClass: '', html: pageOf(clsOf)(rows) }, star });
+  const job = (id, name, status) => ({ id, name, status });
+  const fill = (s, list) => bare(shape.fillShape(s, { json: [meOf(WW), { jobs: list }], pathSegs: [], scrub: null }).html);
+  const rows = [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(103, 'Gamma', 'on'), job(104, 'Delta', 'off')], more = [job(108, 'Epsilon', 'on'), job(109, 'Zeta', 'off')];
+  const mine = [job(177, 'Theta', 'off'), job(188, 'Eta', 'on'), job(199, 'Iota', 'paused')];
+  const s = pair(mk(ZS, rows, (it) => 'tag tag-' + it.status), mk(LS, more, (it) => 'tag tag-' + it.status));
+  assert.deepEqual([s.stats.enums, s.stats.blanked], [1, 0], s.notes.join(' | '));
+  assert.equal(fill(s, mine), '<ul><li><b>Theta</b><i class="tag tag-off">Stopped</i></li><li><b>Eta</b><i class="tag tag-on">Running</i></li><li><b>Iota</b><i class="tag"></i></li></ul>', 'his own status and the class that goes with it; a status the table never saw: only the class every row has');
+  assert.ok(!JSON.stringify(s).includes('"on"') && !JSON.stringify(s).includes('"off"'), 'the values themselves are not in the shape — only digests; the class names are the page’s own');
+  // 每一行 class 都一样的：不动它
+  const same = pair(mk(ZS, rows, () => 'tag'), mk(LS, more, () => 'tag'));
+  assert.equal(fill(same, mine.slice(0, 1)), '<ul><li><b>Theta</b><i class="tag">Stopped</i></li></ul>', 'the same class on every row: stays as it is');
+  // class 不照这个值变（同一个状态的两行 class 不一样）：不绑，只留两边都有的；写出来的字照旧是槽
+  const parity = (it) => 'tag ' + (it.id % 2 ? 'odd' : 'even');
+  const mixed = pair(mk(ZS, [job(101, 'Alpha', 'on'), job(102, 'Beta', 'off'), job(104, 'Gamma', 'on'), job(103, 'Delta', 'off')], parity), mk(LS, [job(108, 'Epsilon', 'on'), job(109, 'Zeta', 'off')], parity));
+  assert.equal(fill(mixed, mine.slice(1, 2)), '<ul><li><b>Eta</b><i class="tag">Running</i></li></ul>', 'a class that does not follow the value is not bound');
+  // class 里带着答复里的值（拿这一行另一个字段的值拼出来的类名）：不绑，只留两边都有的。两份底行上的那个值得不一样，不然它本来就是“两边都有的类名”（老规矩，不在这里改）
+  const teams = { on: 'Core', off: 'Audit' }, withTeam = (it) => Object.assign({}, it, { team: teams[it.status] });
+  const team = pair(mk(ZS, rows.map(withTeam), (it) => 'tag ' + it.team), mk(LS, [more[1], more[0]].map(withTeam), (it) => 'tag ' + it.team));
+  assert.equal(fill(team, mine.slice(1, 2)), '<ul><li><b>Eta</b><i class="tag">Running</i></li></ul>', 'a class with an answer’s value in it is not bound');
 });
 
 test('numbers: shown as they are in the answer → slots (also inside links); an API address that embeds the account’s own id', () => {
