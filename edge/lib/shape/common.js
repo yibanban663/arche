@@ -193,6 +193,10 @@ const ZONE_USED = new WeakMap();
 const zoneUsed = (q, side, rec) => { const u = ZONE_USED.get(q); if (u && u[side]) return u[side]; const api = rec.apis[q.zone[0]]; return zoneValue(api && api.data, q); };
 // zoneOf：时间槽的时区跟答复里的设置走的（s.zone = [接口, 指针]）时，给出这个人自己的时区名；没有、或不是时区名 → 这个人的说不清怎么填
 function slotGet(s, json, rel, tz, zoneOf) {
+  if (s.count) { // 页面自己数出来的个数（见 bind.js 的 countSlot）：这个人那一份里这个数组有几个元素。不是数组：说不清怎么填（这一格留空）
+    const v = getPtr(rel || json[s.k], s.ptr);
+    return Array.isArray(v) ? String(v.length) : undefined;
+  }
   if (s.num) { // 格式化过的数字（见 bind.js 的 numSlot）：这个人的这个值，照认出的写法写出来。不是数：说不清怎么填（这一格留空）；几处候选对这个人的值写出来不一样的：说不清是哪一处
     const one = (k, ptr, way) => { const n = ops.num.numberOf(getPtr(rel || json[k], ptr)); return isFinite(n) ? ops.num.write(n, way) : undefined; };
     const v = one(s.k, s.ptr, s.num);

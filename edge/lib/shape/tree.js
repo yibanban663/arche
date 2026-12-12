@@ -774,23 +774,27 @@ function enumCells(row, rowsA, rowsB, ea, eb, path, k, ctx, rowCtx, tell) {
     for (const [cell] of sides) for (let j = 0; j < cell.texts.length; j++) if (cell.fits[j]) labels.add(cell.texts[j].trim());
     if (labels.size > ENUM_VALUES || labels.size < (fixed ? 2 : 1)) continue; // 写出来的字种类太多的（名字这一类）：先排掉，不对它一张张试对照表
     for (const p of paths) {
-      const table = new Map(), seen = new Map();
+      const table = new Map(), seen = new Map(), own = new Map(); // own：这个值写出来的字是页面自己的（不是答复里的值，也不是拿答复里的值拼出来的）
       let ok = true;
       for (const [cell, , which] of sides) {
         for (let j = 0; j < cell.es.length && ok; j++) {
           if (!cell.fits[j]) continue;
           const raw = getPtr(cell.es[j], p), label = cell.texts[j].trim();
-          if (raw === null || raw === undefined || typeof raw === 'object' || !label || !labelOk(label) || label === String(raw)) { ok = false; break; }
+          if (raw === null || raw === undefined || typeof raw === 'object' || !label) { ok = false; break; }
           const key = keyOf(raw);
           if (table.has(key) ? table.get(key) !== label : table.size >= 400) { ok = false; break; } // 同一个值写出来的字不一样；值的种类太多
           table.set(key, label);
+          // 换了数据的那一份，页面照它的规矩在认不得的值旁边写的就是那个值（“字.值”）：这种字不进表，不用管它带不带答复里的值；进表的字才要求是页面自己的
+          if (!own.has(key)) own.set(key, label !== String(raw) && labelOk(label));
           const was = seen.get(key) || [0, 0];
           was[which]++;
           seen.set(key, was);
         }
       }
-      const keep = ok ? [...table].filter(([key]) => { const n = seen.get(key); return Math.max(n[0], n[1]) >= 2 || (n[0] >= 1 && n[1] >= 1); }) : []; // 见得够多的值才进表：一份里两行以上，或者两份里都见过。只见过一行的说不准（一个账号收两次时第二份的值是换过的，各不相同）
-      if (keep.length < 2 || keep.length > ENUM_VALUES || new Set(keep.map((x) => x[1])).size < 2) continue; // 至少两个值、写出来的字至少两种（每一行都是同一个字的是固定的字，不动它）
+      const keep = ok ? [...table].filter(([key]) => { const n = seen.get(key); return own.get(key) && (Math.max(n[0], n[1]) >= 2 || (n[0] >= 1 && n[1] >= 1)); }) : []; // 见得够多的值才进表：一份里两行以上，或者两份里都见过。只见过一行的说不准（一个账号收两次时第二份的值是换过的，各不相同）
+      // 至少一个见得够多的值，写出来的字至少两种。真实的数据里只见过一个值（一种状态）的：另一份换了数据的行写出了别的字，也算看出了“字跟着值变”。
+      // 每一行都是同一个字的是固定的字，不动它；见得够多的几个值写出来都是同一个字的，说不清，不认
+      if (!keep.length || keep.length > ENUM_VALUES || new Set(table.values()).size < 2 || (keep.length > 1 && new Set(keep.map((x) => x[1])).size < 2)) continue;
       cands.push({ ptr: p, table: keep });
     }
     if (!cands.length) continue;
