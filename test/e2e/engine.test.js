@@ -115,6 +115,14 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.deepEqual(origin.st.auth.slice(seen), ['real', 'real', 'real'], 'the origin API saw the real credential three times (the host fetching) and never the stand-in');
     assert.equal(engine.stats().done, 1);
     assert.equal(engine.stats().active, 0);
+    // 各段用了多少毫秒（只有数），拍下来的那一张带着：开上下文、开场、打开、等静止、拍。这一回没有操作，那两段是 0
+    assert.deepEqual(Object.keys(doc.timing).sort(), ['act', 'callMs', 'calls', 'ctx', 'goto', 'settle', 'setup', 'shot', 'wait'], 'the parts, nothing else');
+    assert.ok(Object.values(doc.timing).every((v) => Number.isInteger(v) && v >= 0), 'whole milliseconds, none negative: ' + JSON.stringify(doc.timing));
+    assert.ok(doc.timing.ctx + doc.timing.setup + doc.timing.goto + doc.timing.settle + doc.timing.shot > 0, 'the parts add up to something');
+    assert.equal(doc.timing.calls, 3, 'the data calls the page made');
+    assert.ok(doc.timing.settle >= 150, 'the quiet wait before the first picture is counted (200 asked for)');
+    assert.equal(doc.timing.act, 0);
+    assert.equal(doc.timing.wait, 0);
   });
 
   await t.test('every capture is a new browser context; the browser itself starts once and is shared', async (t) => {
@@ -198,6 +206,9 @@ test('engine', { timeout: 240000 }, async (t) => {
     const clicked = await engine.capture({ path: '/projects', storage: storage('admin1'), data, actions: [{ kind: 'click', path: more }] });
     assert.equal(clicked.settled, 'quiet');
     assert.ok(clicked.html.includes('Amber'), 'the row that "Load more" fetches is there after the click');
+    assert.ok(clicked.timing.act > 0, 'the action, and the wait for what it asked for, are counted');
+    assert.ok(clicked.timing.wait >= 250, 'so is the quiet wait after the action (300 asked for): ' + clicked.timing.wait);
+    assert.ok(clicked.timing.calls > first.timing.calls, 'the call the click brought');
     assert.ok(!first.html.includes('Amber'), 'without the action only the first rows are there');
     let seen = 0;
     const stopped = await engine.capture({ path: '/projects', storage: storage('admin1'), data, actions: [{ kind: 'click', path: more }], precheck: (doc) => { seen++; return doc.html.indexOf('nothing of this text') >= 0; } });

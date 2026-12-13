@@ -254,34 +254,35 @@ module.exports = function createRoleShapes(deps) {
   }
 
   // ---------- 访客要某一页（没有点击、输入要重放）----------
-  //   deps.perPerson(rec)   按人收页（现在的做法），rec.job 交回这一次的任务
+  //   deps.perPerson(rec, why)   按人收页（现在的做法），rec.job 交回这一次的任务。why = 为什么没收成填的（只有叫法，边缘记个数：见 edge.js 的 stats.captured）
+  //   deps.direct(why)           不进缓存直接收（样子绑不上这个人的数据时）
   //   deps.filled(make)     填好的页，按人短时间留着
-  // 返回的就是这两个给的（带缓存的那一份）
+  // 返回的就是这几个给的（带缓存的那一份）
   async function page(actor, full, held, d, visitor) { // visitor = 这一次访客请求的记号（见 begin），没有就是别的来路
     const role = roleOf(actor), sp = spOf(full), skey = key(role, sp);
     const unknown = !role && D.roleLater; // 他的组要等他这一页收完才有（见 roleOf）：这一页不找样子——“没角色”那一组里放的是别人的
     for (let round = 0; round < 3; round++) {
       const st = unknown ? undefined : S.shapes.get(skey);
-      if (st && st.redirect) return d.perPerson(); // 源站把这一页带到别处（别的页、登录页）：这一页没有自己的样子
+      if (st && st.redirect) return d.perPerson(undefined, 'redirect'); // 源站把这一页带到别处（别的页、登录页）：这一页没有自己的样子
       if (st && st.ok) {
-        if (st.shape.recipes[vkey(full)]) return d.filled(() => fill(actor, full, st.shape, held).catch((e) => { if (e && e.reason === 'unbound') return d.direct(); throw e; })); // 绑不上：退回按人收页
+        if (st.shape.recipes[vkey(full)]) return d.filled(() => fill(actor, full, st.shape, held).catch((e) => { if (e && e.reason === 'unbound') return d.direct('unbound'); throw e; })); // 绑不上：退回按人收页
         // 样子有了，这次地址（查询不同）的接口地址还没记：为他收一次，顺手记下
         const rec = {};
-        const first = d.perPerson(rec);
+        const first = d.perPerson(rec, 'novariant');
         first.then(() => { if (rec.job && rec.job.page) addVariant(st.shape, { landed: rec.job.landed || full, record: rec.job.record ? [...rec.job.record.values()] : [] }); }, () => {});
         return first;
       }
       if (st && st.pending) { // 同角色同页正在收样子：等这一次，不各自再占一个收页名额。他等的就是这一次：不算访客在用
         if (visitor) visitor.park();
         const done = await Promise.race([st.pending.then(() => true, () => true), pause(PARK_MAX).then(() => false)]); // 最多等 PARK_MAX（见上）
-        if (!done && S.shapes.get(skey) === st) { if (visitor) visitor.unpark(); return d.perPerson(); } // 还没收完：不陪它了，照常为他收一页
+        if (!done && S.shapes.get(skey) === st) { if (visitor) visitor.unpark(); return d.perPerson(undefined, 'pending'); } // 还没收完：不陪它了，照常为他收一页
         continue;
       }
-      if (st && st.fail && Date.now() - st.fail.at < (st.fail.wait || retryMs)) return d.perPerson(); // 抠不干净、或者上一对没画完：退回按人收页，过一阵再试
+      if (st && st.fail && Date.now() - st.fail.at < (st.fail.wait || retryMs)) return d.perPerson(undefined, 'failed'); // 抠不干净、或者上一对没画完：退回按人收页，过一阵再试
       // 这个角色、这一页还没有样子：第一个来的人照常为他收一页；同时起一次收样子，别人等这一次
       const rec = {};
       const entry = { pending: null, at: Date.now() };
-      const first = d.perPerson(rec);
+      const first = d.perPerson(rec, unknown ? 'unknown' : 'first');
       const own = () => key(roleOf(actor), sp); // 记在哪一组：按他收完那时候的组（按导航分组的人这时候才有，也可能收着收着换了一组）
       entry.pending = first.then(() => {
         const now = own();
@@ -304,7 +305,7 @@ module.exports = function createRoleShapes(deps) {
       if (!unknown) S.shapes.set(skey, entry); // 组还没有的人：别的人不等这一次（他们收完各自的页才有各自的组）
       return first;
     }
-    return d.perPerson();
+    return d.perPerson(undefined, 'pending'); // 等了三轮都还在收样子：照常为他收一页
   }
 
   // 只有一个账号：用新的浏览器上下文再收一次（每次收页都是新上下文，收完即关），两份对照着抠
