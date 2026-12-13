@@ -32,16 +32,17 @@ const createRoleShapes = require('./lib/roles');
 
 // —— 这个站点的几样东西：地址、登录、登录结果里怎么取出角色、空壳路径。在一个配置模块里（RBI_SITE 给它的路径）——
 // 这个文件和 lib/ 里没有站点专名，换站点只换那一个模块
-function siteConfig(s) {
+// bare = 没有模块、只给了回源地址（RBI_ZEROCONF，见下）：地址只从 RBI_ORIGIN 来；“怎么向源站换令牌”可以没有
+function siteConfig(s, bare) {
   const bad = (what) => { throw new Error('site configuration: ' + what); };
   if (!s || typeof s !== 'object' || Array.isArray(s)) bad('the module must export an object');
   let origin = null;
-  try { origin = new URL(process.env.RBI_ORIGIN || s.origin); } catch (e) { bad('origin must be an address'); }
+  try { origin = new URL(process.env.RBI_ORIGIN || (bare ? '' : s.origin)); } catch (e) { bad('origin must be an address'); }
   if ((origin.protocol !== 'http:' && origin.protocol !== 'https:') || origin.username || origin.password) bad('origin must be an http(s) address without credentials');
   const isPath = (v) => typeof v === 'string' && /^\/[^/\\?#]/.test(v) && !v.includes('://');
   if (!isPath(s.loginPath)) bad('loginPath must be a path');
-  if (!isPath(s.homePath)) bad('homePath must be a path');
-  for (const k of ['loginRequest', 'loginResult', 'storage']) if (typeof s[k] !== 'function') bad(k + ' must be a function');
+  if (!isPath(s.homePath) && !(bare && s.homePath === null)) bad('homePath must be a path'); // 只给了回源地址时没有“登录之后落在哪一页”（登不了）
+  for (const k of ['loginRequest', 'loginResult', 'storage']) if (typeof s[k] !== 'function' && !(bare && k !== 'storage' && s[k] === null)) bad(k + ' must be a function');
   if (!Array.isArray(s.held) || !s.held.every(isPath)) bad('held must be a list of paths');
   if (!Array.isArray(s.shellRules) || !s.shellRules.every((r) => typeof r === 'string' && /^GET \//.test(r))) bad('shellRules must be a list like "GET /path"');
   const v = s.viewport || {};
@@ -63,10 +64,17 @@ function siteConfig(s) {
   return { origin: origin.href, loginPath: s.loginPath, homePath: s.homePath, loginRequest: s.loginRequest, loginResult: s.loginResult, storage: s.storage,
     held: s.held.slice(), shellRules: s.shellRules.slice(), viewport: { w, h }, lang, tz, tzMin };
 }
-let SITE;
+// 只给回源地址就能起（RBI_ZEROCONF，缺省关）：没有站点配置模块时按缺省——登录页 /login、首页 /、没有空壳页、没有放行的接口、
+// 不知道怎么向源站换令牌（登不了）、视口和语言时区都是缺省。没登录的人也不只有登录页了：哪一页都照源站给不带凭证的人的样子给（见 anonRedirect）。
+// 带着模块时和原来一样，这个开关不起别的作用
+const ZEROCONF = process.env.RBI_ZEROCONF === '1';
+let SITE, BARE = false; // BARE：这一次就是没有模块、只给了回源地址
 try {
-  if (!process.env.RBI_SITE) throw new Error('RBI_SITE must give the path of the site configuration module (see edge/site/example.js)');
-  SITE = siteConfig(require(path.resolve(process.env.RBI_SITE)));
+  if (!process.env.RBI_SITE) {
+    if (!ZEROCONF) throw new Error('RBI_SITE must give the path of the site configuration module (see edge/site/example.js), or set RBI_ZEROCONF=1 to start with the origin alone');
+    SITE = siteConfig({ origin: '', loginPath: '/login', homePath: null, loginRequest: null, loginResult: null, storage: () => ({}), held: [], shellRules: [], viewport: { w: 1400, h: 900 }, locale: {} }, true);
+    BARE = true;
+  } else SITE = siteConfig(require(path.resolve(process.env.RBI_SITE)));
 } catch (e) { console.error(e && /^site configuration|^RBI_SITE/.test(String(e && e.message)) ? String(e.message) : 'site configuration could not be loaded: ' + String(e && e.code || 'error')); process.exit(2); }
 
 const ORIGIN = new URL(SITE.origin);
@@ -107,7 +115,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -172,6 +180,31 @@ function pageAllowed(session, p, reach) {
   return 'reach';
 }
 
+// 只给了回源地址（BARE）：没登录的人整页打开哪一页，先替他空手问一次源站——不带任何凭证去要这一页，看源站怎么对待这样的人：
+//   把他带到站内哪一页的（302），就把他带到哪一页；答“没有”的（404 的页面），也答 404。都只回状态和站内地址，源站答的正文不转给访客
+//   带到别的站的、答别的（200、401、403、5xx、超时）：不管，照常为他收一页，收成什么样是什么样
+// 问过一次记在清单里（这一页的 anon）：以后不问，学完关掉侦察也照带。清单里已经有、给过别人的页不问；学完以后来的、清单里没有的页问一次（不记）
+async function anonRedirect(full) {
+  const sp = shape(full.split('?')[0]);
+  if (SITE.held.includes(sp) || sp === SITE.loginPath) return null;
+  const page = manifest.pages[sp];
+  if (page && page.anon !== undefined) { if (!page.anon) return null; stats.anonRedirect++; return page.anon; }
+  if (page) return null;
+  stats.anon++;
+  const up = await upstream('GET', full, { headers: { accept: 'text/html,*/*;q=0.1' }, timeoutMs: 10000, maxBytes: 1024 * 1024 });
+  if (!up) return null;
+  if (up.status === 404 && /text\/html/i.test(String(up.headers['content-type'] || ''))) throw new Fail(404, 'no such page');
+  if (up.status < 300 || up.status >= 400) return null;
+  const loc = String(up.headers.location || '').split('#')[0];
+  if (!/^\/[^/\\]/.test(loc) || loc.includes('://') || loc.includes('\\')) return null; // 站内的地址才带
+  let safe;
+  try { safe = encodeURI(loc); } catch (e) { return null; } // 应答头里只能有拉丁字母一类的字符：别的字符写成百分号编码
+  if (/[^\x20-\x7e]/.test(safe) || shape(safe.split('?')[0]) === sp) return null;
+  if (manifest.learn) { (manifest.pages[sp] || (manifest.pages[sp] = { n: 0, rules: {} })).anon = safe; saveManifest(); }
+  stats.anonRedirect++;
+  return safe;
+}
+
 // ---------- 会话（凭证只在这里）----------
 const sessions = new Map();
 const newId = (n) => crypto.randomBytes(n).toString('hex');
@@ -202,7 +235,7 @@ function upstream(method, pathAndQuery, { headers = {}, body, timeoutMs = UPSTRE
       const chunks = [];
       let size = 0;
       res.on('data', (c) => { size += c.length; if (size > maxBytes) { res.destroy(); finish(null); } else chunks.push(c); });
-      res.on('end', () => finish({ status: res.statusCode, headers: { 'content-type': ct || 'application/octet-stream', ...(res.headers['cache-control'] ? { 'cache-control': String(res.headers['cache-control']) } : {}) }, body: Buffer.concat(chunks) }));
+        res.on('end', () => finish({ status: res.statusCode, headers: { 'content-type': ct || 'application/octet-stream', ...(res.headers['cache-control'] ? { 'cache-control': String(res.headers['cache-control']) } : {}), ...(res.headers.location ? { location: String(res.headers.location) } : {}) }, body: Buffer.concat(chunks) }));
       res.on('error', () => finish(null));
     });
     req.setTimeout(timeoutMs, () => req.destroy(new Error('upstream timeout')));
@@ -560,7 +593,7 @@ function leftPage(session, wanted) {
 // 带着操作的请求，只有“他手上就是这一页（不是填好的页）、要的还是这一页停着的路径、这一页做过的和交来的这一串对得上（见 carries）”才接着用、只做还没做的：
 //   别的情况都先把那一页重新打开到这条路径，这一串从头做一遍。他手上是填好的页时更要重新打开——骨架要拿新打开的真实页面对
 async function collectPage(session, full, anonymous, held, list, rec, pre) {
-  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || anonymous, page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
+  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   const mine = session ? keptPage(session) : null; // 他留着的那一页
   if (session) {
     job.keep = true;
@@ -621,7 +654,7 @@ async function pageFor_(session, wanted, actions, pre, visitor) {
 }
 async function pageForBody(session, full, sp, held, list, pre, visitor) {
   const anonymous = !session;
-  if (anonymous && sp !== SITE.loginPath) throw new Fail(401, 'login required');
+  if (anonymous && !BARE && sp !== SITE.loginPath) throw new Fail(401, 'login required'); // 只给了回源地址时没登录的人不只有登录页（整页打开先看过 anonRedirect；页内换页收成什么是什么）
   const go = list.length && session && roles && pre ? roles.whereTo(session, full, list, pre) : null; // 只是去另一页的操作（核实过的）：不为他重放
   if (go) return pageFor(session, go, [], null);
   const key = pageKey(session, full, list);
@@ -717,6 +750,7 @@ function templateAccounts() {
 }
 // 边缘自己替模板账号向源站换一次该角色的凭证。换到的角色要和配置的这一组一致，不然这一组不用
 async function templateLogin(role, acct) {
+  if (!SITE.loginRequest) return null; // 只给了回源地址：不知道怎么向源站换令牌
   const r = SITE.loginRequest(String(acct.username || ''), String(acct.password || ''));
   const up = await upstream(r.method, r.path, { headers: r.headers, body: r.body });
   if (!up) return null;
@@ -780,7 +814,7 @@ if (SHAPES) {
     debug: process.env.RBI_DEBUG === '1',
     fetch: (actor, url, held) => fetchJson(actor, url, held),
     loginJson: (actor) => ({ display_name: String((actor.user && actor.user.display_name) || ''), username: String((actor.user && actor.user.username) || ''), role: String((actor.user && actor.user.role) || '') }),
-    pagesFor: () => [...new Set([SITE.homePath, ...SITE.held])], // 预收的起点：登录后落地的那一页、空壳页面。别的页从这些页上的链接走过去
+    pagesFor: () => [...new Set([SITE.homePath, ...SITE.held])].filter(Boolean), // 预收的起点：登录后落地的那一页、空壳页面。别的页从这些页上的链接走过去（只给了回源地址时没有前一种）
     offered: (sp) => manifest.learn || !!manifest.pages[sp], // 清单里有的页才走得过去（同访客）
     starPages: () => Object.keys(manifest.pages).filter((x) => x.includes('*')),
     templateLogin,
@@ -890,6 +924,7 @@ async function onEnter(req, res, body) {
   const username = typeof body.username === 'string' ? body.username.slice(0, 256) : '';
   const password = typeof body.password === 'string' ? body.password.slice(0, 1024) : '';
   if (!username || !password) return sendJson(res, 200, { ok: false, status: 400, msg: '' });
+  if (!SITE.loginRequest) { stats.enterFail++; return sendJson(res, 200, { ok: false, status: 400, msg: '' }); } // 只给了回源地址：不知道怎么向源站换令牌，登不了（错几次也不会被源站记账）
   const r = SITE.loginRequest(username, password);
   stats.enter++;
   const up = await upstream(r.method, r.path, { headers: r.headers, body: r.body });
@@ -1100,7 +1135,7 @@ const server = http.createServer(async (req, res) => {
       if (tooFast('act', String((sessionOf(req) || {}).sid || req.socket.remoteAddress), 240, 60000)) return sendJson(res, 429, { ok: false, msg: 'too many requests' });
       const session = sessionOf(req);
       const want = p === '/rbi/page' ? String(b.path || '/') : String(b.base || SITE.loginPath); // 没登录的人只有登录页
-      if (!session && shape(want.split(/[?#]/)[0]) !== SITE.loginPath) return sendJson(res, 401, { ok: false, msg: 'login required' });
+      if (!session && !BARE && shape(want.split(/[?#]/)[0]) !== SITE.loginPath) return sendJson(res, 401, { ok: false, msg: 'login required' }); // 只给了回源地址时没登录的人也能要页、交操作（页内换页）：源站怎么对待不带凭证的人，他就得到什么
       const actions = p === '/rbi/act' ? cleanActions(b.actions) : [];
       if (p === '/rbi/act' && session && !pageAllowed(session, want.split(/[?#]/)[0])) return sendJson(res, 404, { ok: false, msg: 'not offered' });
       if (p === '/rbi/page' && b.warm === true) { // 预取（见 warmPage）。缺省关着：回空的，什么也不做
@@ -1132,6 +1167,14 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/rbi/')) return sendJson(res, 404, { ok: false }); // /rbi/ 下只有上面这些入口，其余的从不当成页面
     // 打开一个页面
     const session = sessionOf(req);
+    if (!session && BARE) { // 只给了回源地址：没登录的人要哪一页都给（源站怎么对待不带凭证的人，他就得到什么）。先问一次源站（见 anonRedirect）；登录页谁都一样
+      const to = await anonRedirect(p + u.search);
+      if (to) { res.writeHead(302, { location: to, 'cache-control': 'no-store' }); return res.end(); }
+      if (shape(p) === SITE.loginPath) { const lc = await loginDocument(); return sendBuffer(res, req, 200, lc.buf, { ...HTML_HEADERS, 'x-rbi-page': SITE.loginPath }, once(lc)); }
+      const got = await pageFor(null, p + u.search, []);
+      if (got && got.r && !got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held), 'utf8');
+      return sendHtml(res, req, got.doc, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docGz'));
+    }
     if (p === '/') { res.writeHead(302, { location: session ? SITE.homePath : SITE.loginPath, 'cache-control': 'no-store' }); return res.end(); }
     if (!session && shape(p) !== SITE.loginPath) { res.writeHead(302, { location: SITE.loginPath, 'cache-control': 'no-store' }); return res.end(); }
     if (!session) { const lc = await loginDocument(); return sendBuffer(res, req, 200, lc.buf, { ...HTML_HEADERS, 'x-rbi-page': SITE.loginPath }, once(lc)); } // 登录页谁都一样：收一次，之后的人都给这一份

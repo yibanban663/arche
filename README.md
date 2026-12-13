@@ -84,6 +84,8 @@ RBI_ORIGIN=https://your-site.example RBI_COLLECT_SECRET=<shared secret> node ser
 RBI_SITE=/path/to/site.js RBI_COLLECT_SECRET=<shared secret> node edge/edge.js
 ```
 
+It also starts without a site configuration, with the origin alone: `RBI_ZEROCONF=1` and `RBI_ORIGIN`, everything else by default (no login then). See the section on starting with the origin alone in [EDGE.md](docs/EDGE.md).
+
 The source version does not imply an npm release. This is an experimental library, with the compatibility and security boundaries described in [API.md](docs/API.md).
 
 0.30.0 removed the per-visitor browser mirror with its canvas and frame channels, uploads, warm pages, shared page and exit handoff, the demo, and the obfuscated fonts, together with their tests and tools. The click fix for inline graphics is included. Details are in the [CHANGELOG](CHANGELOG.md).
