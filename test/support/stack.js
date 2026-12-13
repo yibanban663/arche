@@ -104,6 +104,7 @@ function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, deals
     if (page === '/dirty' && ${dirty ? 'true' : 'false'}) { extra = ${JSON.stringify(DIRTY_HTML)}; render(); return null; }
     if (page === '/projects' || page === '/jobs') return list(0, 3, true);
     if (page === '/admin') return showAdmin();
+    if (page === '/live') { extra = '<h1>Live</h1><p class="live">connecting</p>'; render(); var sayLive = function (t) { extra = '<h1>Live</h1><p class="live">' + t + '</p>'; render(); }; try { var ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'); ws.onopen = function () { sayLive('open'); }; ws.onclose = function () { sayLive('closed'); }; } catch (e) { sayLive('closed'); } return null; } // 实时连接：引擎替不了它答复，会断开——页面上写的是它自己看到的
     if (page === '/chat') return api('/api/sessions/7/messages').then(function (m) { extra = '<div class="msg">' + esc(m.content) + '</div>'; render(); });
     var d = /^\\/projects\\/(proj_\\d+)$/.exec(page);
     if (d) return api('/api/projects/' + d[1]).then(function (it) { extra = '<h1>' + esc(it.name) + '</h1><p class="desc">' + esc(it.desc) + '</p><a href="/projects/' + it.id + '/edit">Edit</a> <a class="next" href="/projects/' + it.next + '">Next</a>'; render(); });
@@ -173,6 +174,7 @@ async function startOrigin(redirect, go) {
       res.end('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Acme</title><link rel="stylesheet" href="/assets/app-' + st.shellCss + '.css"><script src="/assets/app-' + st.shellJs + '.js" defer></script></head><body' + (st.bodyAttrs ? ' class="with-a-class" style="padding-top:1px"' : '') + '><div id="root"' + (st.undrawn.has(u.pathname + '#' + count) ? ' data-undrawn="1"' : '') + '></div></body></html>');
     });
   });
+  server.on('upgrade', (req, sock) => { hit('ws-upgrade'); sock.destroy(); }); // /live 页发起的实时连接：真到了源站的话记一笔（源站不答升级，连接照样断）
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return { url: 'http://127.0.0.1:' + server.address().port, st, close: async () => { server.closeAllConnections(); await new Promise((r) => server.close(r)); } };

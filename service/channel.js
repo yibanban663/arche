@@ -8,12 +8,13 @@
 //                 dom { kind, path | id, value, more? } / key { key, text, action, more? }                      一次操作。more: true = 后面还有一步：这一步带出来的数据请求都回来了，那一步才做
 //                 collect { id, wait }                                                        等页面静止（至少 wait 毫秒）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
 //                 release { keep? }                                                           放手；keep: true 这一页留给同一个人的下一次收页
-//   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, kept? }
+//   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, kept? }
 //                 sync-ready { kept? }   collect-done { id, ok, settled, path }   error { code }
 //   kept: true 只在接着用他留着的那一页、而且没有重新打开时带：这一页上之前做过什么，宿主那边记得的是对的
+//   live: 这一页开过几条实时连接（WebSocket；引擎拦不住，只数着，见 lib/capture.js 文件开头）：只有个数
 // 页面里的数据请求不发给源站，交给 answer(job, page, call)：宿主拿真凭证去取，把答复喂回来；返回空值页面就收到 403。
 // 这一层不碰网络：消息都是对象，边缘把引擎开在自己进程里的时候直接调 message()。
-const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType'];
+const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType', 'live'];
 
 class CaptureChannel {
   constructor(engine, answer, log) {
