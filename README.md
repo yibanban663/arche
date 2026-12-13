@@ -73,6 +73,7 @@ edge/      what people connect to: sign-in, sessions, the real credential, shape
            the fixed visitor script, and the site configuration                                           docs/EDGE.md
 docs/      standing.md is the route and the checks
            ux-two-days.md is the two-day experience plan (#94) and how it went
+           universal-mode.md is the universal-mode checklist (#113) and how far each part got
 test/      unit tests, and end-to-end tests with a real browser against a synthetic origin                  test/README.md
 tools/     the check script, and the six experience numbers from a walk's step log (numbers only out)      tools/ux-metrics.js
 ```
