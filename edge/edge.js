@@ -29,6 +29,7 @@ const scrubLib = require('./lib/scrub');
 const { createTidyPool } = require('./lib/tidy-pool');
 const cssImports = require('./lib/cssimports');
 const createRoleShapes = require('./lib/roles');
+const navfp = require('./lib/navfp');
 
 // —— 这个站点的几样东西：地址、登录、登录结果里怎么取出角色、空壳路径。在一个配置模块里（RBI_SITE 给它的路径）——
 // 这个文件和 lib/ 里没有站点专名，换站点只换那一个模块
@@ -103,6 +104,7 @@ const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的�
 const SHAPE_TEXT = process.env.RBI_SHAPE_TEXT === '1'; // 样子里认“页面自己写出来的字”：格式化过的数字、列表行里照一个值写出来的字（见 docs/EDGE.md“页面自己写出来的字”）。缺省关：这些格子照旧留空
 const TEST_SESSIONS = process.env.RBI_TEST_SESSIONS === '1'; // 只在试运行（只绑回环）时有：压测用的会话接口
 const RETRY_PAGE = process.env.RBI_RETRY_PAGE === '1'; // 整页打开取不到这一页（后面的服务没起来、超时、忙）时给访客一页“暂时打不开、稍后重试”，不给一段 JSON（见 retryPage）。缺省关
+const ROLE_FP = process.env.RBI_ROLE_FP === '1'; // 登录结果里没有角色的站：按这个人页面导航的样子给他分组，样子按组留（见 lib/navfp.js、docs/EDGE.md“登录结果里没有角色的人”）。缺省关：这样的人都算“没角色”一组
 const SHAPES = process.env.RBI_SHAPES !== '0'; // 登录后按角色留样子（缺省开）
 const SHAPE_RETRY_MS = int('RBI_SHAPE_RETRY_MS', 600000); // 抠不干净的页面过多久再试
 const SHELL_PATH = process.env.RBI_SHELL_PATH || SITE.loginPath; // 源站外壳：盯它里面带内容哈希的脚本、样式文件名
@@ -116,7 +118,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -167,6 +169,8 @@ const bump = (bag, key, extra) => { const e = bag[key] || (bag[key] = { n: 0 });
 // 清单是用某个角色学出来的，不能因此让别的角色走那一页；没有这个角色的样子就不给，不拿别的角色的样子去填。
 // reach = 这一次是“打开一页”（不带操作、不是预取）。开着直达兜底（RBI_REACH）时，清单里有、这个角色却没走过的页，这种请求放他按人收一次
 //（用的是他自己的凭证；收成了这一页就是他走过的页）。同一条路径一段时间里只试一次、每个角色每分钟有上限，见 lib/roles.js 的 mayReach。
+// 这个人算在哪一组（样子、走得到哪些页都按它）：登录结果里没有角色、按导航的样子分了组的（见 collectPage），用那个；不然用登录结果里的角色
+const roleOf = (session) => String((session && ((session.nav && session.nav.fp) || (session.user && session.user.role))) || '');
 // 回 'reach' 的就是走了兜底的：这一次没收成的话，调用方要告诉 roles（reachFailed）
 function pageAllowed(session, p, reach) {
   const sp = shape(p);
@@ -174,7 +178,7 @@ function pageAllowed(session, p, reach) {
   if (!manifest.pages[sp]) return false;
   if (!session || !roles) return true;
   if (sp === SITE.homePath) return true; // 登录后落地的那一页每个角色都给：照常为他收一页，顺手抠这个角色的样子
-  const role = String(session.user.role || '');
+  const role = roleOf(session);
   if (roles.reachable(role, sp)) return true;
   if (!reach || !REACH || !roles.mayReach(role, sp)) return false;
   log('direct open of a page this role has not walked to (one page collected for him):', role.slice(0, 40), sp.slice(0, 80));
@@ -620,6 +624,10 @@ async function collectPage(session, full, anonymous, held, list, rec, pre) {
   if (session && session.skel) session.skel.delete(full); // 他现在看的是真实页面
   const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {});
   job.page = page;
+  if (ROLE_FP && session && !String(session.user.role || '')) { // 登录结果里没有说角色的：拿这一页导航的样子当他所在的组（见 lib/navfp.js）。还没有组的，页上有导航就分；有了的，看到链接更多的导航才换
+    const nav = navfp.nextGroup(navfp.navFingerprint(page.html, shape), session.nav);
+    if (nav) { session.nav = nav; stats.roleFp++; }
+  }
   if (kept) { kept.page = page; noteKeptDoc(kept); } // 留着他回到刚离开的这一页时用（见 leftPage）
   if (job.record && roles) { try { roles.notePage(session, job); if (list.length && !job.wrote && !perPersonOnly(shape(String(job.landed || '').split(/[?#]/)[0]))) roles.noteAction(session, job); } catch (e) { log('note for shapes failed:', String(e && e.message || e).slice(0, 120)); } } // 给样子用的收尾出错，不挡访客。操作之后落地的那一页：没带写操作才另找时间重走一遍来抠
   return page;
@@ -651,7 +659,7 @@ async function pageFor_(session, wanted, actions, pre, visitor) {
   const way = pageAllowed(session, full.split('?')[0], !list.length); // 不带操作的才是“打开一页”：只有这种可能走直达兜底
   if (!way) throw new Fail(404, 'not offered');
   try { return await pageForBody(session, full, sp, held, list, pre, visitor); }
-  catch (e) { if (way === 'reach') roles.reachFailed(String(session.user.role || ''), sp); throw e; } // 走了直达兜底的这一次没收成：这一页不算他走过的，过一段再试
+  catch (e) { if (way === 'reach') roles.reachFailed(roleOf(session), sp); throw e; } // 走了直达兜底的这一次没收成：这一页不算他走过的，过一段再试
 }
 async function pageForBody(session, full, sp, held, list, pre, visitor) {
   const anonymous = !session;
@@ -805,6 +813,7 @@ let roles = null;
 if (SHAPES) {
   roles = createRoleShapes({
     SITE, shape, retryMs: SHAPE_RETRY_MS, log, tzMin: PAGE_TZ_MIN,
+    roleLater: ROLE_FP, // 登录结果里没有角色的人按导航分组（见 collectPage）：他的组要等他这一回登录之后的第一页收完才有
     quietMs: int('RBI_SHAPE_QUIET_MS', 1500), gateMs: int('RBI_SHAPE_GATE_MS', 30000), yieldMs: int('RBI_SHAPE_YIELD_MS', 15000), // 后台收样子给访客让路的三个时长
       parkMs: int('RBI_SHAPE_PARK_MS', 1000), // 等样子的访客最多等多久：过了就照常为他收页
       reachWaitMs: int('RBI_REACH_WAIT_MS', 30000), reachMax: int('RBI_REACH_MAX', 3), // 直达兜底：同一条路径试过一次多久里不再试、每个角色每分钟最多试几次
