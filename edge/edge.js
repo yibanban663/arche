@@ -102,6 +102,7 @@ const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、�
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
 const SHAPE_TEXT = process.env.RBI_SHAPE_TEXT === '1'; // 样子里认“页面自己写出来的字”：格式化过的数字、列表行里照一个值写出来的字（见 docs/EDGE.md“页面自己写出来的字”）。缺省关：这些格子照旧留空
 const TEST_SESSIONS = process.env.RBI_TEST_SESSIONS === '1'; // 只在试运行（只绑回环）时有：压测用的会话接口
+const RETRY_PAGE = process.env.RBI_RETRY_PAGE === '1'; // 整页打开取不到这一页（后面的服务没起来、超时、忙）时给访客一页“暂时打不开、稍后重试”，不给一段 JSON（见 retryPage）。缺省关
 const SHAPES = process.env.RBI_SHAPES !== '0'; // 登录后按角色留样子（缺省开）
 const SHAPE_RETRY_MS = int('RBI_SHAPE_RETRY_MS', 600000); // 抠不干净的页面过多久再试
 const SHELL_PATH = process.env.RBI_SHELL_PATH || SITE.loginPath; // 源站外壳：盯它里面带内容哈希的脚本、样式文件名
@@ -115,7 +116,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -1007,6 +1008,13 @@ const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8', 'cache-contro
 function sendHtml(res, req, doc, landed, gz) {
   return sendBuffer(res, req, 200, doc, { ...HTML_HEADERS, ...(landed ? { 'x-rbi-page': landed } : {}) }, gz || null);
 }
+// 整页打开取不到这一页时给访客的（RBI_RETRY_PAGE）：只有一句话和一个“重试”的链接，没有源站的任何东西，不带脚本。
+// 状态码照原来的（502、503、504），加 retry-after。固定脚本要页的那条路（/rbi/page）不走这里，照旧回 JSON
+function retryPage(res, req, status, back) {
+  stats.retry++;
+  const doc = Buffer.from('<!DOCTYPE html>\n<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="retry"><title>暂时打不开</title><style>body{font-family:system-ui,sans-serif;margin:48px auto;max-width:32em;padding:0 16px;color:#222}a{color:#036}</style></head><body><main><h1>暂时打不开这一页</h1><p>后台没有回应，请稍后重试。</p><p><a href="' + esc(back) + '">重试</a></p></main></body></html>\n', 'utf8');
+  return sendBuffer(res, req, status, doc, { ...HTML_HEADERS, 'retry-after': '5' }, null);
+}
 // 压一次、留着用的函数（按压缩办法各压各的）。缺省压进 holder.gz；要分开放（同一份页面既是接口回答又是文档）就指明字段
 const onceOn = (holder, field) => { const f = (body, enc) => { const h = holder[field] || (holder[field] = {}); return h[enc] || (h[enc] = pack[enc](body).then((out) => out, () => { h[enc] = null; return null; })); }; return f; }; // 没压出来就下次再试
 const once = (holder) => onceOn(holder, 'gz');
@@ -1041,6 +1049,7 @@ const scriptSrc = () => '/rbi-' + scriptNow().ver + '.js';
 
 let testSeq = 0;
 const server = http.createServer(async (req, res) => {
+  let pageAsk = false, back = ''; // 这一次是不是访客整页打开一页（取不到时给不给“稍后重试”那一页看它）；back 是他打开的地址
   try {
     const u = new URL(req.url, 'http://x');
     const p = u.pathname;
@@ -1166,6 +1175,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/healthz') return sendJson(res, 200, { ok: true, pages: stats.renders, sessions: sessions.size });
     if (p.startsWith('/rbi/')) return sendJson(res, 404, { ok: false }); // /rbi/ 下只有上面这些入口，其余的从不当成页面
     // 打开一个页面
+    pageAsk = true; back = p + u.search;
     const session = sessionOf(req);
     if (!session && BARE) { // 只给了回源地址：没登录的人要哪一页都给（源站怎么对待不带凭证的人，他就得到什么）。先问一次源站（见 anonRedirect）；登录页谁都一样
       const to = await anonRedirect(p + u.search);
@@ -1185,6 +1195,7 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     const status = e instanceof Fail ? e.status : 500;
     if (status >= 500) log('request failed:', String(e && e.message || e).slice(0, 160));
+    if (!res.headersSent && pageAsk && RETRY_PAGE && status >= 500) return retryPage(res, req, status, back); // 整页打开取不到：一页“稍后重试”（缺省关着，关着时照旧是下面那段 JSON）
     if (!res.headersSent) sendJson(res, status, { ok: false, msg: status >= 500 ? 'service unavailable' : String(e && e.message || 'failed').slice(0, 80) });
     else try { res.destroy(); } catch (e2) {}
   }

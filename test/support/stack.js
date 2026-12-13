@@ -177,15 +177,27 @@ async function startOrigin(redirect, go) {
 
 // 收 DOM 的服务：与线上的那一个同一份代码（service/collector.js），这里开在本进程里。引擎由这里建，测试用的浏览器不给沙箱。
 // 一个人收完的页留着（与线上一样开着，见 service/collector.js 的 RBI_KEEP_PAGE_MS）。keepMs = 留多久（缺省和线上一样 20 秒；要看“留着的那一页到期了”的用例调短）
+// stop() 把它停掉（引擎、监听都关），start() 在同一个端口上再起一个：“后面的服务停了又起来”的用例用（e2e/universal-fallback.test.js）
 async function startCollector(origin, edgeUrl, chrome, keepMs) {
   const quiet = { log() {} };
-  const engine = createEngine({ originUrl: origin, maxConcurrent: 8, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, logger: quiet, keepAliveMs: keepMs || 20000, keepAliveMax: 4 });
-  const service = createCollectorService({ engine, secret: SECRET, edgeUrl, maxConcurrent: 8 });
-  const server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
-  server.on('upgrade', service.handleUpgrade);
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return { port: server.address().port, stats: () => engine.stats(), close: async () => { await service.close().catch(() => {}); server.closeAllConnections(); await new Promise((r) => server.close(r)); } }; // stats：引擎的计数（用例看“留着的那一页有没有被接着用”）
+  let engine = null, service = null, server = null, port = 0;
+  const start = async () => {
+    engine = createEngine({ originUrl: origin, maxConcurrent: 8, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, logger: quiet, keepAliveMs: keepMs || 20000, keepAliveMax: 4 });
+    service = createCollectorService({ engine, secret: SECRET, edgeUrl, maxConcurrent: 8 });
+    server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
+    server.on('upgrade', service.handleUpgrade);
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+    port = server.address().port;
+  };
+  const stop = async () => {
+    const was = [service, server];
+    engine = null; service = null; server = null;
+    if (was[0]) await was[0].close().catch(() => {}); // 引擎跟着它关
+    if (was[1]) { was[1].closeAllConnections(); await new Promise((r) => was[1].close(r)); }
+  };
+  await start();
+  return { get port() { return port; }, stats: () => (engine ? engine.stats() : null), stop, start, close: stop }; // stats：引擎的计数（用例看“留着的那一页有没有被接着用”）
 }
 
 function post(url, body, headers) {
@@ -239,9 +251,9 @@ async function findChrome() {
 async function startStack(opts) {
   const o = opts || {};
   const chrome = await findChrome();
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rbi-shapes-'));
+  const dir = o.stateDir || fs.mkdtempSync(path.join(os.tmpdir(), 'rbi-shapes-')); // o.stateDir：接着用上一次留下的状态目录（“边缘重新起一遍”的用例；上一套停的时候 stack.keepState = true）
   const state = path.join(dir, 'state');
-  fs.mkdirSync(state);
+  if (!fs.existsSync(state)) fs.mkdirSync(state);
   if (o.manifest) fs.writeFileSync(path.join(state, 'manifest.json'), JSON.stringify(o.manifest));
   const origin = o.plain ? await startPlain() : await startOrigin(o.redirect, o.go);
   const tmp = http.createServer();
@@ -254,8 +266,8 @@ async function startStack(opts) {
   const local = o.engine === 'local';
   const engine = local ? { port: 0, stats: null, close: async () => {} } : await startCollector(origin.url, url, chrome, o.keepMs);
   const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
-    RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
-    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}, o.shapeText ? { RBI_SHAPE_TEXT: '1' } : {}, o.zeroconf ? { RBI_ZEROCONF: '1' } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）；o.shapeText 样子里认页面自己写出来的字（缺省关：这些格子留空）
+    RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: o.maxPar ? String(o.maxPar) : '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
+    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}, o.shapeText ? { RBI_SHAPE_TEXT: '1' } : {}, o.zeroconf ? { RBI_ZEROCONF: '1' } : {}, o.queueMaxMs ? { RBI_QUEUE_MAX_MS: String(o.queueMaxMs) } : {}, o.jobTimeoutMs ? { RBI_JOB_TIMEOUT_MS: String(o.jobTimeoutMs) } : {}, o.retryPage ? { RBI_RETRY_PAGE: '1' } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）；o.shapeText 样子里认页面自己写出来的字（缺省关：这些格子留空）；o.maxPar 同时收几页（缺省 4）、o.queueMaxMs 排队最多等多久、o.jobTimeoutMs 一次收页多久算超时、o.retryPage 取不到页时给一页“稍后重试”（缺省关）
   if (!o.zeroconf) delete env.RBI_ZEROCONF; else if (o.zeroconf !== 'module') delete env.RBI_SITE; // o.zeroconf：不带站点配置模块，只给回源地址（RBI_ZEROCONF，缺省关：没有模块就起不来）；o.zeroconf = 'module' 是开关开着、模块照带。不带模块时源站用 o.plain 那个普通拼好页面的站
   if (!o.templates) delete env.RBI_TEMPLATE_ACCOUNTS; // 环境里不该带着别的模板账号
   if (!o.prefetch) delete env.RBI_PREFETCH;
@@ -267,6 +279,9 @@ async function startStack(opts) {
   if (!o.noShapes) delete env.RBI_SHAPES;
   if (!o.sanitizeWorkers) delete env.RBI_SANITIZE_WORKERS;
   if (!o.shapeText) delete env.RBI_SHAPE_TEXT;
+  if (!o.queueMaxMs) delete env.RBI_QUEUE_MAX_MS;
+  if (!o.jobTimeoutMs) delete env.RBI_JOB_TIMEOUT_MS;
+  if (!o.retryPage) delete env.RBI_RETRY_PAGE;
   if (!local) delete env.RBI_ENGINE; // 环境里不该带着别的接法
   const child = spawn(process.execPath, ['edge.js'], { cwd: EDGE_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const logs = [];
@@ -293,6 +308,7 @@ async function startStack(opts) {
   };
   const admin = (method, p, body) => call(method, p, { headers: { 'x-collect-secret': SECRET }, body });
   const shapesFile = () => { try { return fs.readFileSync(path.join(state, 'shapes.json'), 'utf8'); } catch (e) { return ''; } };
+  let stopped = false; // 停过了就不再停一遍（进程是被信号结束的，exitCode 还是 null）
   const stop = async () => {
     // 每一步都限时：哪一个关不掉也不一直等。哪一步超时了打一行，方便找原因
     const limit = async (p, what) => {
@@ -302,12 +318,13 @@ async function startStack(opts) {
       clearTimeout(timer);
       if (got !== 'ok') console.log('[harness] stop: ' + what + ' -> ' + got);
     };
-    if (child.exitCode === null) { child.kill(); await limit(once(child, 'exit').catch(() => {}), 'edge process exit'); }
+    if (!stopped && child.exitCode === null) { stopped = true; child.kill(); await limit(once(child, 'exit').catch(() => {}), 'edge process exit'); }
     await limit(engine.close().catch(() => {}), 'engine close');
     await limit(origin.close().catch(() => {}), 'origin close');
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+    try { if (!me.keepState) fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {} // keepState：停的时候状态目录留着（见返回的那一项）
   };
-  return { url, origin, state, logs, tail, req: call, login, admin, shapesFile, until, stop, engineStats: engine.stats }; // engineStats：收 DOM 的服务那边的引擎计数（引擎开在边缘自己进程里时没有）
+  const me = { url, origin, dir, state, logs, tail, req: call, login, admin, shapesFile, until, stop, keepState: false, engineStats: () => engine.stats(), engineStop: local ? null : engine.stop, engineStart: local ? null : engine.start }; // engineStats：收 DOM 的服务那边的引擎计数（引擎开在边缘自己进程里时没有）；engineStop / engineStart：把收 DOM 的服务停掉、在同一个端口上再起；keepState：停的时候状态目录留着，给下一套接着用（o.stateDir）
+  return me;
 }
 
 // 从 body 往下数子元素的序号（与固定脚本、引擎同一种算法）：页面上某个元素的“结构位置”
