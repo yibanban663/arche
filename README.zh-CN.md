@@ -73,6 +73,7 @@ edge/      对人的那一层：登录、会话、真凭证、按角色留样子
            访客固定脚本、站点配置                                                      docs/EDGE.md
 docs/      standing.md 是完工路线和检查
            ux-two-days.md 是两天的体验计划（#94）和做出来的结果
+           universal-mode.md 是通用模式的清单（#113）和每一组做到哪儿
 test/      不启动浏览器的单测，和对着合成源站的真浏览器用例                          test/README.md
 tools/     检查脚本；走查每一步的读数 → 六个体验数（只出数）                          tools/ux-metrics.js
 ```
