@@ -95,6 +95,8 @@ export interface CapturedDocument {
   bodyAttrs: string;
   bodyStyleAttr: string | null;
   docType?: string;
+  /** How many WebSocket connections this page opened (a count only). The engine cannot stop them: they do not go through request interception. */
+  live?: number;
   settled?: 'quiet' | 'timeout';
   dropped?: true;
 }

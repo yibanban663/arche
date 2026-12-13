@@ -48,7 +48,7 @@ sequenceDiagram
 
 | type | 字段 | 用途 |
 |---|---|---|
-| `dom-snapshot` | `path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, kept?` | 一份没有源站脚本的文档。每一次收页的每一张都带样式（这里不留会话状态）。`kept: true` 只出现在接着用他留着的那一页、而且没有重新打开的时候：这一张就是上一次的那一张，这一页上之前替他做过的操作都还在 |
+| `dom-snapshot` | `path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, kept?` | 一份没有源站脚本的文档。每一次收页的每一张都带样式（这里不留会话状态）。`kept: true` 只出现在接着用他留着的那一页、而且没有重新打开的时候：这一张就是上一次的那一张，这一页上之前替他做过的操作都还在。`live` 是这一页开过几条实时连接（WebSocket；引擎拦不住，只数着），只有个数 |
 | `sync-ready` | `kept?` | 第一张已经发了。`kept` 同上 |
 | `collect-done` | `id, ok, settled, path` | `collect` 做完了。`settled` 是 `quiet`（页面静止了）或 `timeout`（等满了） |
 | `error` | `code, terminal?` | `COLLECTOR_DENIED`（没给够东西，带 `terminal`）、`LIMIT`（同时在收的页到了上限）、`NAVIGATION_BLOCKED`（要的地址或源站跳去的地方不在许可的源里）、`TIMEOUT`（哪一步没在时限内完成）、`SNAPSHOT`（拍不出文档）、`CLOSED`（引擎已经关了）、`CAPTURE_FAILED`（别的错）。出错之后这一页就关了 |

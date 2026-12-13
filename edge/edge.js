@@ -118,7 +118,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -321,7 +321,7 @@ function collect(job) {
       if (m.type === 'dom-snapshot') {
         if (m.kept === true) job.stayed = true; // 这一张就是他留着的那一页，没有重新打开过
         if (m.css) css = m.css; // 样式没变时引擎不重发，留最近一份
-        last = { path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType };
+        last = { path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType, live: Number(m.live) > 0 ? Math.round(Number(m.live)) : 0 }; // live：这一页开过几条实时连接（只有个数，见 noteLive）
         if (!job.actions.length && !job.settle) finish(null); // 没有操作要转：等页面静止后的第一张就是结果（要求多等一会儿的见下面 collect）
         return;
       }
@@ -371,6 +371,7 @@ async function render(job) {
     job.landed = String(r.path || job.page).split('#')[0]; // 落地的页面（操作之后可能不是要的那一页）
     stats.renderMs += Date.now() - t0;
     if (!job.held && manifest.learn) learnJob(job, r);
+    noteLive(job, r);
     learnAssets(r);
     if (process.env.RBI_DEBUG === '1') log('job done', job.page, '->', r.path, (Date.now() - t0) + 'ms');
     return r;
@@ -385,6 +386,20 @@ function learnJob(job, r) {
   page.lastOk = Date.now();
   for (const key of job.rules) bump(page.rules, key);
   saveManifest();
+}
+// 这一页开过实时连接（WebSocket）。引擎拦不住它：握手不经过请求拦截，是从引擎的浏览器直接连出去的；边缘也没法替它答复，
+//   所以访客看到的是没有实时数据的一页。记一笔，不悄悄：计数里 live 是一共开过几条；侦察模式里记在清单的这一页上（live，取最大的那一次），
+//   学完看得见哪几页要实时数据。日志那一行、清单里只有路径形态和个数，不带页面上的字
+function noteLive(job, r) {
+  const n = Math.round(Number(r && r.live) || 0);
+  if (!(n > 0)) return;
+  stats.live += n;
+  const landed = shape(String(r.path || job.page).split(/[?#]/)[0]);
+  log('live connections of this page go straight from the engine to the network (the edge cannot answer them):', landed.slice(0, 80), 'n=' + n);
+  if (manifest.learn) {
+    const page = manifest.pages[landed] || (manifest.pages[landed] = { n: 0, rules: {} });
+    if (!((Number(page.live) || 0) >= n)) { page.live = n; saveManifest(); }
+  }
 }
 // 页面、样式里引用到的资源（引擎把资源地址改写成 /m/…）记下来：只认属性值、srcset、样式里的 url( )，页面文字里长得像的不算
 function learnAssets(r) {

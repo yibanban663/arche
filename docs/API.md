@@ -29,7 +29,7 @@ await engine.close();
 | 选项 | 缺省 | 含义 |
 |---|---|---|
 | `originUrl` | 必填 | 源站地址，http(s)，不带 URL 凭据。只有它的源有用：页面都开在这个源上 |
-| `requestOrigins` | `[]` | 页面还可以去的几个源（CDN、接口域）。源站和这张表之外的请求一律拦下，包括导航、表单提交、弹窗；主框架导航被拦时这一页以 `NAVIGATION_BLOCKED` 失败。这不是浏览器的出站过滤器：宿主还要在网络上把它隔开 |
+| `requestOrigins` | `[]` | 页面还可以去的几个源（CDN、接口域）。源站和这张表之外的请求一律拦下，包括导航、表单提交、弹窗；主框架导航被拦时这一页以 `NAVIGATION_BLOCKED` 失败。这不是浏览器的出站过滤器：宿主还要在网络上把它隔开。**WebSocket 的握手不在其中**：请求拦截看不到它，页面开的实时连接是从引擎的浏览器直接连出去的，引擎只数着（结果里的 `live`）——所以更要在网络上隔开 |
 | `maxConcurrent` | `8` | 同时在收的页面上限。到了就回绝（`LIMIT`），引擎里不排队：排不排队、等多久由宿主定 |
 | `quietMs` | `300` | 页面静止多久算静止（毫秒）：没有在途的数据请求、最近这段时间没有新的请求、DOM 这段时间没变。读不到页面此刻的样子（页面正忙，这一读超时了）算“还在变”：静止只能建立在实际读到的一张上 |
 | `maxWaitMs` | `8000` | 页面一直不静止时最多等多久。等满了照样拍一张，`settled` 是 `timeout` |
@@ -66,10 +66,11 @@ await engine.close();
 ## 拿到的文档
 
 ```js
-{ path, title, html, css, w, h, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, settled?, dropped? }
+{ path, title, html, css, w, h, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live?, settled?, dropped? }
 ```
 
 - `html` 是 body 里面的内容，没有源站脚本；`path` 是真正落地的地方（源站跳转之后）。
+- `live` 是这一页开过几条实时连接（WebSocket）：只有个数。引擎拦不住它们（见上面 `requestOrigins` 那一行），宿主看到它自己决定怎么办。
 - `css` 是文档序的样式：`<style>` 原样，样式表每个只剩一句 `@import url(/m/<路径>)`。正文由宿主自己去源站取——样式表是站上公开的静态文件，不带谁的凭证。别的源上的样式表写成 `@import url("/m/o/<编码的源>/<路径>")`。段与段之间用 `/*__xy_css_segment_v76__*/` 隔开。
 - 同源的资源地址（图片、字体）改写成 `/m/<路径>`，别的源的是 `/m/o/<编码的源>/<路径>`：宿主按自己的清单决定给不给。
 - `settled` 是 `quiet`（静止了）或 `timeout`（等满了）；`dropped: true` 只在 `precheck` 说不的时候有。
