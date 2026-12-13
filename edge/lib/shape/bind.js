@@ -137,7 +137,7 @@ function bindDiff(va, vb, ctx) {
     if (!hit) continue;
     return [].concat(pre ? [pre] : [], [hit], suf ? [suf] : []);
   }
-  return cutSlot(va, vb, ctx) || dateSlot(va, vb, ctx) || numSlot(va, vb, ctx) || shortNum(va, vb, ctx) || countSlot(va, vb, ctx);
+  return cutSlot(va, vb, ctx) || dateSlot(va, vb, ctx) || numSlot(va, vb, ctx) || shortNum(va, vb, ctx) || durSlot(va, vb, ctx) || countSlot(va, vb, ctx);
 }
 // ---------- 格式化过的数字 ----------
 // 两份上的字各是“一段字 + 一个数 + 一段字”（见 shape/num.js 的 split），前后的字两边相同；这个数是答复里同一个位置的值照同一种写法写出来的
@@ -173,17 +173,20 @@ function numListOf(ctx, side) {
   memo[key] = out;
   return out;
 }
+const valueLists = (ctx) => { // 位置 → 这一份在这个位置上取到过的各个值（两份各一张）
+  const values = (side) => {
+    const m = new Map();
+    for (const c of numListOf(ctx, side)) { const l = m.get(c.k + ' ' + c.ptr); if (l) { if (l.length < 64 && !l.includes(c.v)) l.push(c.v); } else m.set(c.k + ' ' + c.ptr, [c.v]); }
+    return m;
+  };
+  return [values('A'), values('B')];
+};
 function numSlot(va, vb, ctx) {
   if (!ctx.text) return null; // 没开（RBI_SHAPE_TEXT）：这种格子照旧留空
   if (!NUMY.test(va) || !NUMY.test(vb)) return null;
   const a = ops.num.split(va, true), b = ops.num.split(vb, true); // 带量级单位的数（12.3万）也认
   if (!a || !b || a.pre !== b.pre || a.suf !== b.suf) return null; // 数前后的字两边不一样：不是“固定文字包着一个数”
-  const values = (side) => { // 位置 → 这一份在这个位置上取到过的各个值
-    const m = new Map();
-    for (const c of numListOf(ctx, side)) { const l = m.get(c.k + ' ' + c.ptr); if (l) { if (l.length < 64 && !l.includes(c.v)) l.push(c.v); } else m.set(c.k + ' ' + c.ptr, [c.v]); }
-    return m;
-  };
-  const mine = values('A'), theirs = values('B');
+  const [mine, theirs] = valueLists(ctx);
   const places = [];
   for (const [key, la] of mine) {
     const lb = theirs.get(key);
@@ -211,6 +214,43 @@ const rowWays = (list) => {
   for (const w0 of list) for (const g of w0.g ? [w0.g] : w0.tiers ? [',', ''] : [',']) { const w = w0.g ? w0 : Object.assign({}, w0, { g }); if (!out.some((z) => ops.num.same(z, w))) out.push(w); }
   return out;
 };
+// ---------- 算出来的时长 ----------
+// “3小时 15分”（见 shape/dur.js）。两份底行的字各是几组“数 + 单位”，单位的字对得上同样几档；答复里同一个位置的值（秒，或者毫秒）照某种“0 写不写”
+// 写得出这两行的字 → 时长槽 { k, ptr, dur: { ladder, sep, scale } }。几处都说得通的都记上（alt）；0 写不写、补不补零拿每一行核出来（见 tree.js 的 reconcile）。
+// 只在开关开着时认
+function durSlot(va, vb, ctx) {
+  if (!ctx.text) return null;
+  if (va === vb || !/^\D*\d/.test(va) || !/^\D*\d/.test(vb)) return null;
+  const a = ops.dur.parse(va), b = ops.dur.parse(vb);
+  if (!a || !b || a.pre !== b.pre || a.suf !== b.suf || (a.sep !== null && b.sep !== null && a.sep !== b.sep)) return null;
+  const ladder = ops.dur.ladder(a, b);
+  if (!ladder) return null;
+  const [mine, theirs] = valueLists(ctx), places = [];
+  for (const [key, la] of mine) {
+    const lb = theirs.get(key);
+    if (!lb) continue;
+    const sp = key.indexOf(' ');
+    for (const scale of [1000, 1]) { // 毫秒、秒
+      const fitsA = la.filter((v) => ops.dur.ways(v / scale, ladder, a.groups).length), fitsB = lb.filter((v) => ops.dur.ways(v / scale, ladder, b.groups).length);
+      if (fitsA.length && fitsB.length) places.push({ k: +key.slice(0, sp), ptr: key.slice(sp + 1), scale });
+    }
+  }
+  if (!places.length && !ctx.rel) return null;
+  if (ctx.rel) { // 行里还说得通的一种：两个时间值的差（开始、结束）。几对都记上，拿每一行核（见 tree.js 的 reconcile）
+    const ptrs = (side) => [...new Set(ops.dateListOf(ctx, side).filter((d) => d.k === ctx.arrK).map((d) => d.ptr))];
+    const ta = ptrs('A'), tb = new Set(ptrs('B'));
+    for (let i = 0; i < ta.length; i++) for (let j = i + 1; j < ta.length; j++) if (tb.has(ta[i]) && tb.has(ta[j])) places.push({ k: ctx.arrK, ptr: ta[i], ptr2: ta[j] });
+  }
+  if (!places.length) return null;
+  if (places.length > 1 && !ctx.rel) return null;
+  places.sort((x, y) => x.k - y.k || (x.ptr < y.ptr ? -1 : x.ptr > y.ptr ? 1 : 0));
+  const f = places[0], slot = { k: f.k, ptr: f.ptr, dur: { ladder, sep: a.sep === null ? b.sep : a.sep } };
+  if (f.ptr2 !== undefined) slot.ptr2 = f.ptr2; else slot.dur.scale = f.scale;
+  if ([a, b].some((p) => p.groups.some((g) => g.d.length > 1 && g.d[0] === '0'))) slot.dur.pad = true;
+  if (places.length > 1) slot.alt = places.slice(1).map((p) => (p.ptr2 !== undefined ? [p.k, p.ptr, null, p.ptr2] : [p.k, p.ptr, p.scale]));
+  ctx.numSlots = (ctx.numSlots || 0) + 1;
+  return [].concat(a.pre ? [a.pre] : [], [slot], a.suf ? [a.suf] : []);
+}
 // 两边都是“时间写出来的字”（2026/12/10 18:02:14、12-10 18:02 这样的）：答复里同一个值（时间上的一刻）、同一种写法 → 时间槽 { k, ptr, date: 写法 }。
 // 写法从常见的那些里认，两份都得对得上。只认出一种才算数；认出好几种的（12/10 分不清是月日还是日月），在列表里再拿每一行核，不在列表里的不认。
 // 行里的值从数组的所有元素里找（换了数据的那份，页面上的次序会变）
@@ -537,6 +577,7 @@ const skMix = (kids) => { // 这一层里的元素各有哪几种骨架、各几
   ops.clockKind = clockKind;
   ops.relSlot = relSlot;
   ops.numSlot = numSlot;
+  ops.durSlot = durSlot;
   ops.numListOf = numListOf;
   ops.alignText = alignText;
   ops.slotCount = slotCount;

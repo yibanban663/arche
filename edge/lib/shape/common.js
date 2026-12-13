@@ -197,6 +197,18 @@ function slotGet(s, json, rel, tz, zoneOf) {
     const v = getPtr(rel || json[s.k], s.ptr);
     return Array.isArray(v) ? String(v.length) : undefined;
   }
+  if (s.dur) { // 算出来的时长（见 bind.js 的 durSlot）：这个人的这个值（秒，或者毫秒；或者两个时间值的差）照认出的档、“零头怎么整”“0 写不写”写出来。不是数、说不清怎么写：这一格留空；几处候选写出来不一样的：说不清是哪一处
+    const one = (k, ptr, scale, ptr2) => {
+      let n;
+      if (ptr2 !== undefined) { const a = epochMs(getPtr(rel || json[k], ptr), tz || 0, true), b = epochMs(getPtr(rel || json[k], ptr2), tz || 0, true); if (a === null || b === null) return undefined; n = Math.abs(a - b) / 1000; }
+      else { const v = ops.num.numberOf(getPtr(rel || json[k], ptr)); if (!isFinite(v)) return undefined; n = v / (scale || 1); }
+      return ops.dur.render(n, s.dur) || undefined;
+    };
+    const v = one(s.k, s.ptr, s.dur.scale, s.ptr2);
+    if (v === undefined) return v;
+    for (const alt of s.alt || []) { const w = one(alt[0], alt[1], alt[2] === null ? 1 : alt[2], alt[2] === null ? alt[3] : undefined); if (w !== undefined && w !== v) return CLASH; }
+    return v;
+  }
   if (s.num) { // 格式化过的数字（见 bind.js 的 numSlot）：这个人的这个值，照认出的写法写出来。不是数：说不清怎么填（这一格留空）；几处候选对这个人的值写出来不一样的：说不清是哪一处
     const one = (k, ptr, way) => { const n = ops.num.numberOf(getPtr(rel || json[k], ptr)); return isFinite(n) ? ops.num.write(n, way) : undefined; };
     const v = one(s.k, s.ptr, s.num);

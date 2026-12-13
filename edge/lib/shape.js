@@ -5,12 +5,13 @@
 //   shape/tree.js     元素、临时面板、表格和列表怎么对齐
 //   shape/publish.js  残留检查、变成样子、按访客的数据填回
 //   shape/num.js      格式化过的数字的写法（千分位、小数位、百分号）：bind 认写法、common 填的时候用，两边是同一个
+//   shape/dur.js      算出来的时长（3小时 15分）：档、0 写不写、补零；bind 认、tree 拿每一行核、common 填
 const html = require("./html");
 const crypto = require("crypto");
 const { getPtr, W, findStr, flatten, escKey } = require("./jsonptr");
 const { MARK } = require("./perturb");
 const zoneLib = require("./zone");
-const ops = { html, crypto, getPtr, W, findStr, flatten, escKey, MARK, zoneLib, num: require("./shape/num") };
+const ops = { html, crypto, getPtr, W, findStr, flatten, escKey, MARK, zoneLib, num: require("./shape/num"), dur: require("./shape/dur") };
 require("./shape/common")(ops);
 require("./shape/bind")(ops);
 require("./shape/tree")(ops);
