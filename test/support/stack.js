@@ -13,6 +13,7 @@ const { createEngine } = require('../../lib/engine');
 const { createCollectorService } = require('../../service/collector');
 const EDGE_DIR = path.join(__dirname, '..', '..', 'edge');
 const SITE_FILE = path.join(__dirname, 'site.js');
+const SITE_NOROLE_FILE = path.join(__dirname, 'site-norole.js'); // 第二种站点配置：登录结果里不告诉边缘角色（o.site = 'norole'）
 const SECRET = 'test-secret-0123456789abcdef-only-for-tests';
 const { startPlain } = require('./plain'); // 第二个合成源站：普通拼好页面的站（o.plain），给“只给回源地址就能起”的用例当源站
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64'); // 一个像素
@@ -43,10 +44,12 @@ const projectsOf = (u, offset, limit) => {
 // chain = 项目页上再多一个按钮：点了先问一个接口，答复回来才画出第二个按钮（给“一串操作连着重放，第二下得等第一下带出来的请求”的用例）；
 // bodyAttrs = 页面的 body 自己带一个 class 和一句样式（给“原地换不动 body 自己的属性”的用例）；
 // st.slow = { 接口地址: 毫秒 }：这些接口答复前先等这么久（让一次收页足够慢，测得了“手上在忙的时候又点了别的”）
+// st.navMore：导航上人人都多一项 /reports（站点改了导航：给“用导航当角色”的用例看指纹跟着变）；st.landingPlain：项目页上管理员的导航里没有管理那一项，别的页上才有
+//      （两个角色落地页的导航一样、别的页才不一样；配着 st.dealsLink：导航上人人都有一项通到 Deals 页，那一页才走得进去）
 // /graphics 页：一张图片、一个图标文件里的图标、一个字体文件，和一个名字像图片、源站给的却是页面的文件（给“资源只给引用过的站内文件”的用例）
 // /wallet 页：问一个接口，把余额照页面自己的写法写出来（千分位、两位小数）——答复里没有页面上这个字（给“页面自己写出来的字”的用例）
 const DIRTY_HTML = '<div class="dirty"><script>window.__dirtyScript = 1;</script><a href="https://elsewhere.example/x" onclick="window.__dirtyClick = 1">off-site</a><img src="https://elsewhere.example/p.png" onerror="window.__dirtyErr = 1"><iframe src="https://elsewhere.example/frame"></iframe><object data="https://elsewhere.example/o"></object><embed src="https://elsewhere.example/e"><img srcset="https://elsewhere.example/a.png 1x"><style>.dirty{background:url(https://elsewhere.example/bg.png)} .dirty em{color:blue}</style><p onclick="window.__dirtyP = 1">text <em>here</em></p><a href="/projects">in site</a><form action="https://elsewhere.example/f"></form><svg><a xlink:href="javascript:window.__dirtySvg = 1"><circle r="3"></circle></a></svg></div>';
-function appJs(dirty, go, icon, form, fewer, chain) {
+function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, dealsLink) {
   return `(function () {
   'use strict';
   var root = document.getElementById('root');
@@ -58,7 +61,7 @@ function appJs(dirty, go, icon, form, fewer, chain) {
   var api = function (p) { return fetch(p, { headers: { authorization: 'Bearer ' + tok } }).then(function (r) { return r.json(); }); };
   var esc = function (s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); };
   var page = location.pathname, query = location.search, banner = '', extra = '';
-  root.innerHTML = '<nav class="nav"><a href="/projects">Projects</a>' + (role === 'admin' ? '<a href="/admin">Admin</a>' : '') + ${go ? "'<button id=\"toadmin\" class=\"btn\" type=\"button\">Admin page</button>'" : "''"} + '<span class="who"></span><i class="seen" data-seen="' + (seen ? 'old' : 'none') + '"></i><small class="clock"></small><small class="sclock"></small></nav><main><div class="content"></div></main>';
+  root.innerHTML = '<nav class="nav"><a href="/projects">Projects</a>' + (role === 'admin' && !(${landingPlain ? 'true' : 'false'} && page === '/projects') ? '<a href="/admin">Admin</a>' : '') + ${navMore ? "'<a href=\"/reports\">Reports</a>'" : "''"} + ${dealsLink ? "'<a href=\"/deals\">Deals</a>'" : "''"} + ${go ? "'<button id=\"toadmin\" class=\"btn\" type=\"button\">Admin page</button>'" : "''"} + '<span class="who"></span><i class="seen" data-seen="' + (seen ? 'old' : 'none') + '"></i><small class="clock"></small><small class="sclock"></small></nav><main><div class="content"></div></main>';
   var showAdmin = function () { page = '/admin'; return api('/api/admin/stats').then(function (s) { extra = '<h1>Admin</h1><ul class="stats"><li>Users: ' + s.users + '</li><li>Mode: ' + s.mode + '</li></ul>'; render(); }); };
   var goBtn = root.querySelector('#toadmin'); if (goBtn) goBtn.onclick = function () { history.pushState({}, '', '/admin'); showAdmin().catch(function () {}); }; // 不是链接的按钮：只去另一页
   var clock = root.querySelector('.clock'), pad = function (n) { return (n < 10 ? '0' : '') + n; }; // 侧栏里的实时时钟：每秒变
@@ -113,7 +116,7 @@ function appJs(dirty, go, icon, form, fewer, chain) {
 }
 
 async function startOrigin(redirect, go) {
-  const st = { hits: {}, auth: [], logins: [], shellJs: 'app-1111', shellCss: 'app-1111', rich: false, redirect: redirect || null, dirty: false, undrawn: new Set(), go: !!go, form: false, fewer: false, chain: false, bodyAttrs: false, slow: {} }; // redirect = 哪些地址源站跳转到别处 { 路径: 地址 }；undrawn = 哪几次打开主区域没画出来（“路径#这是它第几次被打开”）
+  const st = { hits: {}, auth: [], logins: [], shellJs: 'app-1111', shellCss: 'app-1111', rich: false, redirect: redirect || null, dirty: false, undrawn: new Set(), go: !!go, form: false, fewer: false, chain: false, bodyAttrs: false, slow: {}, navMore: false, landingPlain: false, dealsLink: false }; // redirect = 哪些地址源站跳转到别处 { 路径: 地址 }；undrawn = 哪几次打开主区域没画出来（“路径#这是它第几次被打开”）
   const tokens = new Map();
   let seq = 0;
   const hit = (k) => { st.hits[k] = (st.hits[k] || 0) + 1; return st.hits[k]; };
@@ -134,7 +137,7 @@ async function startOrigin(redirect, go) {
         st.logins.push(name);
         return json(res, 200, { token, username: name, display_name: user.display, role: user.role });
       }
-      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form, st.fewer, st.chain)); return; }
+      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form, st.fewer, st.chain, st.navMore, st.landingPlain, st.dealsLink)); return; }
       if (u.pathname === '/assets/app-' + st.shellCss + '.css') { hit('css'); res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' }); res.end('body{font-family:sans-serif;margin:16px}.nav{display:flex;gap:16px;border-bottom:1px solid #ccc}'); return; }
       if (u.pathname === '/img/q.png') { hit('png'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(PNG); return; }
       if (u.pathname === '/img/page.png') { hit('page-as-png'); res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); res.end('<p>a page behind a picture' + String.fromCharCode(8217) + 's name</p>'); return; } // 名字像图片，给的却是页面
@@ -265,9 +268,9 @@ async function startStack(opts) {
   // o.engine === 'local'：引擎开在边缘自己的进程里（RBI_ENGINE=local），不另起收 DOM 的服务
   const local = o.engine === 'local';
   const engine = local ? { port: 0, stats: null, close: async () => {} } : await startCollector(origin.url, url, chrome, o.keepMs);
-  const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
+  const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: o.site === 'norole' ? SITE_NOROLE_FILE : SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
     RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: o.maxPar ? String(o.maxPar) : '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
-    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}, o.shapeText ? { RBI_SHAPE_TEXT: '1' } : {}, o.zeroconf ? { RBI_ZEROCONF: '1' } : {}, o.queueMaxMs ? { RBI_QUEUE_MAX_MS: String(o.queueMaxMs) } : {}, o.jobTimeoutMs ? { RBI_JOB_TIMEOUT_MS: String(o.jobTimeoutMs) } : {}, o.retryPage ? { RBI_RETRY_PAGE: '1' } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）；o.shapeText 样子里认页面自己写出来的字（缺省关：这些格子留空）；o.maxPar 同时收几页（缺省 4）、o.queueMaxMs 排队最多等多久、o.jobTimeoutMs 一次收页多久算超时、o.retryPage 取不到页时给一页“稍后重试”（缺省关）
+    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}, o.shapeText ? { RBI_SHAPE_TEXT: '1' } : {}, o.zeroconf ? { RBI_ZEROCONF: '1' } : {}, o.queueMaxMs ? { RBI_QUEUE_MAX_MS: String(o.queueMaxMs) } : {}, o.jobTimeoutMs ? { RBI_JOB_TIMEOUT_MS: String(o.jobTimeoutMs) } : {}, o.retryPage ? { RBI_RETRY_PAGE: '1' } : {}, o.roleFp ? { RBI_ROLE_FP: '1' } : {}); // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）；o.shapeText 样子里认页面自己写出来的字（缺省关：这些格子留空）；o.maxPar 同时收几页（缺省 4）、o.queueMaxMs 排队最多等多久、o.jobTimeoutMs 一次收页多久算超时、o.retryPage 取不到页时给一页“稍后重试”（缺省关）、o.roleFp 登录结果里没有角色的人按导航的样子分组（缺省关）
   if (!o.zeroconf) delete env.RBI_ZEROCONF; else if (o.zeroconf !== 'module') delete env.RBI_SITE; // o.zeroconf：不带站点配置模块，只给回源地址（RBI_ZEROCONF，缺省关：没有模块就起不来）；o.zeroconf = 'module' 是开关开着、模块照带。不带模块时源站用 o.plain 那个普通拼好页面的站
   if (!o.templates) delete env.RBI_TEMPLATE_ACCOUNTS; // 环境里不该带着别的模板账号
   if (!o.prefetch) delete env.RBI_PREFETCH;
@@ -282,6 +285,7 @@ async function startStack(opts) {
   if (!o.queueMaxMs) delete env.RBI_QUEUE_MAX_MS;
   if (!o.jobTimeoutMs) delete env.RBI_JOB_TIMEOUT_MS;
   if (!o.retryPage) delete env.RBI_RETRY_PAGE;
+  if (!o.roleFp) delete env.RBI_ROLE_FP;
   if (!local) delete env.RBI_ENGINE; // 环境里不该带着别的接法
   const child = spawn(process.execPath, ['edge.js'], { cwd: EDGE_DIR, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const logs = [];

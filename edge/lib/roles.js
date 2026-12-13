@@ -21,7 +21,9 @@ module.exports = function createRoleShapes(deps) {
   const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reachTry: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set(), reach: new Map(), reachUse: new Map() }; // reach、reachUse：直达兜底试过的（见 mayReach）
   const key = (role, sp) => String(role || '') + '\u0000' + sp;
   const name = (k) => String(k).replace('\u0000', ' ');
-  const roleOf = (actor) => String((actor && actor.user && actor.user.role) || '');
+  // 这个人算在哪一组：登录结果里没有角色、按导航的样子分了组的（见 edge.js 的 collectPage），用那个；不然用登录结果里的角色。
+  //   每一次都现读：按导航分组的人，他的组要等他这一回登录之后的第一页收完才有，也可能收着收着换了一组
+  const roleOf = (actor) => String((actor && ((actor.nav && actor.nav.fp) || (actor.user && actor.user.role))) || '');
   const spOf = (full) => D.shape(String(full || '/').split('?')[0]);
   // 打开方式的键：路径形态 + 查询。编号不同、查询相同是同一种（编号取访客自己地址里的那一段）；
   // 样子里只记这个键，不记收样子那一次的完整地址（那是那个账号的东西）
@@ -257,8 +259,9 @@ module.exports = function createRoleShapes(deps) {
   // 返回的就是这两个给的（带缓存的那一份）
   async function page(actor, full, held, d, visitor) { // visitor = 这一次访客请求的记号（见 begin），没有就是别的来路
     const role = roleOf(actor), sp = spOf(full), skey = key(role, sp);
+    const unknown = !role && D.roleLater; // 他的组要等他这一页收完才有（见 roleOf）：这一页不找样子——“没角色”那一组里放的是别人的
     for (let round = 0; round < 3; round++) {
-      const st = S.shapes.get(skey);
+      const st = unknown ? undefined : S.shapes.get(skey);
       if (st && st.redirect) return d.perPerson(); // 源站把这一页带到别处（别的页、登录页）：这一页没有自己的样子
       if (st && st.ok) {
         if (st.shape.recipes[vkey(full)]) return d.filled(() => fill(actor, full, st.shape, held).catch((e) => { if (e && e.reason === 'unbound') return d.direct(); throw e; })); // 绑不上：退回按人收页
@@ -279,16 +282,26 @@ module.exports = function createRoleShapes(deps) {
       const rec = {};
       const entry = { pending: null, at: Date.now() };
       const first = d.perPerson(rec);
+      const own = () => key(roleOf(actor), sp); // 记在哪一组：按他收完那时候的组（按导航分组的人这时候才有，也可能收着收着换了一组）
       entry.pending = first.then(() => {
+        const now = own();
+        if (now !== skey && S.shapes.get(skey) === entry) S.shapes.delete(skey); // 等这一次的人到新的那一组里去找
         if (!rec.job || !rec.job.page) return null; // 他拿到的是短缓存里的那一份（边缘没有重新收）：没有新的记录可抠
-        if (spOf(rec.job.landed || full) !== sp) { S.shapes.set(skey, { redirect: spOf(rec.job.landed), at: Date.now() }); return null; } // 样子只记它真正收下来的那一页
-        return build(actor, skey, sp, { landed: rec.job.landed || full, page: rec.job.page, record: rec.job.record ? [...rec.job.record.values()] : [] });
+        if (spOf(rec.job.landed || full) !== sp) { S.shapes.set(now, { redirect: spOf(rec.job.landed), at: Date.now() }); return null; } // 样子只记它真正收下来的那一页
+        if (unknown) { // 组还没有的人：收完这一页他还是没有组（页上没有导航）——不抠，抠出来也没有谁用。有组了：这一对只记在他那一组下面；那一组已经有样子、或者正收着，就不重复收
+          if (!roleOf(actor)) return null;
+          const st2 = S.shapes.get(now);
+          if (st2 && (st2.ok || st2.pending || st2.redirect)) return null;
+          S.shapes.set(now, entry);
+        }
+        return build(actor, now, sp, { landed: rec.job.landed || full, page: rec.job.page, record: rec.job.record ? [...rec.job.record.values()] : [] });
       }).then((sh) => {
-        if (sh) return ok(skey, sh);
-        if ((S.shapes.get(skey) || {}).redirect) return; // 源站把这一页带到了别处：记下的是它
-        if (S.shapes.get(skey) === entry) S.shapes.delete(skey); // 没有新的记录可抠：不算抠失败（不进那一段冷却）。这一页当作还没有人来过，下回有人重新收了这一页再抠
-      }, (e) => fail(skey, e));
-      S.shapes.set(skey, entry);
+        const now = own();
+        if (sh) return ok(now, sh);
+        if ((S.shapes.get(now) || {}).redirect) return; // 源站把这一页带到了别处：记下的是它
+        if (S.shapes.get(now) === entry) S.shapes.delete(now); // 没有新的记录可抠：不算抠失败（不进那一段冷却）。这一页当作还没有人来过，下回有人重新收了这一页再抠
+      }, (e) => fail(own(), e));
+      if (!unknown) S.shapes.set(skey, entry); // 组还没有的人：别的人不等这一次（他们收完各自的页才有各自的组）
       return first;
     }
     return d.perPerson();
