@@ -11,15 +11,15 @@ const HELLO = { type: 'hello', path: '/a', collector: { sid: 's', job: 'j', stor
 const SHOT = { path: '/a', title: 't', html: '<html></html>', css: '' };
 
 // 替身引擎：开出来的那一页每走一步记一笔（calls）、关一次记一笔（closed）、留一次记一笔（kept）。拍过的那几张记在 shots 里
-// gates：哪一步握着不放；shut：握着的那一步放了之后是不是像被关页打断那样出错；reuse：这一次该接着用哪一页留着的那一页（没有就不给）
-function fake(gates, shut, reuse) {
+// gates：哪一步握着不放；shut：握着的那一步放了之后是不是像被关页打断那样出错；reuse：这一次该接着用哪一页留着的那一页（没有就不给）；shot：拍出来的那一张（缺省 SHOT）
+function fake(gates, shut, reuse, shot) {
   const engine = { pages: [] };
   engine.open = async (job) => {
     if (reuse) { const old = reuse(job); if (old) { old.reused = true; old.calls.push('reused:' + job.path + ':' + String(job.again) + ':' + job.key); return old; } }
     const s = { job, closed: 0, calls: [], shots: [], where: null, reused: false, kept: false, still: false, gates: Object.assign({ open: null, goto: null, settle: null }, gates || {}), shut: shut || (() => false) };
     for (const step of ['goto', 'settle']) s[step] = async function () { this.calls.push(step); if (this.gates[step]) { await this.gates[step]; if (this.shut()) throw new Error('Target closed'); } if (step === 'settle') return 'quiet'; };
-    s.snapshot = async function () { this.calls.push('snapshot'); this.shots.push(SHOT); return SHOT; };
-    s.firstSnapshot = async function () { this.calls.push('first'); this.shots.push(SHOT); return SHOT; };
+    s.snapshot = async function () { this.calls.push('snapshot'); this.shots.push(shot || SHOT); return shot || SHOT; };
+    s.firstSnapshot = async function () { this.calls.push('first'); this.shots.push(shot || SHOT); return shot || SHOT; };
     s.lastSnapshot = function () { this.calls.push('last'); return this.shots.length ? this.shots[this.shots.length - 1] : null; };
     s.unchangedSinceShot = async function () { return this.still; }; // still：拍了上一张之后页面没动过
     s.at = function (path) { return this.where === path; };
@@ -33,6 +33,18 @@ function fake(gates, shut, reuse) {
   return engine;
 }
 const hear = (ch) => { const got = []; ch.onmessage = (m) => got.push(m.type + (m.id === undefined ? '' : ':' + m.id)); return got; };
+
+test('how long each part of the capture took goes with the picture (numbers only, as it is): the edge adds it up to see where a click’s time goes', async () => {
+  const TIMING = { ctx: 12, setup: 30, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0 };
+  const engine = fake(undefined, undefined, undefined, Object.assign({}, SHOT, { timing: TIMING }));
+  const ch = new CaptureChannel(engine, async () => null);
+  const got = [];
+  ch.onmessage = (m) => { if (m.type === 'dom-snapshot') got.push(m.timing); };
+  ch.message(HELLO);
+  await tick(); await tick();
+  assert.deepEqual(got, [TIMING]);
+  assert.deepEqual(Object.keys(got[0]).sort(), Object.keys(TIMING).sort(), 'the same parts, nothing else');
+});
 
 test('release while the engine is still opening the page: nothing is answered, and the page that comes out is closed all the same', async () => {
   let out;

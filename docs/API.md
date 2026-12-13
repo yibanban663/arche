@@ -66,11 +66,12 @@ await engine.close();
 ## 拿到的文档
 
 ```js
-{ path, title, html, css, w, h, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live?, settled?, dropped? }
+{ path, title, html, css, w, h, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live?, timing?, settled?, dropped? }
 ```
 
 - `html` 是 body 里面的内容，没有源站脚本；`path` 是真正落地的地方（源站跳转之后）。
 - `live` 是这一页开过几条实时连接（WebSocket）：只有个数。引擎拦不住它们（见上面 `requestOrigins` 那一行），宿主看到它自己决定怎么办。
+- `timing` 是到这一张为止各段用了多少毫秒（只有整数）：`ctx` 开上下文和页面、`setup` 开场的其余几样、`goto` 打开、`settle` 等静止（第一张之前）、`shot` 拍、`act` 操作和等它带出来的请求、`wait` 操作之后等静止、`calls` / `callMs` 数据请求几次和一共多久。各段不求加起来等于整次（宿主拿第一张核对的那一会儿没算）。留着的一页接着用时从头数。
 - `css` 是文档序的样式：`<style>` 原样，样式表每个只剩一句 `@import url(/m/<路径>)`。正文由宿主自己去源站取——样式表是站上公开的静态文件，不带谁的凭证。别的源上的样式表写成 `@import url("/m/o/<编码的源>/<路径>")`。段与段之间用 `/*__xy_css_segment_v76__*/` 隔开。
 - 同源的资源地址（图片、字体）改写成 `/m/<路径>`，别的源的是 `/m/o/<编码的源>/<路径>`：宿主按自己的清单决定给不给。
 - `settled` 是 `quiet`（静止了）或 `timeout`（等满了）；`dropped: true` 只在 `precheck` 说不的时候有。

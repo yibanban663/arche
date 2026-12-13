@@ -80,6 +80,28 @@ export interface CaptureJob {
   again?: true;
 }
 
+/** How long each part of one capture took, in whole milliseconds (numbers only). The parts do not add up to the whole capture: time the host spends between them (checking the skeleton) is not counted. A kept page used again starts from zero. */
+export interface CaptureTiming {
+  /** New browser context and page. */
+  ctx: number;
+  /** The rest of the set-up before the page's scripts run. */
+  setup: number;
+  /** Opening the page, up to DOMContentLoaded. */
+  goto: number;
+  /** Waiting for the page to settle, before the first picture. */
+  settle: number;
+  /** Taking the pictures (all of them added up). */
+  shot: number;
+  /** Actions replayed on the page, and waiting for the data each one asked for. */
+  act: number;
+  /** Waiting for the page to settle after the actions. */
+  wait: number;
+  /** Data calls the page made. */
+  calls: number;
+  /** How long those calls took, each one counted on its own (ones that overlapped are both counted). */
+  callMs: number;
+}
+
 /** A document without origin scripts. Same-origin stylesheets appear as one @import each; the host fetches their text itself. */
 export interface CapturedDocument {
   path: string;
@@ -97,6 +119,8 @@ export interface CapturedDocument {
   docType?: string;
   /** How many WebSocket connections this page opened (a count only). The engine cannot stop them: they do not go through request interception. */
   live?: number;
+  /** How long each part of this capture took up to this picture (numbers only). Not there when the host embeds an older collector service. */
+  timing?: CaptureTiming;
   settled?: 'quiet' | 'timeout';
   dropped?: true;
 }

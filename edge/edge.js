@@ -118,8 +118,13 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank() }; // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
+// 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
+const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
+// 引擎那边拍的各段（lib/capture.js 的 timing）。收 DOM 的服务给来的数：只要这几样里的整数
+const ENGINE_PARTS = ['ctx', 'setup', 'goto', 'settle', 'shot', 'act', 'wait', 'calls', 'callMs'];
+const timingOf = (m) => { const out = {}; if (!m || typeof m !== 'object') return out; for (const k of ENGINE_PARTS) { const v = Number(m[k]); out[k] = Number.isFinite(v) && v > 0 ? Math.round(v) : 0; } return out; };
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
 // 路径里哪一段算编号一类的：纯数字、长标识、字母_数字
@@ -321,7 +326,7 @@ function collect(job) {
       if (m.type === 'dom-snapshot') {
         if (m.kept === true) job.stayed = true; // 这一张就是他留着的那一页，没有重新打开过
         if (m.css) css = m.css; // 样式没变时引擎不重发，留最近一份
-        last = { path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType, live: Number(m.live) > 0 ? Math.round(Number(m.live)) : 0 }; // live：这一页开过几条实时连接（只有个数，见 noteLive）
+        last = { path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType, live: Number(m.live) > 0 ? Math.round(Number(m.live)) : 0, timing: timingOf(m.timing) }; // live：这一页开过几条实时连接（只有个数，见 noteLive）；timing：各段用了多少毫秒（只有数，见 noteTiming）
         if (!job.actions.length && !job.settle) finish(null); // 没有操作要转：等页面静止后的第一张就是结果（要求多等一会儿的见下面 collect）
         return;
       }
@@ -366,12 +371,14 @@ async function render(job) {
   job.rules = new Set();
   if (process.env.RBI_DEBUG === '1') log('job', job.page, 'held=' + job.held, 'storage=' + Object.keys(job.storage).map((k) => k + ':' + String(job.storage[k]).length).join(','));
   try {
-    const r = await withSlot(() => collect(job));
+    let waited = 0; // 排队等了多久（见 withSlot）
+    const r = await withSlot(() => { waited = Date.now() - t0; return collect(job); });
     stats.renderOk++;
     job.landed = String(r.path || job.page).split('#')[0]; // 落地的页面（操作之后可能不是要的那一页）
     stats.renderMs += Date.now() - t0;
     if (!job.held && manifest.learn) learnJob(job, r);
     noteLive(job, r);
+    noteTiming(job, r, Date.now() - t0, waited);
     learnAssets(r);
     if (process.env.RBI_DEBUG === '1') log('job done', job.page, '->', r.path, (Date.now() - t0) + 'ms');
     return r;
@@ -400,6 +407,17 @@ function noteLive(job, r) {
     const page = manifest.pages[landed] || (manifest.pages[landed] = { n: 0, rules: {} });
     if (!((Number(page.live) || 0) >= n)) { page.live = n; saveManifest(); }
   }
+}
+// 这一次收页各段用了多少毫秒（引擎那边的在 dom-snapshot 里，见 collect；边缘这边的在 tidy、onceOn 里）。访客等着的才记进 stats.timing：
+//   后台为抠样子收的没人等，不算。开着 RBI_DEBUG 另往日志里写一行（每一次都写，后台的标 bg）：只有路径形态和数
+function noteTiming(job, r, whole, queue) {
+  const tm = timingOf(r && r.timing);
+  if (r && typeof r === 'object') delete r.timing; // 记过就不要了：这一份随后要发给访客
+  if (process.env.RBI_DEBUG === '1') log('timing', job.background ? 'bg' : 'fg', shape(String(job.page).split('?')[0]).slice(0, 80), 'whole=' + whole, 'queue=' + queue, 'actions=' + (job.actions || []).length, job.again ? 'again=1' : 'again=0', 'why=' + (job.why || '-'), ENGINE_PARTS.map((k) => k + '=' + tm[k]).join(' '));
+  if (job.background) return;
+  const t = stats.timing;
+  t.n++; t.queue += queue;
+  for (const k of ENGINE_PARTS) t[k] += tm[k];
 }
 // 页面、样式里引用到的资源（引擎把资源地址改写成 /m/…）记下来：只认属性值、srcset、样式里的 url( )，页面文字里长得像的不算
 function learnAssets(r) {
@@ -549,21 +567,24 @@ async function withSheets(r) {
 const tidyPool = SANITIZE_WORKERS ? createTidyPool({ size: SANITIZE_WORKERS, origin: ORIGIN.origin, scrubOrigin: SCRUB_ORIGIN }) : null;
 if (tidyPool) stats.pool = tidyPool.stats; // 计数：线程里做完了几页、回到主线程上几页、重新起了几个线程、没给的有几页
 function tidy(r, extra) {
+  const t = Date.now();
   const done = (c) => {
+    stats.timing.tidy += Date.now() - t; // 净化用了多久（填好的页、收下来的页都算在这里）
     clean.add(stats.clean, c.cleaned);
     delete c.cleaned;
     return Object.assign(c, { ok: true, path: r.path, held: !!r.held }, extra || {});
   };
-  if (tidyPool) return tidyPool.tidy(r).then(done);
-  return done(clean.page(r, { scrub: SCRUB_ORIGIN ? (t) => scrubText(t) : null }));
+  if (tidyPool) return tidyPool.tidy(r).then(done, (e) => { stats.timing.tidy += Date.now() - t; throw e; });
+  try { return done(clean.page(r, { scrub: SCRUB_ORIGIN ? (t) => scrubText(t) : null })); } catch (e) { stats.timing.tidy += Date.now() - t; throw e; }
 }
 const notClean = (e) => (e && e.reason === 'clean' ? new Fail(502, 'page not clean') : e instanceof Fail ? e : new Fail(502, 'page not clean'));
-const polish = async (r) => { try { return await tidy(await withSheets(r), { filled: true }); } catch (e) { throw notClean(e); } }; // 填好的页发出去之前同样净化一遍（样子是从盘上读回来的，不假设它干净）。访客要的一页、预取的一页都走它
+const sheeted = (r) => msOf('sheets', () => withSheets(r)); // 取样式表正文用了多久
+const polish = async (r) => { try { return await tidy(await sheeted(r), { filled: true }); } catch (e) { throw notClean(e); } }; // 填好的页发出去之前同样净化一遍（样子是从盘上读回来的，不假设它干净）。访客要的一页、预取的一页都走它
 clean.setOrigin(ORIGIN.origin); // 源站页里写成带源站主机名的绝对地址（源站自己的），发出去时改成只有路径的写法；别的主机名不留
 // 收下来的一页 → 给访客拼文档用的那一份数据（已经净化过）
 async function toPage(r, full) {
   const landed = shape(String(r.path || full).split(/[?#]/)[0]);
-  try { return await tidy(await withSheets(r), { path: r.path || full, held: SITE.held.includes(landed) }); }
+  try { return await tidy(await sheeted(r), { path: r.path || full, held: SITE.held.includes(landed) }); }
   catch (e) { throw notClean(e); }
 }
 // 他留着的那一页，边缘这边记一笔（见下 collectPage）。那一页真正还在不在，以收 DOM 的服务回话里的 kept 为准
@@ -612,8 +633,10 @@ function leftPage(session, wanted) {
 //   只留给他自己（按会话号），到时间就关，人多了先关；见 ../lib/engine.js 的 keep
 // 带着操作的请求，只有“他手上就是这一页（不是填好的页）、要的还是这一页停着的路径、这一页做过的和交来的这一串对得上（见 carries）”才接着用、只做还没做的：
 //   别的情况都先把那一页重新打开到这条路径，这一串从头做一遍。他手上是填好的页时更要重新打开——骨架要拿新打开的真实页面对
-async function collectPage(session, full, anonymous, held, list, rec, pre) {
+async function collectPage(session, full, anonymous, held, list, rec, pre, why) {
   const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
+  job.why = why || 'other'; // 这一次为什么是收的、不是填的（只有叫法，见 pageForBody）
+  stats.captured[job.why] = (stats.captured[job.why] || 0) + 1;
   const mine = session ? keptPage(session) : null; // 他留着的那一页
   if (session) {
     job.keep = true;
@@ -682,9 +705,14 @@ async function pageForBody(session, full, sp, held, list, pre, visitor) {
   const go = list.length && session && roles && pre ? roles.whereTo(session, full, list, pre) : null; // 只是去另一页的操作（核实过的）：不为他重放
   if (go) return pageFor(session, go, [], null);
   const key = pageKey(session, full, list);
-  const perPerson = (rec) => cachedPage(key, () => collectPage(session, full, anonymous, held, list, rec, pre));
-  if (anonymous || list.length || !roles || isShared(sp) || perPersonOnly(sp)) return perPerson(); // 操作员标了“人人相同”的照旧；标了“按人收”的不用样子
-  const direct = async () => { const r = await collectPage(session, full, anonymous, held, [], null, pre); return { r, text: Buffer.from(JSON.stringify(r)), gz: null }; }; // 不进缓存直接收：正在填的那一份占着缓存里的位置
+  let why = 'other'; // 这一次为什么是收页（只有叫法）：记在 stats.captured 里，看访客的时间有多少是花在“没有样子、只好现收”上
+  const perPerson = (rec, code) => { if (code) why = code; return cachedPage(key, () => collectPage(session, full, anonymous, held, list, rec, pre, why)); };
+  if (anonymous) return perPerson(undefined, 'anon'); // 还没登录的人不走样子
+  if (list.length) return perPerson(undefined, 'actions'); // 带着点击、输入要重放的：照旧按人重放（只是去另一页的那种在前面就走了样子）
+  if (!roles) return perPerson(undefined, 'noShapes');
+  if (isShared(sp)) return perPerson(undefined, 'shared'); // 操作员标了“人人相同”的照旧
+  if (perPersonOnly(sp)) return perPerson(undefined, 'person'); // 标了“按人收”的不用样子
+  const direct = async (code) => { why = code || 'unbound'; const r = await collectPage(session, full, anonymous, held, [], null, pre, why); return { r, text: Buffer.from(JSON.stringify(r)), gz: null }; }; // 不进缓存直接收：正在填的那一份占着缓存里的位置
   return roles.page(session, full, held, { perPerson, direct, filled: (make) => cachedPage(key, async () => polish(await make())) }, visitor);
 }
 
@@ -1039,8 +1067,8 @@ function retryPage(res, req, status, back) {
   const doc = Buffer.from('<!DOCTYPE html>\n<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="retry"><title>暂时打不开</title><style>body{font-family:system-ui,sans-serif;margin:48px auto;max-width:32em;padding:0 16px;color:#222}a{color:#036}</style></head><body><main><h1>暂时打不开这一页</h1><p>后台没有回应，请稍后重试。</p><p><a href="' + esc(back) + '">重试</a></p></main></body></html>\n', 'utf8');
   return sendBuffer(res, req, status, doc, { ...HTML_HEADERS, 'retry-after': '5' }, null);
 }
-// 压一次、留着用的函数（按压缩办法各压各的）。缺省压进 holder.gz；要分开放（同一份页面既是接口回答又是文档）就指明字段
-const onceOn = (holder, field) => { const f = (body, enc) => { const h = holder[field] || (holder[field] = {}); return h[enc] || (h[enc] = pack[enc](body).then((out) => out, () => { h[enc] = null; return null; })); }; return f; }; // 没压出来就下次再试
+// 压一次、留着用的函数（按压缩办法各压各的）。缺省压进 holder.gz；要分开放（同一份页面既是接口回答又是文档）就指明字段。压用了多久记在 stats.timing 的 pack 上
+const onceOn = (holder, field) => { const f = (body, enc) => { const h = holder[field] || (holder[field] = {}); return h[enc] || (h[enc] = msOf('pack', () => pack[enc](body)).then((out) => { stats.timing.packBytes += out ? body.length : 0; return out; }, () => { h[enc] = null; return null; })); }; return f; }; // 没压出来就下次再试
 const once = (holder) => onceOn(holder, 'gz');
 function readJson(req, limit) {
   return new Promise((resolve, reject) => {
