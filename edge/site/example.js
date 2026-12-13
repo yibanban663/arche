@@ -3,6 +3,7 @@
 //   RBI_SITE=/path/to/site.js node edge/edge.js
 // 这里只有地址、登录、登录结果里怎么取出角色、空壳路径这几样，不写凭证。站点自己的名字、路径、字段名只出现在这个文件里：
 // 边缘入口和 lib/ 里搜不到它们。
+// 不带这个模块也能起（RBI_ZEROCONF=1，只给 RBI_ORIGIN）：这时登不了，其余按缺省，见 docs/EDGE.md“只给回源地址”。
 //   origin        源站地址。环境变量 RBI_ORIGIN 给了就用它（验收时把边缘指向另一层用）
 //   loginPath     没登录的人去的那一页
 //   homePath      登录之后落地的第一页：每个角色都给

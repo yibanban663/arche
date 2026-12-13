@@ -55,7 +55,7 @@ const DATE_TPLS = (() => { const out = ['HH:mm:ss', 'H:m:s', 'HH:mm', 'H:m', 'MM
 // 排查用：这一段字是不是答复里某个“时间上的一刻”照某种写法写出来的。只出个数和写法的名字：date=这一份对上的个数/另一份在同一个位置也对上的个数 写法
 function dateSource(ctx, ta, tb, tzMin) {
   // 只跟文字骨架相同的写法比（见 dateSlot），答复里的时刻列表算一次（见 dateListOf）：这一段是排查用的，不能比抠样子本身还贵
-  // （186 上项目列表那一页：每留空一格就把所有时间值用七十几种写法各写一遍，一页抠了 5 秒）
+  // （行多、时间值也多的一张列表页：每留空一格就把所有时间值用七十几种写法各写一遍，一页抠了好几秒）
   const tpls = DATE_TPLS.filter((x) => /MMM/.test(x) || ops.tplSkel(x) === ops.skelOf(ta));
   if (!tpls.length) return ' date=0/0';
   let hitA = 0, hitBoth = 0;
