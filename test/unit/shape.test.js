@@ -369,11 +369,11 @@ test('a number with a magnitude unit (12.3万, 2.3亿; 856 written as it is): th
   assert.deepEqual([both.stats.blanked, fill(both)], [0, '<ul>' + li('Eta', '3万') + li('Iota', '856') + li('Oak', '1.2亿') + li('Zeta', '2.5万') + '</ul>'], 'the tier the base rows never reached is added from the rows that show it, and his 123456789 is written in 亿: ' + both.notes.join(' | '));
   const off = shape.extract(rec(A, cut), rec(pert.json({ things: A }).things, cut), 'single', opts(false));
   assert.ok(off.stats.nums === 0 && off.stats.blanked >= 1 && /<i><\/i>/.test(fill(off, [row(1, 'Ash', 123456)])), 'with it off the cell is left empty, as before: ' + off.notes.join(' | '));
-  // 不是十的整次方的“单位”（小时）：说不清怎么写，开着也不留别人的字
+  // 零头是在每一档上各自四舍五入的页面（5400 秒写成 2小时）：不是这里认的哪一种写法（整秒怎么整），说不清怎么写，开着也不留别人的字（算出来的时长见后面那条用例）
   const ran = [Object.assign(row(31, 'Birch', 0), { ran: 7200 }), Object.assign(row(12, 'Cedar', 0), { ran: 5400 }), Object.assign(row(53, 'Acorn', 0), { ran: 90000 }), Object.assign(row(24, 'Elm', 0), { ran: 360000 })];
   const hrs = (items) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(ZS)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: '<ul>' + items.map((it) => '<li><b>' + it.name + '</b><i>' + Math.round(it.ran / 3600) + '小时</i></li>').join('') + '</ul>' }, star });
   const hours = shape.extract(hrs(ran), hrs(pert.json({ things: ran }).things), 'single', opts(true));
-  assert.ok(hours.stats.lists === 1 && hours.stats.blanked >= 1 && fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]).endsWith('<i></i></li></ul>'), 'hours are not a power of ten: the cell stays empty, with nothing of anyone else’s in it: ' + hours.stats.blanked + ' ' + fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]));
+  assert.ok(hours.stats.lists === 1 && hours.stats.blanked >= 1 && fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]).endsWith('<i></i></li></ul>'), 'a page that rounds each unit on its own: the cell stays empty, with nothing of anyone else’s in it: ' + hours.stats.blanked + ' ' + fill(hours, [Object.assign(row(1, 'Ash', 0), { ran: 5400 })]));
 });
 
 test('a status word where the real data has one status, in a long list: the swapped data writes a different word on every row (15 of them). The quick way out for columns with too many different words (names) has to look at each side on its own — the table still holds only the one value the real data has. The notes also say how many rows did not match (a count only)', () => {
@@ -1261,4 +1261,68 @@ test('relative times in list rows ("3 hours ago", "2 days ago"): the cell is not
   const odd = single(rec(A), rec(B, 2), { now: NOW });
   assert.ok(!JSON.stringify(odd).includes('data-rbi-rel') && bare(shape.fillShape(odd, { json: [{ jobs: items('Theta', [2 * 3600e3, 10 * 60e3]) }], pathSegs: [], scrub: null }).html).includes('<td class="ago"></td>'), 'one row that no time value explains: the cell is left empty, nothing is put on the element');
   assert.ok(odd.notes.some((x) => /relative-blank/.test(x)), 'the notes say so: ' + odd.notes.join(' | '));
+});
+
+test('a duration the page works out and writes in its own units (“3小时 15分”, “3分 45秒”, “2天 1小时”): a number of the answer (seconds, or milliseconds) written through units that are not powers of ten. The unit letters are the page’s own; which groups are left out when they are zero is read from the rows, and a row the rule cannot write leaves the cell empty', () => {
+  const opts = (text) => Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480, perturbed: true }, text ? { text: true } : {});
+  const row = (id, name, ran) => ({ id, name, ran });
+  // 页面写时长的办法：天、小时、分、秒，从大到小，整掉零头；keep：0 的那几档也写着，不然最前面、最后面的 0 不写
+  const write = (s, keep, round) => { let r = Math[round ? 'round' : 'floor'](Math.abs(s)); const a = [[86400, '天'], [3600, '小时'], [60, '分'], [1, '秒']].map(([u, w]) => { const n = Math.floor(r / u); r -= n * u; return [n, w]; }); if (!keep) { while (a.length > 1 && !a[0][0]) a.shift(); while (a.length > 1 && !a[a.length - 1][0]) a.pop(); } return a.map(([n, w]) => n + w).join(' '); };
+  const page = (items, keep, ms, round) => '<ul>' + items.map((it) => '<li><b>' + it.name + '</b><i>' + write(ms ? it.ran / 1000 : it.ran, keep, round) + '</i><u>' + write(ms ? it.ran / 1000 : it.ran, keep, round) + '</u></li>').join('') + '</ul>';
+  const rec = (items, keep, ms, round) => shape.makeRecord({ role: 'admin', path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(ZS)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: page(items, keep, ms, round) }, star });
+  const pert = perturb.create(); pert.keep = 'admin';
+  const fill = (s, items) => bare(shape.fillShape(s, { json: [meOf(WW), { things: items }], pathSegs: [], scrub: null }).html);
+  const A = [row(31, 'Birch', 11700), row(12, 'Cedar', 225), row(53, 'Acorn', 176400), row(24, 'Elm', 0), row(45, 'Delta', 45), row(77, 'Fir', 5400), row(88, 'Eta', 33784)]; // 3小时 15分、3分 45秒、2天 1小时、0秒、45秒、1小时 30分、9小时 23分 4秒
+  const on = shape.extract(rec(A), rec(pert.json({ things: A }).things), 'single', opts(true));
+  assert.deepEqual([on.stats.lists, on.stats.blanked], [1, 0], 'the list stays and nothing is left empty: ' + on.notes.join(' | '));
+  const mine = [row(1, 'Ash', 93784), row(2, 'Ivy', 3600), row(3, 'Oak', 7200), row(4, 'Pine', 59)];
+  const li = (name, cell) => '<li><b>' + name + '</b><i>' + cell + '</i><u>' + cell + '</u></li>';
+  assert.equal(fill(on, mine), '<ul>' + li('Ash', '1天 2小时 3分 4秒') + li('Ivy', '1小时') + li('Oak', '2小时') + li('Pine', '59秒') + '</ul>', 'his own durations, written the way the page writes them: zeros at both ends left out');
+  assert.ok(!/"11700"|"176400"|"33784"|"Birch"/.test(JSON.stringify(on.doc)), 'the shape remembers the units and what to leave out, never a number or a name');
+  const off = shape.extract(rec(A), rec(pert.json({ things: A }).things), 'single', opts(false));
+  assert.ok(off.stats.blanked >= 1 && /<i><\/i><u><\/u>/.test(fill(off, [row(1, 'Ash', 5400)])), 'with the switch off the cells are left empty, as before: ' + off.notes.join(' | '));
+  // 毫秒写的；页面把 0 留着（1小时 0分 0秒）
+  const msA = A.map((r) => Object.assign({}, r, { ran: r.ran * 1000 }));
+  const inMs = shape.extract(rec(msA, true, true), rec(pert.json({ things: msA }).things, true, true), 'single', opts(true));
+  assert.deepEqual([inMs.stats.blanked, fill(inMs, mine.map((r) => Object.assign({}, r, { ran: r.ran * 1000 })))], [0, '<ul>' + li('Ash', '1天 2小时 3分 4秒') + li('Ivy', '0天 1小时 0分 0秒') + li('Oak', '0天 2小时 0分 0秒') + li('Pine', '0天 0小时 0分 59秒') + '</ul>'], 'milliseconds in the answer, and a page that keeps its zeros writes them for him too');
+  // 毫秒写的，0 省掉；两份的底行上都没有“天”（3小时 15分、2小时 30分）：“天”只在别的行上见得到，从行上的字补上
+  const inMsOmit = shape.extract(rec(msA, false, true), rec(pert.json({ things: msA }).things, false, true), 'single', opts(true));
+  assert.deepEqual([inMsOmit.stats.blanked, fill(inMsOmit, mine.map((r) => Object.assign({}, r, { ran: r.ran * 1000 })))], [0, '<ul>' + li('Ash', '1天 2小时 3分 4秒') + li('Ivy', '1小时') + li('Oak', '2小时') + li('Pine', '59秒') + '</ul>'], 'the unit the bottom rows never reached is added from the rows that show it: ' + inMsOmit.notes.join(' | '));
+  // 页面写到小时为止（没有“天”）。哪一行上见过够得上一天的数照小时写的（2500小时）：来的人的数照小时写
+  const hours = (s) => { let r = Math.floor(Math.abs(s)); const a = [[3600, '小时'], [60, '分']].map(([u, w]) => { const n = Math.floor(r / u); r -= n * u; return [n, w]; }); while (a.length > 1 && !a[0][0]) a.shift(); while (a.length > 1 && !a[a.length - 1][0]) a.pop(); return a.map(([n, w]) => n + w).join(' '); };
+  const recH = (user, items) => shape.makeRecord({ role: user.role, path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(user)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: '<ul>' + items.map((it) => '<li><b>' + it.name + '</b><i>' + hours(it.ran) + '</i></li>').join('') + '</ul>' }, star });
+  const HT = [row(31, 'Birch', 7200), row(12, 'Cedar', 5400), row(53, 'Acorn', 90000), row(24, 'Elm', 108000)];
+  const toHours = shape.extract(recH(ZS, HT), recH(pert.json(meOf(ZS)), pert.json({ things: HT }).things), 'single', opts(true));
+  assert.deepEqual([toHours.stats.blanked, fill(toHours, [row(1, 'Ash', 93784)])], [0, '<ul><li><b>Ash</b><i>26小时 3分</i></li></ul>'], 'a page that stops at hours, seen doing so past a day: his is written in hours too');
+  // 都没见过这么大的数：页面写“26小时”还是“1天 2小时”没见过——说不清，这一格留空；够不上的照常写
+  const unseen = shape.extract(recH(ZS, [row(31, 'Birch', 11700), row(12, 'Cedar', 5400)]), recH(LS, [row(56, 'Gamma', 7200), row(78, 'Delta', 72000)]), 'pair', Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480 }, { text: true }));
+  assert.deepEqual([unseen.stats.blanked, fill(unseen, [row(1, 'Ash', 93784), row(2, 'Ivy', 7200)])], [0, '<ul><li><b>Ash</b><i></i></li><li><b>Ivy</b><i>2小时</i></li></ul>'], 'past what any row ever showed, the way to write it was never seen: empty');
+  // 零头是四舍五入的页面（59.6 秒写成 1分）：整掉、四舍五入、进上去三种，哪一种说得出每一行就记哪一种
+  const odd = A.concat([row(9, 'Rowan', 59.6)]);
+  const rounded = shape.extract(rec(odd, false, false, true), rec(pert.json({ things: odd }).things, false, false, true), 'single', opts(true));
+  assert.deepEqual([rounded.stats.blanked, fill(rounded, [row(9, 'Rowan', 59.6), row(1, 'Ash', 93784)])], [0, '<ul>' + li('Rowan', '1分') + li('Ash', '1天 2小时 3分 4秒') + '</ul>'], 'a page that rounds: read off the rows that carry a fraction');
+  // 数都是整秒的三种分不出（写出来都一样）：来的人的数带零头就说不清怎么写，留空；整秒的照常写
+  const whole = fill(on, [row(5, 'Yew', 59.6), row(4, 'Pine', 59)]);
+  assert.ok(/<b>Yew<\/b><i><\/i><u><\/u>/.test(whole) && /<b>Pine<\/b><i>59秒<\/i>/.test(whole), 'with nothing to tell the ways of rounding apart, a number with a fraction is not written: ' + whole);
+  // 两个时间值的差（开始、结束）：答复里没有那个时长本身（只有两个时刻），也是时长槽，填的时候照这个人自己的两个时间算
+  const T0 = Date.UTC(2026, 11, 10), span = (r) => ({ id: r.id, name: r.name, started: T0 + r.id * 3600000, ended: T0 + r.id * 3600000 + r.ran * 1000 });
+  const TA = A.map(span);
+  const recC = (user, items, cell) => shape.makeRecord({ role: user.role, path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(user)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: '<ul>' + items.map((it) => '<li><b>' + it.name + '</b><i>' + cell(it) + '</i></li>').join('') + '</ul>' }, star });
+  const fromTimes = shape.extract(recC(ZS, TA, (it) => write((it.ended - it.started) / 1000)), recC(pert.json(meOf(ZS)), pert.json({ things: TA }).things, (it) => write((it.ended - it.started) / 1000)), 'single', opts(true));
+  assert.deepEqual([fromTimes.stats.blanked, fill(fromTimes, mine.map(span))], [0, '<ul><li><b>Ash</b><i>1天 2小时 3分 4秒</i></li><li><b>Ivy</b><i>1小时</i></li><li><b>Oak</b><i>2小时</i></li><li><b>Pine</b><i>59秒</i></li></ul>'], 'the difference of two times of the row: ' + fromTimes.notes.join(' | '));
+  // 别的写法（一行写成“9小时 23分”，后面的秒不要了）：底行上说得通，拿每一行核时有一行核不上——留空，记一笔说每一处在几行上写得出、答复里哪个位置像它（只有位置和个数）
+  const oddOne = (it) => (it.ran === 33784 ? '9小时 23分' : write(it.ran));
+  const cut2 = shape.extract(recC(ZS, [row(88, 'Eta', 33784), row(31, 'Birch', 11700), row(12, 'Cedar', 225)], oddOne), recC(LS, [row(56, 'Gamma', 7200), row(78, 'Delta', 18000)], oddOne), 'pair', Object.assign({ shape: shapePath, pathShape: '/projects', tzMin: 480 }, { text: true }));
+  assert.ok(cut2.stats.lists === 1 && cut2.stats.blanked === 1 && / dur-blank places=1 rows=3 first=one value val=3 txt=3 fit=2 frac=0 like=seconds \/ran=2 of=3 /.test(cut2.notes.join(' | ')) && !/Eta|Birch|Cedar/.test(cut2.notes.join(' ')) && /<b>Ash<\/b><i><\/i>/.test(fill(cut2, [row(1, 'Ash', 93784)])), 'a way of writing that is none of these: the cell is left empty, the notes say which place it almost was and on how many rows it fails (counts and positions only, nothing from the page): ' + cut2.notes.join(' | '));
+  // 0 写不写分三处：最前面的、夹在中间的、最后面的。把中间的 0 也省掉的页面（“1天 5秒”“3小时 5秒”）：从行上的字核出来，来的人的数照它写
+  const skip = (s) => { let r = Math.floor(Math.abs(s)); const a = [[86400, '天'], [3600, '小时'], [60, '分'], [1, '秒']].map(([u, w]) => { const n = Math.floor(r / u); r -= n * u; return [n, w]; }); return a.filter(([n]) => n).map(([n, w]) => n + w).join(' '); };
+  const recS = (user, items, cell) => shape.makeRecord({ role: user.role, path: '/things', calls: [{ url: '/auth/me', body: JSON.stringify(meOf(user)) }, { url: '/api/things', body: JSON.stringify({ things: items }) }], page: { title: 'Things', css: '', docAttrs: '', bodyClass: '', html: '<ul>' + items.map((it) => '<li><b>' + it.name + '</b><i>' + cell(it) + '</i></li>').join('') + '</ul>' }, star });
+  const SK = [row(71, 'Fir', 86405), row(19, 'Elm', 10805), row(45, 'Gum', 2700), row(8, 'Fig', 59)]; // 1天 5秒、3小时 5秒、45分、59秒：夹在中间的、最前面的、最后面的 0 都省了
+  const skipping = shape.extract(recS(ZS, SK, (it) => skip(it.ran)), recS(pert.json(meOf(ZS)), pert.json({ things: SK }).things, (it) => skip(it.ran)), 'single', opts(true));
+  assert.deepEqual([skipping.stats.blanked, fill(skipping, [row(1, 'Ash', 86461), row(2, 'Ivy', 86405), row(3, 'Owl', 2700)])], [0, '<ul><li><b>Ash</b><i>1天 1分 1秒</i></li><li><b>Ivy</b><i>1天 5秒</i></li><li><b>Owl</b><i>45分</i></li></ul>'], 'a page that leaves out the zeros in the middle too: read off the rows that have them: ' + skipping.notes.join(' | '));
+  // 同一个位置（夹在中间的 0）有的行写、有的行省：说不清，这一格留空；记一笔说每一处的 0 有几行写着、几行省了（只有个数）
+  const MIX = [row(71, 'Fir', 86405), row(19, 'Elm', 3605), row(45, 'Gum', 2700)];
+  const mixCell = (it) => (it.ran === 3605 ? '1小时 0分 5秒' : skip(it.ran));
+  const mixed = shape.extract(recS(ZS, MIX, mixCell), recS(pert.json(meOf(ZS)), pert.json({ things: MIX }).things, mixCell), 'single', opts(true));
+  assert.ok(mixed.stats.lists === 1 && mixed.stats.blanked === 1 && /<b>Ash<\/b><i><\/i>/.test(fill(mixed, [row(1, 'Ash', 93784)])) && / dur-blank [^|]*off=none zeros=L0x3,M0x2,M1x1,T0x1 /.test(mixed.notes.join(' | ')) && !/Fir|Elm|Gum/.test(mixed.notes.join(' ')), 'the same place written as a zero on one row and left out on another: it cannot be told, the cell is left empty, the notes say how many rows write a zero in each place and how many leave it out: ' + mixed.notes.join(' | '));
 });

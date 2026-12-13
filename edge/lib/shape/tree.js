@@ -667,6 +667,103 @@ function relRows(s, tn, up, cells, ctx) {
   up.a = (up.a || []).filter((x) => x[1] !== s);
   ops.note(ctx, at, 'relative-blank', ' places=' + s.rel.ptrs.length + ' ok=' + good.length);
 }
+// 一个时长槽的候选拿每一行核（reconcile 里用）：零头怎么整 × 0 写不写（三处）说得通的、补不补零、分隔、几档、头一档到不到顶。有一行核不上：null。
+//   0 写不写的三处（最前面的、夹在中间的、最后面的，见 shape/dur.js 的 BITS）各记“写 / 不写 / 核不出来”：哪一行写着 0 就是“写”，哪一行把它省了就是“不写”；
+//   同一个位置上既有行写、又有行省：说不清，核不上
+//   核的过程中从行上补了档的（底行上没有“秒”，头一行正好不带秒数）：补完从头再核一遍——补上“秒”以后那一行可能就核不上了
+function durFit(c, es, texts, fits, s, pre, suf, tz) {
+  const every = []; // 还说得通的：零头怎么整 × 0 写不写
+  for (const mode of ops.dur.MODES) for (let zeros = 0; zeros < 8; zeros++) every.push({ mode, zeros });
+  const allowed = (f) => (s.dur.modes === undefined || s.dur.modes.includes(f.mode)) // 从全部起；另一份已经核出来的接着用（两份各核一遍）
+    && (s.dur.zeros === undefined || ops.dur.BITS.every((bit, i) => s.dur.zeros[i] == null || !!(f.zeros & bit) === !!s.dur.zeros[i]))
+    && (s.dur.zeros !== undefined || ((s.dur.lead === undefined || !!(f.zeros & 4) === (s.dur.lead === 'keep')) && (s.dur.trail === undefined || !!(f.zeros & 1) === (s.dur.trail === 'keep')))); // 这一版之前的样子记的是最前面、最后面的两位
+  let ok, pad, sep, lad = s.dur.ladder, top = 0, grown = false;
+  for (let round = 0; ; round++) {
+    ok = every.filter(allowed);
+    pad = s.dur.pad === true ? true : null; sep = s.dur.sep; top = 0; grown = false;
+    for (let j = 0; j < es.length && ok.length; j++) {
+      if (!fits[j]) continue;
+      const n = secondsOf(es[j], c, tz), p = n === null ? null : ops.dur.parse(texts[j].trim());
+      if (n === null || !p || String(p.pre).replace(/^\s+/, '') !== pre || String(p.suf).replace(/\s+$/, '') !== suf || (p.sep !== null && sep !== null && p.sep !== sep)) { ok = []; break; } // 这一行不是这样的几组，或者前后的字、分隔不一样
+      if (sep === null) sep = p.sep;
+      const more = p.groups.filter((g) => !lad.some((x) => x[0] === g.r)); // 档：别的行上见得到底行没有的档（底行不到一天，别的行有“天”），从这一行的字上补
+      if (more.length) { lad = more.map((g) => [g.r, g.w]).concat(lad).sort((x, y) => y[0] - x[0]); grown = true; }
+      const w = ops.dur.ways(n, lad, p.groups);
+      ok = ok.filter((f) => w.some((g) => g.mode === f.mode && g.zeros === f.zeros));
+      if (ok.length) top = Math.max(top, Math.floor(Math.abs(n) + 1e-7)); // 核得上的行里最大的那个数（秒）：够得上头一档上面一档的数见过了，头一档就是到顶的
+      for (const g of p.groups) { // 补不补零：哪一行写着 05 就是补，哪一行只写一位就是不补；两边都有就说不清
+        const is = g.d.length > 1 && g.d[0] === '0' ? true : g.d.length === 1 ? false : null;
+        if (is !== null && is !== pad) { if (pad === null) pad = is; else ok = []; }
+      }
+    }
+    if (!ok.length || !grown || round >= 4) break;
+  }
+  const zeros = ops.dur.BITS.map((bit) => (ok.every((f) => f.zeros & bit) ? 1 : ok.every((f) => !(f.zeros & bit)) ? 0 : null)); // 三处各是写（1）、不写（0）、核不出来（null）
+  return ok.length ? Object.assign({}, c, { modes: ops.dur.MODES.filter((m) => ok.some((f) => f.mode === m)), zeros, pad, sep, lad, capped: !!ops.dur.NEXT[lad[0][0]] && top >= ops.dur.NEXT[lad[0][0]] }) : null;
+}
+// 核不上的一行长什么样（排查用，只有这些）：页面上写的是哪几档、哪几档是 0、各几位数；照这一处算出来是哪几档、哪几档是 0。不带数
+const UNIT_CODE = { 86400: 'D', 3600: 'H', 60: 'M', 1: 'S' };
+function durPattern(p, lad, n) {
+  const one = (x) => (UNIT_CODE[x.r] || 'U') + (x.n ? 'n' + String(x.n).length : 'z') + (x.d && x.d.length > 1 && x.d[0] === '0' ? 'p' : '');
+  const part = ops.dur.parts(n, lad, 'floor');
+  return 'page=' + p.groups.map(one).join('.') + ' value=' + lad.map(([u], i) => one({ n: part[i].n, r: u, d: '' })).join('.');
+}
+// 这一行上“0 写不写”的证据（排查用）：照这一处算出来是 0 的那一档在最前面（L）、夹在中间（M）、还是最后面（T）；页面上写着它（1）还是省了（0）
+function durZeros(p, lad, n) {
+  const part = ops.dur.parts(n, lad, 'floor'), shown = new Set(p.groups.map((g) => g.r));
+  let first = -1, last = -1;
+  lad.forEach(([u], i) => { if (part[i].n) { if (first < 0) first = i; last = i; } });
+  if (first < 0) return [];
+  return lad.map(([u], i) => (part[i].n ? null : (i < first ? 'L' : i > last ? 'T' : 'M') + (shown.has(u) ? 1 : 0))).filter(Boolean);
+}
+// 这一行的时长是多少秒：答复里的一个数（秒，或者毫秒），或者两个时间值的差（见 bind.js 的 durSlot）。取不到：null
+function secondsOf(e, c, tz) {
+  if (c.ptr2 === undefined) { const n = ops.num.numberOf(getPtr(e, c.ptr)); return isFinite(n) ? n / (c.scale || 1) : null; }
+  const a = ops.epochMs(getPtr(e, c.ptr), tz), b = ops.epochMs(getPtr(e, c.ptr2), tz);
+  return a === null || b === null ? null : Math.abs(a - b) / 1000;
+}
+// 一格时长留空了：答复里哪些位置像这个时长（只有位置和几行对得上）。每一行拿它自己的元素核——
+//   数：值是这一行时长的多少倍（秒、毫秒、分、小时、天）；时间：哪两个的差是它、从哪一刻到此刻是它。对得上的行不到一半的不报
+function durWhy(es, texts, fits, pre, suf, tz, now) {
+  const key = (name) => String(name).replace(/~/g, '~0').replace(/\//g, '~1');
+  const leaf = (e) => {
+    const out = [];
+    const walk = (v, ptr) => {
+      if (out.length >= 300) return;
+      if (typeof v === 'number' || typeof v === 'string') { out.push([ptr, v]); return; }
+      if (Array.isArray(v)) { v.forEach((x, i) => walk(x, ptr + '/' + i)); return; }
+      if (v && typeof v === 'object') for (const name of Object.keys(v)) walk(v[name], ptr + '/' + key(name));
+    };
+    walk(e, '');
+    return out;
+  };
+  const near = (a, b) => Math.abs(a - b) <= Math.max(1e-6, Math.abs(b) * 1e-6);
+  const hits = new Map();
+  const add = (what) => hits.set(what, (hits.get(what) || 0) + 1);
+  let rows = 0;
+  for (let j = 0; j < es.length && rows < 200; j++) {
+    if (!fits[j]) continue;
+    const p = ops.dur.parse(texts[j].trim());
+    if (!p || String(p.pre).replace(/^\s+/, '') !== pre || String(p.suf).replace(/\s+$/, '') !== suf) continue;
+    const t = p.groups.reduce((sum, g) => sum + g.n * g.r, 0);
+    if (!(t > 0)) continue;
+    rows++;
+    const times = [];
+    for (const [ptr, v] of leaf(es[j])) {
+      if (typeof v === 'number' && isFinite(v)) {
+        if (near(v, t)) add('seconds ' + ptr);
+        if (near(v, t * 1000)) add('ms ' + ptr);
+        if (near(v, t / 60)) add('minutes ' + ptr);
+        if (near(v, t / 3600)) add('hours ' + ptr);
+      }
+      const ms = typeof v === 'number' || typeof v === 'string' ? ops.epochMs(v, tz) : null;
+      if (ms !== null) { if (times.length < 40) times.push([ptr, ms]); if (near((now - ms) / 1000, t)) add('since ' + ptr); }
+    }
+    for (let i = 0; i < times.length; i++) for (let q = i + 1; q < times.length; q++) if (near(Math.abs(times[i][1] - times[q][1]) / 1000, t)) add('diff ' + times[i][0] + '|' + times[q][0]);
+  }
+  const top = [...hits].filter((x) => x[1] * 2 >= rows).sort((x, y) => y[1] - x[1]).slice(0, 6);
+  return ' like=' + (top.length ? top.map((x) => x[0] + '=' + x[1]).join('; ').slice(0, 400) : 'none') + ' of=' + rows;
+}
 function reconcile(row, rowsA, rowsB, ea, eb, path, tz, zA, zB, ctx) {
   const val = (c, e) => { const v = ops.slotGet(c, null, e, tz); return v === undefined || v === ops.CLASH ? null : v; };
   const all = rowCells(row, rowsA, ea, path).concat(rowCells(row, rowsB, eb, path));
@@ -684,6 +781,61 @@ function reconcile(row, rowsA, rowsB, ea, eb, path, tz, zA, zB, ctx) {
       continue;
     }
     if (s.date) continue;
+    if (s.dur) { // 算出来的时长（见 bind.js 的 durSlot）：哪一处、秒还是毫秒（或者两个时间值的差）、零头怎么整、0 写不写、补不补零，拿每一行核（durFit）——只留对每一行（这一行的答复里有这个值的）都写得出页面上实际的字的
+      const lead0 = (x) => String(x || '').replace(/^\s+/, ''), tail0 = (x) => String(x || '').replace(/\s+$/, '');
+      const pre = lead0(typeof segs[0] === 'string' ? segs[0] : ''), suf = tail0(typeof segs[segs.length - 1] === 'string' ? segs[segs.length - 1] : '');
+      const cands = [s].concat(s.alt || []).map((q) => {
+        const pair = q.k === undefined ? q[2] === null : s.ptr2 !== undefined; // 两个时间值的差：alt 里记成 [接口, 位置, null, 位置]
+        return { k: q.k !== undefined ? q.k : q[0], ptr: q.ptr !== undefined ? q.ptr : q[1], ptr2: pair ? (q.k !== undefined ? s.ptr2 : q[3]) : undefined, scale: pair ? 1 : q.k !== undefined ? s.dur.scale : q[2] };
+      });
+      const keep = [];
+      for (const c of cands) { const fit = durFit(c, es, texts, fits, s, pre, suf, tz); if (fit) keep.push(fit); }
+      if (!keep.length) { // 哪一处都写不出某一行的字：这一格留空，其余的格照常（另一份的那一遍不再记）。记一笔：每一个候选各在几行上取到数、写得出，答复里哪个位置像它（只有位置和个数，见 durWhy）
+        const i = up.c.indexOf(tn);
+        if (i < 0) continue;
+        up.c[i] = { t: 'blank' };
+        ctx.blanked++;
+        const cnt = cands.map(() => [0, 0, 0, 0]); // 每一个候选各记四个数：几行取到了数、几行的字是前后一样的几组、几行写得出、几行带着零头
+        for (let j = 0; j < es.length; j++) {
+          if (!fits[j]) continue;
+          cands.forEach((c, q) => {
+            const n = secondsOf(es[j], c, tz);
+            if (n === null) return;
+            cnt[q][0]++;
+            const p = ops.dur.parse(texts[j].trim());
+            if (!p || lead0(p.pre) !== pre || tail0(p.suf) !== suf) return; // 这一行不是这样的几组，或者前后的字不一样
+            cnt[q][1]++;
+            if (ops.dur.frac(n)) cnt[q][3]++;
+            if (ops.dur.ways(n, s.dur.ladder, p.groups).length) cnt[q][2]++;
+          });
+        }
+        const off = new Map(), zero = new Map(); // 核不上的行长什么样（见 durPattern，不带数）；0 写不写的证据（见 durZeros）。只在写得出的行数最多的那几个候选上看
+        const top = Math.max(...cnt.map((r) => r[2]));
+        cands.forEach((c, q) => {
+          if (cnt[q][2] < top) return;
+          for (let j = 0; j < es.length; j++) {
+            if (!fits[j]) continue;
+            const n = secondsOf(es[j], c, tz), p = n === null ? null : ops.dur.parse(texts[j].trim());
+            if (n === null || !p || lead0(p.pre) !== pre || tail0(p.suf) !== suf) continue;
+            if (ops.dur.ways(n, s.dur.ladder, p.groups).length) { for (const tag of durZeros(p, s.dur.ladder, n)) zero.set(tag, (zero.get(tag) || 0) + 1); continue; }
+            const k = durPattern(p, s.dur.ladder, n);
+            off.set(k, (off.get(k) || 0) + 1);
+          }
+        });
+        ops.note(ctx, path, 'dur-blank', ' places=' + cands.length + ' rows=' + es.length + ' first=' + (cands[0].ptr2 !== undefined ? 'two times' : 'one value') + ' val=' + cnt.map((r) => r[0]).join(',') + ' txt=' + cnt.map((r) => r[1]).join(',') + ' fit=' + cnt.map((r) => r[2]).join(',') + ' frac=' + cnt.map((r) => r[3]).join(',') + durWhy(es, texts, fits, pre, suf, tz, ctx.now) + ' off=' + ([...off].sort((x, y) => y[1] - x[1]).slice(0, 4).map((x) => x[0] + ' x' + x[1]).join('; ') || 'none') + ' zeros=' + ([...zero].sort((x, y) => (x[0] < y[0] ? -1 : 1)).map((x) => x[0] + 'x' + x[1]).join(',') || 'none'));
+        if (!slotsLeft(row)) ops.rejectAt(ctx, 'list', path, ' no-slots-left');
+        continue;
+      }
+      const best = keep[0];
+      s.k = best.k; s.ptr = best.ptr;
+      if (best.ptr2 !== undefined) s.ptr2 = best.ptr2; else { delete s.ptr2; s.dur.scale = best.scale; }
+      s.dur.sep = best.sep; s.dur.ladder = best.lad; s.dur.capped = best.capped; s.dur.modes = best.modes;
+      if (best.pad !== null) s.dur.pad = best.pad;
+      s.dur.zeros = best.zeros; delete s.dur.lead; delete s.dur.trail; // 0 写不写的三处：核得出来的是写（1）或不写（0），核不出来是 null（填的时候按缺省）
+      const rest = keep.slice(1).filter((x) => x.k !== best.k || x.ptr !== best.ptr || x.ptr2 !== best.ptr2); // 别处也说得通的都记着：填的时候这个人在几处写出来不一样就留空
+      if (rest.length) s.alt = rest.map((x) => (x.ptr2 !== undefined ? [x.k, x.ptr, null, x.ptr2] : [x.k, x.ptr, x.scale])); else delete s.alt;
+      continue;
+    }
     if (s.num) { // 格式化过的数字（见 bind.js 的 numSlot）：哪一处、照哪一种写法，拿每一行核——只留对每一行（这一行的答复里有这个值的）都填得出页面上实际的字的
       const cands = [];
       for (const q of [s].concat(s.alt || [])) {
