@@ -15,7 +15,7 @@ sequenceDiagram
   participant E as 边缘
   participant C as 收 DOM 的服务
   participant O as 源站
-  E->>C: hello { path, storage, collector: { sid, job, again?, fresh?, quiet? } }
+  E->>C: hello { path, storage, collector: { sid, job, again?, fresh?, quiet?, expectCalls? } }
   C->>O: 打开这一页（这个人留着的那一页正停在要的路径上、也没要求从头做，就不打开，解冻，第一张用最近那一张）
   O-->>C: 数据请求
   C->>E: POST /rbi/data { job, call }
@@ -36,7 +36,7 @@ sequenceDiagram
 
 | type | 字段 | 用途 |
 |---|---|---|
-| `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage, again?, fresh?, quiet? }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED`。`collector.quiet`：这一次收页的静止窗口（毫秒）；不给就是引擎自己的。`collector.again: true`：接着用这个会话号留着的那一页。它正停在 `path` 上：不打开、不等、不拍，解冻之后第一张就是它冻起来之前拍的最近那一张（回话里带 `kept`）；停在别处，先把它打开到 `path`。`collector.fresh`：接着用的时候也先把它打开到 `path`，从头做起——宿主要在新打开的这一页上对骨架，或者要把一串操作从头重放 |
+| `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage, again?, fresh?, quiet?, expectCalls? }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED`。`collector.quiet`：这一次收页的静止窗口（毫秒）；不给就是引擎自己的。`collector.expectCalls`：这一页往常有几个数据请求（只有个数）；还没到这个数，静止窗口是引擎的长窗口（`quietLongMs`，没开就是平常的）。`collector.again: true`：接着用这个会话号留着的那一页。它正停在 `path` 上：不打开、不等、不拍，解冻之后第一张就是它冻起来之前拍的最近那一张（回话里带 `kept`）；停在别处，先把它打开到 `path`。`collector.fresh`：接着用的时候也先把它打开到 `path`，从头做起——宿主要在新打开的这一页上对骨架，或者要把一串操作从头重放 |
 | `dom` | `kind, path?, id?, value?, more?` | 一次操作：`click`、`input`、`change`。有结构位置就用位置，没有就用编号。`more: true`：后面还有一步——这一步带出来的数据请求都回来了再做下一步 |
 | `key` | `key, text?, action?, more?` | 一次按键；`action: 'up'` 是抬起。`more` 同上 |
 | `collect` | `id, wait` | 等页面静止（至少 `wait` 毫秒）再拍一张。`id: 0` 是边缘核对骨架的那一次：第一张拍了之后页面没再动过（元素的次序没变、中间没有做过操作、没有数据请求在途或者刚回来）就不再等、不再拍，只回 `collect-done`，边缘拿第一张核对 |

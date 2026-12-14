@@ -11,6 +11,7 @@ test('engine options have one required field and safe defaults', () => {
   assert.deepEqual(c.requestOrigins, []);
   assert.equal(c.maxConcurrent, 8); // pages captured at once
   assert.equal(c.quietMs, 300);
+  assert.equal(c.quietLongMs, 300, 'no long window unless the host asks for one: then it is the same as the window, which is no long window');
   assert.equal(c.maxWaitMs, 8000);
   assert.equal(c.bridgeTimeoutMs, 15000);
   assert.equal(c.stepTimeoutMs, 20000);
@@ -32,11 +33,17 @@ test('engine options have one required field and safe defaults', () => {
   assert.deepEqual(c.launch.defaultViewport, { width: 1400, height: 900, deviceScaleFactor: 1 });
 });
 
+test('the long window is never below the window: one named below it is brought up to the window (which leaves no long window)', () => {
+  assert.equal(normalizeEngineOptions({ originUrl: 'https://example.test', quietMs: 300, quietLongMs: 600 }).quietLongMs, 600);
+  assert.equal(normalizeEngineOptions({ originUrl: 'https://example.test', quietMs: 300, quietLongMs: 100 }).quietLongMs, 300);
+  assert.equal(normalizeEngineOptions({ originUrl: 'https://example.test', quietMs: 300, quietLongMs: 60000 }).quietLongMs, 60000);
+});
+
 test('invalid options fail before anything is created', () => {
   const o = { originUrl: 'https://example.test/' };
   for (const bad of [undefined, null, [], 'https://example.test/', {},
     { originUrl: '' }, { originUrl: 'file:///tmp/a' }, { originUrl: 'http://user:password@localhost/' }, { originUrl: 'not a url' },
-    { ...o, maxConcurrent: 0 }, { ...o, maxConcurrent: 1.5 }, { ...o, maxConcurrent: 257 }, { ...o, quietMs: -1 }, { ...o, maxWaitMs: 50 },
+    { ...o, maxConcurrent: 0 }, { ...o, maxConcurrent: 1.5 }, { ...o, maxConcurrent: 257 }, { ...o, quietMs: -1 }, { ...o, quietLongMs: -1 }, { ...o, quietLongMs: 1.5 }, { ...o, quietLongMs: 60001 }, { ...o, maxWaitMs: 50 },
     { ...o, bridgeTimeoutMs: 100 }, { ...o, stepTimeoutMs: 500 }, { ...o, snapshotTimeoutMs: 10 }, { ...o, bodyMaxChars: 10 },
     { ...o, keepAliveMs: -1 }, { ...o, keepAliveMs: 1.5 }, { ...o, keepAliveMs: 3600001 }, { ...o, keepAliveMax: -1 }, { ...o, keepAliveMax: 257 }, { ...o, keepAliveMax: 2.5 },
     { ...o, warmPages: -1 }, { ...o, warmPages: 9 }, { ...o, warmPages: 1.5 }, { ...o, warmPages: '2' }, { ...o, warmPageMaxAgeMs: 99 }, { ...o, warmPageMaxAgeMs: 3600001 },

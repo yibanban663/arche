@@ -116,7 +116,7 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.equal(engine.stats().done, 1);
     assert.equal(engine.stats().active, 0);
     // 各段用了多少毫秒（只有数），拍下来的那一张带着：开上下文、开场、打开、等静止、拍。这一回没有操作，那两段是 0
-    assert.deepEqual(Object.keys(doc.timing).sort(), ['act', 'callMs', 'calls', 'ctx', 'goto', 'settle', 'setup', 'shot', 'wait'], 'the parts, nothing else');
+    assert.deepEqual(Object.keys(doc.timing).sort(), ['act', 'callMs', 'calls', 'ctx', 'goto', 'settle', 'setup', 'short', 'shot', 'wait'], 'the parts, nothing else (short is a count, not milliseconds)');
     assert.ok(Object.values(doc.timing).every((v) => Number.isInteger(v) && v >= 0), 'whole milliseconds, none negative: ' + JSON.stringify(doc.timing));
     assert.ok(doc.timing.ctx + doc.timing.setup + doc.timing.goto + doc.timing.settle + doc.timing.shot > 0, 'the parts add up to something');
     assert.equal(doc.timing.calls, 3, 'the data calls the page made');

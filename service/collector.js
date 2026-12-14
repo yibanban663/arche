@@ -16,6 +16,10 @@
 //                        （停在 about:blank，替身凭证、视口还是每次收页按那一次的任务装），下一次收页直接拿。它不是留着的页，也不占同时在收的名额
 //   RBI_QUIET_MS        静止窗口（毫秒，缺省 300）：访客等着的收页，页面静止多久算静止。调小它访客少等，可窗口越短越可能拍到没画完的页——量着调。
 //                        只管访客等着的收页（为抠样子收的那几次不归它管：那种任务自己带 300，要整页）
+//   RBI_QUIET_LONG_MS    长的那个静止窗口（毫秒，缺省不带 = 和 RBI_QUIET_MS 一样，就没有长的这回事）。有的应用加载是两段式：先发几个数据请求，
+//                        自己停一会儿（可以比窗口还长），再发几个——窗口不能比这段停顿短。边缘照自己的记录知道“这个人的这一页往常有几个数据请求”，
+//                        学的时候、和还没到这个数的时候，任务上带的就是这个长窗口；到了这个数就不等它了。边缘那边也要带同一个变量才这样带
+//   RBI_QUIET_SHORT_MS   只在边缘上带（见 edge/edge.js）：到了往常那个数之后只等这么久
 const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
@@ -30,7 +34,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, quietMs: o.quietMs });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, quietMs: o.quietMs, quietLongMs: o.quietLongMs });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -106,12 +110,14 @@ function settingsFromEnv(env) {
   const whole = (name, fallback) => { const raw = e[name]; if (raw === undefined || raw === '') return fallback; const n = Number(raw); if (!Number.isInteger(n) || n < 0) throw new TypeError(name + ' must be a whole number of 0 or more'); return n; };
   const quietMs = whole('RBI_QUIET_MS', 300);
   if (quietMs > 60000) throw new TypeError('RBI_QUIET_MS must be a whole number between 0 and 60000 (milliseconds)');
+  const quietLongMs = whole('RBI_QUIET_LONG_MS', quietMs); // 往常的数据请求还没到齐时用的长窗口（毫秒）。不带 = 和 RBI_QUIET_MS 一样，就没有长的这回事
+  if (quietLongMs > 60000) throw new TypeError('RBI_QUIET_LONG_MS must be a whole number between 0 and 60000 (milliseconds)');
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), quietMs,
+    warmPages: whole('RBI_WARM_PAGES', 0), quietMs, quietLongMs,
   };
 }
 

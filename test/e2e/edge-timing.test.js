@@ -7,7 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { startStack, pathOfId } = require('../support/stack');
 
-const PARTS = ['act', 'callMs', 'calls', 'ctx', 'goto', 'pack', 'packBytes', 'queue', 'settle', 'setup', 'shot', 'sheets', 'tidy', 'wait'];
+const PARTS = ['act', 'callMs', 'calls', 'ctx', 'goto', 'pack', 'packBytes', 'queue', 'settle', 'setup', 'shot', 'sheets', 'tidy', 'wait', 'short']; // short 不是毫秒：有几回等了短的那个静止窗口就拍了（见 edge-quiet-short.test.js）
 
 test('each capture a visitor waited for is added up by part, in milliseconds, and by the reason the page was captured and not filled', { timeout: 600000 }, async (t) => {
   const stack = await startStack(); // 侦察模式：没有样子，谁来都是收页
