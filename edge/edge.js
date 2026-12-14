@@ -119,7 +119,13 @@ if (ENGINE_MODE === 'local' && process.env.RBI_QUIET_LONG_MS && QUIET_LONG_MS !=
 const QUIET_SHORT_MS = whole('RBI_QUIET_SHORT_MS', QUIET_MS);
 if (ENGINE_MODE === 'local' && process.env.RBI_QUIET_SHORT_MS && QUIET_SHORT_MS !== Number(process.env.RBI_QUIET_SHORT_MS)) { console.error('RBI_QUIET_SHORT_MS must be a whole number between 0 and 60000 (milliseconds)'); process.exit(2); }
 const CALLS_ON = QUIET_LONG_MS > QUIET_MS; // 长窗口开着才记个数、才给任务带（见 lib/calls.js 的 plan）
-const callLog = callLogLib.createCallLog(); // 这一页往常有几个数据请求（只在内存里）
+// 往常几个数据请求怎么记、怎么认（两样都缺省关：只放在内存里、最近三回都一样才认，和以前一样。见 lib/calls.js）：
+//   RBI_CALLS_SOON=1   两回就认，说的是最近几回里最大的那个（只会比看见过的大，不会小）
+//   RBI_CALLS_FILE=1   记到盘上（状态目录里的 calls.json）：边缘重新起一遍不用从头学。文件里连着源站外壳的指纹，源站换了版本就不要了
+const CALLS_SOON = process.env.RBI_CALLS_SOON === '1';
+const CALLS_FILE = process.env.RBI_CALLS_FILE === '1';
+const CALLS_FILE_PATH = path.join(STATE, 'calls.json');
+const callLog = callLogLib.createCallLog(Object.assign({ soon: CALLS_SOON }, CALLS_FILE ? { file: CALLS_FILE_PATH, log: (m) => log(m) } : {})); // 这一页往常有几个数据请求
 const PREFETCH = process.env.RBI_PREFETCH === '1'; // 预取：访客的鼠标指着站内链接，先把那一页填好留着（见下面“预取”）。缺省关
 const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、这个角色还没走过的页，直接输地址来时按人收一次（见 pageAllowed）。缺省关
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
@@ -1135,7 +1141,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/rbi/data') return await onData(req, res, await readJson(req, 4 * 1024 * 1024));
     if (p.startsWith('/rbi/admin/')) {
       if (req.headers['x-collect-secret'] !== SECRET) return sendJson(res, 403, { ok: false });
-      if (p === '/rbi/admin/state' && req.method === 'GET') return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, shapes: roles ? roles.state() : null });
+      if (p === '/rbi/admin/state' && req.method === 'GET') return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, calls: callLog.state(), shapes: roles ? roles.state() : null });
       if (p === '/rbi/admin/learn' && req.method === 'POST') {
         const b = await readJson(req, 4096);
         manifest.learn = b.on === true;
@@ -1176,6 +1182,7 @@ const server = http.createServer(async (req, res) => {
         manifest = { learn: true, learnedAt: null, pages: {}, rules: {}, assets: {}, share, perPerson };
         loginCache = { at: 0, buf: null, gz: null, loading: null }; // 登录页引用的样式也在清单里：清单清了，缓存的登录页一起作废，下一回重新收
         if (roles) roles.dropAll('forget'); // 样子是照着清单收的，一起清
+        if (CALLS_FILE) callLog.clear(); // 往常几个数据请求的记录也是照着清单收的：记到盘上时一起清（只在内存里的那一份留着不要紧：重新起一遍就没了）
         saveManifest();
         return sendJson(res, 200, { ok: true });
       }
@@ -1287,11 +1294,13 @@ server.listen({ port: Number(process.env.RBI_PORT || 18135), host: process.env.R
   log('edge listening on', server.address().port, '| engine', ENGINE_MODE === 'local' ? 'in this process' : 'via the collector service ' + COLLECT_URL, '|', manifest.learn ? 'LEARNING MODE: every page is offered and same-origin data calls are forwarded until /rbi/admin/learn turns it off' : 'offering the manifest only', '| max pages at once', MAX_PAR);
 });
 process.on('unhandledRejection', (e) => { log('unhandled rejection:', String(e && e.message || e).slice(0, 160)); });
-if (roles) {
+// 核源站外壳（文件名里带内容哈希，见 shellFingerprint）：样子对得上才用留下的；往常几个数据请求记到盘上时，那份也连着它
+const shellCheck = async (saved) => { const fp = await shellFingerprint(); if (roles) roles.setShell(fp, saved); if (CALLS_FILE) callLog.setShell(fp); };
+if (roles || CALLS_FILE) {
   (async () => {
     let saved = null;
     try { saved = JSON.parse(fs.readFileSync(SHAPE_FILE, 'utf8')); } catch (e) { saved = null; }
-    roles.setShell(await shellFingerprint(), saved); // 外壳对得上才用留下来的样子
+    await shellCheck(saved); // 外壳对得上才用留下来的样子
   })();
-  setInterval(async () => { roles.setShell(await shellFingerprint()); }, SHELL_CHECK_MS).unref(); // 文件名变了：所有角色的样子作废，按角色重收
+  setInterval(() => shellCheck(), SHELL_CHECK_MS).unref(); // 文件名变了：所有角色的样子作废，按角色重收；记到盘上的往常几个也重来
 }
