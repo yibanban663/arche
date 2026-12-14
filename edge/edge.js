@@ -391,6 +391,7 @@ async function render(job) {
 // 换源站、换页面都不用改配置；填页时只放行这一页记录过的（见 answerData）。
 function recordPageCalls(job, r) {
   const landed = shape(String(r.path || job.page).split(/[?#]/)[0]);
+  if (!manifest.learn && !manifest.pages[landed]) return; // 不在清单里的页：这一次不为它建条目（“哪些页能开”不变）
   const p = pagecalls.pageEntry(manifest, landed);
   p.n++;
   pagecalls.record(manifest, landed, job.rules, { global: manifest.learn });
@@ -636,7 +637,7 @@ function leftPage(session, wanted) {
 // 带着操作的请求，只有“他手上就是这一页（不是填好的页）、要的还是这一页停着的路径、这一页做过的和交来的这一串对得上（见 carries）”才接着用、只做还没做的：
 //   别的情况都先把那一页重新打开到这条路径，这一串从头做一遍。他手上是填好的页时更要重新打开——骨架要拿新打开的真实页面对
 async function collectPage(session, full, anonymous, held, list, rec, pre, why) {
-  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), capture: true, page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
+  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   job.why = why || 'other'; // 这一次为什么是收的、不是填的（只有叫法，见 pageForBody）
   stats.captured[job.why] = (stats.captured[job.why] || 0) + 1;
   const mine = session ? keptPage(session) : null; // 他留着的那一页
@@ -927,15 +928,13 @@ async function answerData(jobId, call) {
   counters[key] = (counters[key] || 0) + 1;
   let why = null;
   const getish = /^(GET|HEAD|OPTIONS)$/.test(method);
-  const capture = !!job.capture || !!job.record; // 收页任务（按人收、抠样子、第一次打开）：这一页自己发的 GET 先放行，收完记到页名下
   const pageKey = shape(String(job.pagePath || job.page || '').split(/[?#]/)[0]);
   if (u.origin !== ORIGIN.origin) why = 'other origin';
   else if (job.held && !SITE.shellRules.includes(key)) why = 'held page';
   else if (job.replay && !getish) why = 'replay'; // 给样子重走一遍操作时只读：不替访客再做一次写操作
   else if (manifest.learn) { /* 侦察：都放行 */ }
   else if (manifest.rules[key]) { /* 全局清单 */ }
-  else if (getish && pagecalls.allows(manifest, pageKey, key)) { /* 这一页在收页时自己请求过 */ }
-  else if (getish && capture) { /* 第一次收这一页：先放行，收完记到页名下 */ }
+  else if (getish && pagecalls.allows(manifest, pageKey, key)) { /* 这一页在侦察时自己请求过 */ }
   else why = 'not in the manifest';
   if (why) { stats.denied++; stats.deniedBy[why] = (stats.deniedBy[why] || 0) + 1; if (job.denied !== undefined) job.denied++; return { deny: true, status: 403, why }; } // 被拒的按原因计数（原因是固定的一种叫法）
   const ch = (call && call.headers) || {};
