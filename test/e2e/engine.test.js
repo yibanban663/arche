@@ -121,6 +121,7 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.ok(doc.timing.ctx + doc.timing.setup + doc.timing.goto + doc.timing.settle + doc.timing.shot > 0, 'the parts add up to something');
     assert.equal(doc.timing.calls, 3, 'the data calls the page made');
     assert.ok(doc.timing.settle >= 150, 'the quiet wait before the first picture is counted (200 asked for)');
+    assert.ok(doc.timing.shot > 0, 'taking this very picture is counted in it');
     assert.equal(doc.timing.act, 0);
     assert.equal(doc.timing.wait, 0);
   });
@@ -139,6 +140,26 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.equal(engine.stats().browser, true);
     await engine.close();
     assert.equal(engine.stats().browser, false);
+  });
+
+  await t.test('ready blank pages (warmPages, off by default): the second capture takes the page that was got ready instead of creating one — and it is as empty as a new one, holding this capture’s stand-in token', async (t) => {
+    const engine = createEngine(opts(origin.url + '/', { warmPages: 1 }));
+    t.after(() => engine.close());
+    const token = await login(origin.url, 'admin2'), calls = [];
+    const data = forwarder(origin.url, token, calls);
+    const ready = async () => { for (let i = 0; i < 200 && engine.stats().warm !== 1; i++) await new Promise((r) => setTimeout(r, 50)); return engine.stats().warm; };
+    await engine.capture({ path: '/projects', storage: storage('admin2'), data });
+    assert.equal(engine.stats().warmTaken, 0, 'nothing was ready for the first capture: it created its own, as before');
+    assert.equal(await ready(), 1, 'one is got ready after it');
+    const seen = calls.length;
+    const b = await engine.capture({ path: '/projects', storage: storage('admin2'), data });
+    assert.equal(engine.stats().warmTaken, 1, 'the second capture took it');
+    assert.equal(engine.stats().launches, 1);
+    assert.match(b.html, /data-seen="none"/, 'nothing left from the earlier capture');
+    assert.ok(b.html.includes('Bravo'), 'his rows, asked for with the stand-in token of this capture');
+    assert.ok(calls.length > seen && calls.slice(seen).every((c) => c.auth === 'Bearer ' + FAKE), 'the page only ever held the stand-in token');
+    assert.equal(await ready(), 1, 'another one is got ready for the capture after that');
+    assert.equal(engine.stats().warmStale, 0);
   });
 
   await t.test('the page script the engine injects leaves the page’s own functions alone: nothing of the mirror’s reporting, and what the capture needs is there', async (t) => {

@@ -12,6 +12,8 @@
 //   RBI_KEEP_PAGE_MS     一个人收完的那一页冻着最多留多久（毫秒），留给他的下一次收页（缺省 20000；0 = 不留，收完就关）。
 //                        只有边缘在放手时说了留的才留：访客自己的页。抠样子的收页、没登录的人不留
 //   RBI_KEEP_PAGE_MAX    同时最多留几页（缺省 8）。到了先关留得最久的；新来的收页不够用时也先关它们，所以留着的页不挡新来的
+//   RBI_WARM_PAGES       没事的时候先备几张空白页（缺省 0：不备）。现开一个上下文、现开一页是一次收页开场里最大的一段；备好的页谁也没用过
+//                        （停在 about:blank，替身凭证、视口还是每次收页按那一次的任务装），下一次收页直接拿。它不是留着的页，也不占同时在收的名额
 const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
@@ -26,7 +28,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -105,6 +107,7 @@ if (require.main === module) {
     edgeUrl: process.env.RBI_EDGE_URL, maxConcurrent: Number(process.env.RBI_MAX_PAGES || 16),
     requestOrigins: String(process.env.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
+    warmPages: whole('RBI_WARM_PAGES', 0),
   });
   const server = http.createServer((req, res) => {
     if (req.url === '/healthz') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, engine: service.stats() })); return; }

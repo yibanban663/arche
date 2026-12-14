@@ -23,6 +23,10 @@ export interface EngineOptions {
   keepAliveMs?: number;
   /** Pages kept at the same time, at most. The one kept longest is closed first. Default 8. */
   keepAliveMax?: number;
+  /** Blank pages got ready while the engine has nothing to do (a new browser context with a new page on about:blank, used by nobody): the next capture takes one instead of creating a context and a page. Everything a capture needs is still set up per capture. They are nobody's page, are never kept pages, and do not count towards `maxConcurrent`. 0 readies nothing (default). */
+  warmPages?: number;
+  /** How long a ready blank page may sit unused, in milliseconds. Past it the page is closed and another one is got ready. Default 60000. */
+  warmPageMaxAgeMs?: number;
   /** Keep Chromium's sandbox (default true). Disable only where user namespaces are unavailable; a compromised renderer then runs with the host's privileges. */
   chromiumSandbox?: boolean;
   /** Default 1400 x 900. */
@@ -164,9 +168,15 @@ export interface EngineStats {
   reused: number;
   /** Kept pages closed without being used again: their time was up, they made room, or they were gone. */
   keptClosed: number;
+  /** Captures that took a ready blank page instead of creating one (`warmPages`). */
+  warmTaken: number;
+  /** Ready blank pages closed without being used: they sat too long, their page was gone, or the browser changed. */
+  warmStale: number;
   browser: boolean;
   /** Pages kept right now. They count as active. */
   kept: number;
+  /** Ready blank pages right now. They are nobody's capture. */
+  warm: number;
 }
 
 export interface Engine {

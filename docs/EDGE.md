@@ -289,6 +289,7 @@ RBI_COLLECT_URL=ws://collector:18136/ws node edge/edge.js
 | `RBI_SESSION_TTL_MS` / `RBI_MAX_SESSIONS` | `7200000` / `2000` | 会话多久不用作废、最多留几个 |
 | `RBI_PAGE_TTL_MS` / `RBI_PAGE_CACHE_MAX` | `5000` / `200` | 收下的同一份页面给多长时间（刷新拿到的仍是新数据）、最多留几份。到了上限先丢放得最久没人要的（有人要过一份，它又算新的）；另有一道按大小算的上限：一共 64 MB |
 | `RBI_KEEP_PAGE_MS` / `RBI_KEEP_PAGE_MAX` | `20000` / `8` | 一个人的页收完冻着最多留多久（毫秒；`0` 不留）、同时最多留几页（见上面“一个人的页留着”）。收 DOM 的服务读它们；引擎开在边缘自己进程里时（`RBI_ENGINE=local`）边缘读 |
+| `RBI_WARM_PAGES` | `0` | 没事的时候先备几张**空白页**（新的上下文、新的页，谁也没用过），下一次收页直接拿一张，省掉现开的那一下（见 [API.md](API.md)“备好的空白页”）。不是留着的页，不占收页的名额。收 DOM 的服务读它；引擎开在边缘自己进程里时边缘读 |
 | `RBI_UPSTREAM_TIMEOUT_MS` | `15000` | 去源站取一次最多多久 |
 | `RBI_SHAPES` | 开 | `0`：不用样子，都按人收 |
 | `RBI_SHAPE_RETRY_MS` | `600000` | 抠不干净的页面过多久再试 |
