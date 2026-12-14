@@ -46,6 +46,19 @@ test('how long each part of the capture took goes with the picture (numbers only
   assert.deepEqual(Object.keys(got[0]).sort(), Object.keys(TIMING).sort(), 'the same parts, nothing else');
 });
 
+test('the quiet window the edge names for this capture (collector.quiet in the hello) reaches the job the engine opens; nothing named, nothing passed on, and the engine uses its own', async () => {
+  const opened = [];
+  for (const quiet of [300, undefined]) {
+    const engine = fake();
+    const ch = new CaptureChannel(engine, async () => null);
+    hear(ch);
+    ch.message(Object.assign({}, HELLO, { collector: Object.assign({}, HELLO.collector, quiet === undefined ? {} : { quiet }) }));
+    await tick(); await tick();
+    opened.push(engine.pages[0].job.quiet);
+  }
+  assert.deepEqual(opened, [300, undefined]);
+});
+
 test('release while the engine is still opening the page: nothing is answered, and the page that comes out is closed all the same', async () => {
   let out;
   const engine = fake({ open: new Promise((r) => { out = r; }) });

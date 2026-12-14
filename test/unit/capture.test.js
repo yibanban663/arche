@@ -93,3 +93,38 @@ test('unchangedSinceShot: only a page that did not move since the last snapshot 
   await sess.act({ type: 'dom', kind: 'click', path: '0' });
   assert.equal(await sess.unchangedSinceShot(), false, 'an action was done since the snapshot: the page may be about to change, even if nothing has moved yet');
 });
+
+// ---------- 静止窗口：哪一回用多长 ----------
+// 静止窗口缺省是引擎的 quietMs（300 毫秒）。宿主可以把它调小（收 DOM 的服务读 RBI_QUIET_MS）：访客等着的收页少等一会儿。
+//   为抠样子收的页要整页，宿主（边缘）在任务上自己带 quiet: 300，不跟着缩。操作之后等静止用的也是同一个窗口，不再另外钉死 300
+const jobWith = (extra) => new CaptureSession(normalizeEngineOptions({ originUrl: 'http://127.0.0.1:1/', quietMs: 400, maxWaitMs: 3000, logger: quiet }), null, Object.assign({ path: '/projects', data() {} }, extra), quiet.log);
+
+test('a job may name its own quiet window: that one is used instead of the engine’s; a value that is not a number of milliseconds is left alone and the engine’s is used', async () => {
+  const took = async (win) => { const sess = jobWith({ quiet: win }); sess.page = { evaluate: async () => SIG }; const t0 = Date.now(); assert.equal(await sess.settle(), 'quiet'); return Date.now() - t0; };
+  const own = await took(40);
+  assert.ok(own >= 40 && own < 380, 'the window was the job’s (40ms), not the engine’s (400): took ' + own + 'ms');
+  const junk = await took('forty');
+  assert.ok(junk >= 400, 'not a number of milliseconds: the engine’s window is used (took ' + junk + 'ms)');
+  const tooBig = await took(60001);
+  assert.ok(tooBig >= 400, 'out of range: the engine’s window is used (took ' + tooBig + 'ms)');
+});
+
+test('after an action the page is given the quiet window to settle — the engine’s or the job’s — not a fixed 300ms', async () => {
+  const run = async (extra) => {
+    const sess = jobWith(Object.assign({ actions: [{ kind: 'click', path: '0/1/0' }] }, extra));
+    sess.page = { evaluate: async () => SIG };
+    sess.goto = async () => '/projects';
+    sess.firstSnapshot = async () => ({ html: 'first' });
+    sess.snapshot = async () => ({ html: 'second' });
+    sess.replay = async () => {};
+    const t0 = Date.now();
+    const doc = await sess.run();
+    return { took: Date.now() - t0, doc };
+  };
+  const short = await run({ quiet: 40 });
+  assert.equal(short.doc.html, 'second', 'the snapshot after the action');
+  assert.ok(short.took < 40 + 40 + 200, 'two windows of 40ms and the two snapshots, not a fixed 300ms after the action: took ' + short.took + 'ms');
+  const long = await run({ quiet: 40, settle: 500, actions: [] }); // 为抠样子重收的那种（没有操作）：另外要求多等一会儿，照旧多等
+  assert.equal(long.doc.html, 'second', 'and it is the later snapshot that is given');
+  assert.ok(long.took >= 40 + 500, 'what the job asked for on top is still waited: took ' + long.took + 'ms');
+});

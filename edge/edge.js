@@ -103,6 +103,9 @@ const PAGE_CACHE_MAX = int('RBI_PAGE_CACHE_MAX', 200);
 const whole = (name, fallback) => { const v = Number(process.env[name]); return Number.isInteger(v) && v >= 0 ? v : fallback; };
 const KEEP_MS = whole('RBI_KEEP_PAGE_MS', 20000), KEEP_MAX = whole('RBI_KEEP_PAGE_MAX', 8);
 const WARM_PAGES = whole('RBI_WARM_PAGES', 0); // 引擎开在本进程里时：没事先备几张空白页（与收 DOM 的服务那边的 RBI_WARM_PAGES 同义）。缺省 0：不备
+const QUIET_MS = whole('RBI_QUIET_MS', 300); // 引擎开在本进程里时：静止窗口（与收 DOM 的服务那边的 RBI_QUIET_MS 同义）。缺省 300 毫秒：和以前一样
+const SHAPE_QUIET_MS = 300; // 为抠样子收的那几次的静止窗口（任务上带给引擎，见 collectRecorded）：要整页，不跟着 RBI_QUIET_MS 缩
+if (ENGINE_MODE === 'local' && process.env.RBI_QUIET_MS && QUIET_MS !== Number(process.env.RBI_QUIET_MS)) { console.error('RBI_QUIET_MS must be a whole number between 0 and 60000 (milliseconds)'); process.exit(2); }
 const PREFETCH = process.env.RBI_PREFETCH === '1'; // 预取：访客的鼠标指着站内链接，先把那一页填好留着（见下面“预取”）。缺省关
 const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、这个角色还没走过的页，直接输地址来时按人收一次（见 pageAllowed）。缺省关
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
@@ -258,7 +261,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, quietMs: QUIET_MS });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -310,7 +313,7 @@ function collect(job) {
         msgs.push(...one);
       });
       for (const m of msgs) chan.send(m);
-      chan.send({ type: 'collect', id: 1, wait: 300 }); // 操作之后等页面静止再拍
+      chan.send({ type: 'collect', id: 1, wait: 0 }); // 操作之后等页面静止再拍：等的还是这一次收页的静止窗口（引擎的 quietMs，或者任务自己带的 quiet）
     };
     const onMessage = (m) => {
       if (!m || typeof m !== 'object' || finished) return;
@@ -347,7 +350,7 @@ function collect(job) {
     };
     chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage);
     timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
-    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null } });
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet } }); // quiet：为抠样子的任务自己带的静止窗口
   });
 }
 
@@ -750,7 +753,8 @@ async function collectRecorded(actor, full, actions, perturb, opts) {
   const record = new Map();
   const user = actor.user || {}, fake = fakeToken(), role = String(user.role || ''), seeded = SITE.storage({ fake, user });
   const job = { sid: 'shape', background: true, session: null, token: actor.token, owner: actor.owner || '', role, held: SITE.held.includes(shape(String(full).split('?')[0])), replay: true, page: full, path: full, pagePath: full, actions: actions || [], storage: seeded, record, denied: 0,
-    settle: opts && Number(opts.settle) > 0 ? Math.min(8000, Math.round(Number(opts.settle))) : 0 };
+    settle: opts && Number(opts.settle) > 0 ? Math.min(8000, Math.round(Number(opts.settle))) : 0,
+    quiet: SHAPE_QUIET_MS }; // 抠样子的页要整页：静止窗口自己带 300 毫秒，不跟着宿主给访客调小的那个（RBI_QUIET_MS）缩
   let login;
   if (perturb) {
     const p = perturbLib.create();
