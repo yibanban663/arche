@@ -21,8 +21,8 @@ const until = async (fn, ms) => { const t0 = Date.now(); while (!(await fn())) {
 
 function fakeBrowser() {
   const self = {
-    connected: true, contexts: [], closed: 0,
-    async createBrowserContext() { const ctx = { closed: 0, lifecycle: [], pages: [], browser: () => self, async newPage() { const p = { isClosed: () => ctx.closed > 0, url: () => p.where || 'about:blank' }; ctx.pages.push(p); return p; }, async close() { this.closed++; } }; this.contexts.push(ctx); return ctx; }, // lifecycle：冻住、解冻各记一笔
+    connected: true, contexts: [], closed: 0, slowMs: 0, // slowMs：每开一个上下文先等这么久（造“正在备、还没备好”的那一小段）
+    async createBrowserContext() { if (self.slowMs) await sleep(self.slowMs); const ctx = { closed: 0, lifecycle: [], pages: [], browser: () => self, async newPage() { const p = { isClosed: () => ctx.closed > 0, url: () => p.where || 'about:blank' }; ctx.pages.push(p); return p; }, async close() { this.closed++; } }; this.contexts.push(ctx); return ctx; }, // lifecycle：冻住、解冻各记一笔
     async close() { this.closed++; this.connected = false; this.emit && this.emit('disconnected'); },
     on(event, fn) { this.emit = fn; },
   };
@@ -269,7 +269,9 @@ test('the one-call capture never keeps a page, even when the engine is told it m
 
 // ---------- 预备的空白页（warmPages，缺省 0：不预备）----------
 // 现开一个上下文、现开一页是一次收页开场里最大的一段。宿主开了它，引擎在没事的时候先备好一张空白页（新的上下文、新的页，停在 about:blank，谁也没用过）：
-//   下一次收页直接拿它，省掉这一下；拿走一张，后台再备一张。它不是留着的页（留着的页里有一个人的数据），也不会拿去顶留着的页。
+//   下一次收页直接拿它，省掉这一下。它不是留着的页（留着的页里有一个人的数据），也不会拿去顶留着的页。
+// 什么时候备：没有正在收的页的时候（收完关掉的那一下、留起来的那一下）。收页正开场的时候不备——量过：那边正要打开源站的页，这边后台开上下文、开页，
+//   两下抢浏览器，那一次打开源站页慢了八九十毫秒，省下来的那一下又赔了进去。
 
 test('ready blank pages are off unless the host turns them on: nothing is got ready, every capture creates its own context and page', { timeout: 10000 }, async (t) => {
   const { browser } = await fakeLaunch(t);
@@ -280,25 +282,49 @@ test('ready blank pages are off unless the host turns them on: nothing is got re
   assert.deepEqual([engine.stats().warm, engine.stats().warmTaken, engine.stats().warmStale, browser.contexts.length], [0, 0, 0, 1], 'one context for one capture, nothing beside');
 });
 
-test('with warmPages on: a blank page is got ready after a capture; the next capture takes it instead of creating one, and another one is got ready', { timeout: 10000 }, async (t) => {
+test('with warmPages on: once nothing is being captured a blank page is got ready; the next capture takes it instead of creating one, and after that another one is got ready', { timeout: 10000 }, async (t) => {
   const { browser } = await fakeLaunch(t);
   const engine = withKeep({ warmPages: 1 });
   t.after(() => engine.close());
   const a = await engine.open(JOB); // 头一次没有现成的：照旧自己开
   assert.deepEqual([engine.stats().warmTaken, a.context === browser.contexts[0], a.context.pages.length], [0, true, 0], 'a context of its own, made on the spot: not a ready one');
-  await until(() => engine.stats().warm === 1); // 后台备了一张
+  await sleep(60);
+  assert.deepEqual([engine.stats().warm, browser.contexts.length], [0, 1], 'while a capture is on nothing is got ready beside it: it would race that capture’s navigation');
+  await a.close();
+  await until(() => engine.stats().warm === 1); // 没有人在收了：后台备了一张
   const ready = browser.contexts[1];
   assert.equal(ready.pages.length, 1, 'a new context with one new page in it');
   assert.equal(ready.closed, 0);
   const b = await engine.open({ path: '/two', data });
   assert.deepEqual([b.context, b.page, engine.stats().warmTaken], [ready, ready.pages[0], 1], 'the capture got the ready one');
   assert.equal(a.context, browser.contexts[0], 'the first capture keeps the context it created');
+  await sleep(60);
+  assert.equal(browser.contexts.length, 2, 'while that capture is on, nothing is got ready beside it');
+  await b.close();
   await until(() => engine.stats().warm === 1, 3000);
   assert.equal(browser.contexts.length, 3, 'another one is got ready for the capture after that');
-  assert.deepEqual([engine.stats().active, engine.stats().opened, engine.stats().peak], [2, 2, 2], 'a ready page is nobody’s capture: it does not count');
+  assert.deepEqual([engine.stats().active, engine.stats().opened, engine.stats().peak], [0, 2, 1], 'a ready page is nobody’s capture: it does not count');
   await engine.close();
   assert.deepEqual(browser.contexts.map((c) => c.closed), [1, 1, 1], 'close() closes the ready one too');
   assert.equal(engine.stats().warm, 0);
+});
+
+test('a capture that comes while a blank page is still being got ready waits for that one instead of opening a context of its own beside it', { timeout: 10000 }, async (t) => {
+  const { browser } = await fakeLaunch(t);
+  const engine = withKeep({ warmPages: 1 });
+  t.after(() => engine.close());
+  await (await engine.open(JOB)).close();
+  await until(() => engine.stats().warm === 1);
+  const takenByB = browser.contexts[1];
+  await sleep(20);
+  const b = await engine.open(JOB); // 这一张备好了：拿走
+  assert.equal(engine.stats().warmTaken, 1);
+  browser.slowMs = 60; // 接着备的那一张要 60 毫秒：这会儿又一个收页来了
+  await b.close();
+  const c = await engine.open({ path: '/three', data });
+  assert.deepEqual([engine.stats().warmTaken, c.context === browser.contexts[2], browser.contexts.length, takenByB.closed], [2, true, 3, 1], 'waited for the one being got ready and took it: nothing opened beside it' + JSON.stringify({ stats: engine.stats(), contexts: browser.contexts.length }));
+  assert.deepEqual([c.page, b.context.closed], [browser.contexts[2].pages[0], 1]);
+  browser.slowMs = 0;
 });
 
 test('a ready page never stands in for a kept page: again takes the kept one, the ready one is left for a new capture', { timeout: 10000 }, async (t) => {
