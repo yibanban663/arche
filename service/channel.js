@@ -4,9 +4,9 @@
 //   一个人留着的那一页（hello 里 collector.again，这一页是他上一次收完留下的）：正停在要的这条路径上就不打开、不等、不拍——它是拍完就冻住的，
 //   最近那一张就是它现在的样子，第一张直接给这一张。停在别处，或者宿主要求从头做起（collector.fresh），先把它开到这条路径上。
 //   留不留由边缘在放手时说（release { keep }）
-//   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage, again?, fresh? } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）
+//   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage, again?, fresh?, quiet? } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）；quiet 是这一次的静止窗口（毫秒），不给就是引擎自己的
 //                 dom { kind, path | id, value, more? } / key { key, text, action, more? }                      一次操作。more: true = 后面还有一步：这一步带出来的数据请求都回来了，那一步才做
-//                 collect { id, wait }                                                        等页面静止（至少 wait 毫秒）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
+//                 collect { id, wait }                                                        等页面静止（不少于 wait 毫秒，也不少于这一次的静止窗口）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
 //                 release { keep? }                                                           放手；keep: true 这一页留给同一个人的下一次收页
 //   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, timing, kept? }
 //                 sync-ready { kept? }   collect-done { id, ok, settled, path }   error { code }
@@ -67,6 +67,7 @@ class CaptureChannel {
       path: page, storage: c.storage, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
       data: (call) => this.answer(c.job, page, call),
       key: c.sid, again: c.again === true ? true : null, // 接着用这个人留着的那一页（见 lib/engine.js 的 keep）
+      quiet: c.quiet, // 这一次收页的静止窗口（毫秒）：宿主为抠样子的任务自己带上，不跟着引擎的 quietMs 缩
     });
     if (this.closed) { try { await this.sess.close(); } catch (e) {} return; } // 等着开页的时候边缘已经放手了：开出来的这一页也关掉，不留
     // 接着他留着的那一页、它就停在要的这条路径上、宿主也没说要重新打开：什么都不做，第一张就是它冻起来之前拍的最近那一张。

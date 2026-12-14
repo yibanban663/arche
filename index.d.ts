@@ -65,6 +65,8 @@ export interface CaptureJob {
   actions?: CaptureAction[];
   /** Ask for the page to stay still this much longer first, in milliseconds. */
   settle?: number;
+  /** Stillness that counts as settled for this capture, in milliseconds (0–60000). Left out: the engine's quietMs. */
+  quiet?: number;
   /** Answers every data call the page makes. The real credential is added here, never inside the engine. */
   data: (call: DataCall) => DataAnswer | Promise<DataAnswer | null>;
   /** Called with the first document. Return false to skip the actions and receive that first document with `dropped`. */
@@ -133,7 +135,7 @@ export interface CapturedDocument {
 export interface CaptureSession {
   /** Opens the page. Resolves with the path it landed on; rejects with code NAVIGATION_BLOCKED when the page (or a redirect) leaves the allowed origins. */
   goto(): Promise<string>;
-  /** Waits for the page to settle. `quiet` is a minimum stillness in milliseconds. */
+  /** Waits for the page to settle. `quiet` is a minimum stillness in milliseconds (never below this capture's window: the job's `quiet`, else the engine's `quietMs`). */
   settle(quiet?: number): Promise<'quiet' | 'timeout'>;
   /** Takes the document as it is now. */
   snapshot(): Promise<CapturedDocument>;

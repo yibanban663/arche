@@ -14,6 +14,8 @@
 //   RBI_KEEP_PAGE_MAX    同时最多留几页（缺省 8）。到了先关留得最久的；新来的收页不够用时也先关它们，所以留着的页不挡新来的
 //   RBI_WARM_PAGES       没事的时候先备几张空白页（缺省 0：不备）。现开一个上下文、现开一页是一次收页开场里最大的一段；备好的页谁也没用过
 //                        （停在 about:blank，替身凭证、视口还是每次收页按那一次的任务装），下一次收页直接拿。它不是留着的页，也不占同时在收的名额
+//   RBI_QUIET_MS        静止窗口（毫秒，缺省 300）：访客等着的收页，页面静止多久算静止。调小它访客少等，可窗口越短越可能拍到没画完的页——量着调。
+//                        只管访客等着的收页（为抠样子收的那几次不归它管：那种任务自己带 300，要整页）
 const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
@@ -28,7 +30,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, quietMs: o.quietMs });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -94,21 +96,31 @@ function createCollectorService(options) {
   return { engine, handleUpgrade, close, stats: () => Object.assign({}, stats, { engine: engine.stats(), capturing: live.size }) };
 }
 
-if (require.main === module) {
-  const originUrl = process.env.RBI_ORIGIN || '';
-  const secret = process.env.RBI_COLLECT_SECRET || '';
-  if (!/^https?:\/\/[^\s/]+/.test(originUrl)) { console.error('RBI_ORIGIN must be the origin address, for example https://example.test'); process.exit(2); }
-  if (secret.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 characters'); process.exit(2); }
-  const port = Number(process.env.RBI_COLLECT_PORT || 18136);
-  const whole = (name, fallback) => { const raw = process.env[name]; if (raw === undefined || raw === '') return fallback; const n = Number(raw); if (!Number.isInteger(n) || n < 0) { console.error(name + ' must be a whole number of 0 or more'); process.exit(2); } return n; };
-  const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-  const service = createCollectorService({
-    originUrl, secret, logger: { log: (...a) => log(...a.map((x) => String(x))) },
-    edgeUrl: process.env.RBI_EDGE_URL, maxConcurrent: Number(process.env.RBI_MAX_PAGES || 16),
-    requestOrigins: String(process.env.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
+// 另起进程时从环境变量读的那一份设置（见文件开头）。不成形的抛错，话里带着是哪一项
+function settingsFromEnv(env) {
+  const e = env || process.env;
+  const originUrl = String(e.RBI_ORIGIN || '');
+  const secret = String(e.RBI_COLLECT_SECRET || '');
+  if (!/^https?:\/\/[^\s/]+/.test(originUrl)) throw new TypeError('RBI_ORIGIN must be the origin address, for example https://example.test');
+  if (secret.length < 16) throw new TypeError('RBI_COLLECT_SECRET must be at least 16 characters');
+  const whole = (name, fallback) => { const raw = e[name]; if (raw === undefined || raw === '') return fallback; const n = Number(raw); if (!Number.isInteger(n) || n < 0) throw new TypeError(name + ' must be a whole number of 0 or more'); return n; };
+  const quietMs = whole('RBI_QUIET_MS', 300);
+  if (quietMs > 60000) throw new TypeError('RBI_QUIET_MS must be a whole number between 0 and 60000 (milliseconds)');
+  return {
+    originUrl, secret,
+    edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
+    requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0),
-  });
+    warmPages: whole('RBI_WARM_PAGES', 0), quietMs,
+  };
+}
+
+if (require.main === module) {
+  let settings;
+  try { settings = settingsFromEnv(process.env); } catch (e) { console.error(String(e && e.message).slice(0, 200)); process.exit(2); }
+  const port = Number(process.env.RBI_COLLECT_PORT || 18136);
+  const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
+  const service = createCollectorService(Object.assign({}, settings, { logger: { log: (...a) => log(...a.map((x) => String(x))) } }));
   const server = http.createServer((req, res) => {
     if (req.url === '/healthz') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, engine: service.stats() })); return; }
     res.writeHead(404); res.end();
@@ -124,4 +136,4 @@ if (require.main === module) {
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, stop);
 }
 
-module.exports = { createCollectorService };
+module.exports = { createCollectorService, settingsFromEnv };
