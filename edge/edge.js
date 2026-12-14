@@ -30,6 +30,7 @@ const { createTidyPool } = require('./lib/tidy-pool');
 const cssImports = require('./lib/cssimports');
 const createRoleShapes = require('./lib/roles');
 const navfp = require('./lib/navfp');
+const { makeIsId, shapeWith, toPatterns } = require('./lib/ids');
 
 // —— 这个站点的几样东西：地址、登录、登录结果里怎么取出角色、空壳路径。在一个配置模块里（RBI_SITE 给它的路径）——
 // 这个文件和 lib/ 里没有站点专名，换站点只换那一个模块
@@ -46,6 +47,9 @@ function siteConfig(s, bare) {
   for (const k of ['loginRequest', 'loginResult', 'storage']) if (typeof s[k] !== 'function' && !(bare && k !== 'storage' && s[k] === null)) bad(k + ' must be a function');
   if (!Array.isArray(s.held) || !s.held.every(isPath)) bad('held must be a list of paths');
   if (!Array.isArray(s.shellRules) || !s.shellRules.every((r) => typeof r === 'string' && /^GET \//.test(r))) bad('shellRules must be a list like "GET /path"');
+  // ids：这个站点的编号长什么样（正则，或正则的写法）。可给可不给；给了就得条条是正则（见 lib/ids.js）
+  const ids = s.ids === undefined || s.ids === null ? [] : toPatterns(s.ids);
+  if (!ids) bad('ids must be a list of regular expressions');
   const v = s.viewport || {};
   const w = Number(v.w), h = Number(v.h);
   if (!(Number.isInteger(w) && w >= 320 && w <= 2560) || !(Number.isInteger(h) && h >= 240 && h <= 1600)) bad('viewport must be { w, h } inside 320–2560 x 240–1600');
@@ -63,7 +67,7 @@ function siteConfig(s, bare) {
     } catch (e) { bad('locale.tz is not a time zone'); }
   }
   return { origin: origin.href, loginPath: s.loginPath, homePath: s.homePath, loginRequest: s.loginRequest, loginResult: s.loginResult, storage: s.storage,
-    held: s.held.slice(), shellRules: s.shellRules.slice(), viewport: { w, h }, lang, tz, tzMin };
+    held: s.held.slice(), shellRules: s.shellRules.slice(), viewport: { w, h }, lang, tz, tzMin, ids };
 }
 // 只给回源地址就能起（RBI_ZEROCONF，缺省关）：没有站点配置模块时按缺省——登录页 /login、首页 /、没有空壳页、没有放行的接口、
 // 不知道怎么向源站换令牌（登不了）、视口和语言时区都是缺省。没登录的人也不只有登录页了：哪一页都照源站给不带凭证的人的样子给（见 anonRedirect）。
@@ -119,7 +123,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
@@ -128,19 +132,11 @@ const ENGINE_PARTS = ['ctx', 'setup', 'goto', 'settle', 'shot', 'act', 'wait', '
 const timingOf = (m) => { const out = {}; if (!m || typeof m !== 'object') return out; for (const k of ENGINE_PARTS) { const v = Number(m[k]); out[k] = Number.isFinite(v) && v > 0 ? Math.round(v) : 0; } return out; };
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
-// 路径里哪一段算编号一类的：纯数字、长标识、字母_数字
-const isStar = (seg) => /^(?:[0-9a-f-]{12,}|\d+|[a-z]+_\d+)$/i.test(seg);
-// 路径的形态：编号一类的段落记成 *（/projects/proj_12 → /projects/*）。清单按形态记
-function shape(p) {
-  const out = [];
-  for (const raw of String(p || '/').split('/')) {
-    if (!raw) continue;
-    let seg = raw;
-    try { seg = decodeURIComponent(raw); } catch (e) {}
-    out.push(isStar(seg) ? '*' : seg);
-  }
-  return '/' + out.join('/');
-}
+// 路径里哪一段算编号：缺省的三种写法（纯数字、长的十六进制或 UUID、字母_数字）；RBI_ID_STYLES=1 再认字母数字混排的一种；
+//   站点配置里点名的写法（ids）给了就认。见 lib/ids.js
+const isStar = makeIsId(process.env.RBI_ID_STYLES === '1', SITE.ids);
+// 路径的形态：编号的段落记成 *（/projects/proj_12 → /projects/*）。清单按形态记
+const shape = shapeWith(isStar);
 // 访客要的页面：只收单个 / 开头、没有反斜杠与协议的路径，连 ?查询 与 #锚点 一起带回
 function safePath(wanted) {
   const s = String(wanted || '/');
@@ -928,7 +924,7 @@ async function answerData(jobId, call) {
   else if (job.held && !SITE.shellRules.includes(key)) why = 'held page';
   else if (job.replay && !/^(GET|HEAD|OPTIONS)$/.test(method)) why = 'replay'; // 给样子重走一遍操作时只读：不替访客再做一次写操作
   else if (!manifest.learn && !manifest.rules[key]) why = 'not in the manifest';
-  if (why) { stats.denied++; if (job.denied !== undefined) job.denied++; return { deny: true, status: 403, why }; }
+  if (why) { stats.denied++; stats.deniedBy[why] = (stats.deniedBy[why] || 0) + 1; if (job.denied !== undefined) job.denied++; return { deny: true, status: 403, why }; } // 被拒的按原因计数（原因是固定的一种叫法）
   const ch = (call && call.headers) || {};
   const headers = { accept: typeof ch.accept === 'string' ? ch.accept.slice(0, 200) : '*/*' };
   if (typeof ch['content-type'] === 'string') headers['content-type'] = ch['content-type'].slice(0, 120);

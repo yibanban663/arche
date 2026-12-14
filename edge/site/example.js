@@ -13,6 +13,10 @@
 //                 s.user 是登录结果里的那几样：这里只放界面要显示的非凭证信息。源站页面认哪些键名，这里就写哪些
 //   held          只留空壳的页面：照常渲染，但页面自己的数据接口一个都不转
 //   shellRules    空壳页面、登录页也放行的接口（“方法 + 路径形态”）：外壳（导航、当前用户、站点信息）要用的
+//   ids           这个站点的编号长什么样，几条正则（或正则的写法），可给可不给。清单、样子都按路径形态记，编号那一段记成 *；
+//                 通用的认法只认纯数字、长的十六进制或 UUID、字母_数字。站点的编号是别的写法（大小写混着的 8 位字母这一种）就在这里点名，
+//                 不点名的话带编号的页打不开、带编号的请求被拒（页面收到 403，多半显示成“没有权限”）。写法要收紧到只剩编号：
+//                 把普通的词也点成编号，带编号的那几条规则就管到别的接口上
 //   viewport      引擎页面的视口（像素）
 //   locale        引擎页面的语言和时区：页面脚本按它排版、读本地时间。tzOffsetMin 是时区偏移（分钟），不给就按 tz 算
 module.exports = {
@@ -26,6 +30,7 @@ module.exports = {
   storage: (s) => ({ 'acme-token': s.fake, 'acme-username': s.user.username, 'acme-display-name': s.user.display_name, 'acme-role': s.user.role }),
   held: ['/settings'],
   shellRules: ['GET /api/me', 'GET /api/site'],
+  ids: [], // 例：编号是“小写字母开头、8 位、里面有大写”的写法： ids: ['^(?=[a-z])(?=.*[A-Z])[A-Za-z]{8}$']
   viewport: { w: 1400, h: 900 },
   locale: { lang: 'en-US', tz: 'UTC' },
 };
