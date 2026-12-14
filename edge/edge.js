@@ -23,6 +23,8 @@ const { WebSocket } = require('ws');
 const { createEngine } = require('../lib/engine');
 const { CaptureChannel } = require('../service/channel');
 const shapeLib = require('./lib/shape');
+const standin = require('./lib/standin');
+const pagecalls = require('./lib/pagecalls');
 const perturbLib = require('./lib/perturb');
 const clean = require('./lib/clean');
 const scrubLib = require('./lib/scrub');
@@ -218,7 +220,7 @@ async function anonRedirect(full) {
 // ---------- 会话（凭证只在这里）----------
 const sessions = new Map();
 const newId = (n) => crypto.randomBytes(n).toString('hex');
-const fakeToken = () => { const hex = (n) => { let s = ''; while (s.length < n) s += crypto.randomBytes(24).toString('hex'); return s.slice(0, n); }; return hex(26) + '.' + hex(71); }; // 形态照真令牌（两段、中间一个点），内容是随机的
+// 替身令牌现在由 lib/standin.js 按真令牌的结构生成（随机串只作兜底，见 randomFake）
 function sessionOf(req) {
   const m = /(?:^|;\s*)rbi_sid=([0-9a-f]{48})(?:;|$)/.exec(String(req.headers.cookie || ''));
   if (!m) return null;
@@ -376,7 +378,7 @@ async function render(job) {
     stats.renderOk++;
     job.landed = String(r.path || job.page).split('#')[0]; // 落地的页面（操作之后可能不是要的那一页）
     stats.renderMs += Date.now() - t0;
-    if (!job.held && manifest.learn) learnJob(job, r);
+    if (!job.held) recordPageCalls(job, r);
     noteLive(job, r);
     noteTiming(job, r, Date.now() - t0, waited);
     learnAssets(r);
@@ -384,14 +386,14 @@ async function render(job) {
     return r;
   } catch (e) { if (job.stopped) stats.bgStopped++; else stats.renderFail++; throw e; } // 给访客让路停下的那一次不算收页失败
 }
-// 侦察：记下这一页转发了哪些接口。页面自己跳到别处去了的（没登录打开根地址、点列表里的行进了详情），记在落地那一页名下
-function learnJob(job, r) {
+// 这一页这一次收页转发过哪些接口：记在页名下。侦察模式（manifest.learn）同时记进全局清单。
+// 记在页名下是为了通用：页面自己发起的权限/角色/当前用户接口，第一次收页就自动进这一页的清单，
+// 换源站、换页面都不用改配置；填页时只放行这一页记录过的（见 answerData）。
+function recordPageCalls(job, r) {
   const landed = shape(String(r.path || job.page).split(/[?#]/)[0]);
-  const page = manifest.pages[landed] || (manifest.pages[landed] = { n: 0, rules: {} });
-  if (!page.rules || typeof page.rules !== 'object') page.rules = {}; // 旧清单里的条目可能没有这一项
-  page.n++;
-  page.lastOk = Date.now();
-  for (const key of job.rules) bump(page.rules, key);
+  const p = pagecalls.pageEntry(manifest, landed);
+  p.n++;
+  pagecalls.record(manifest, landed, job.rules, { global: manifest.learn });
   saveManifest();
 }
 // 这一页开过实时连接（WebSocket）。引擎拦不住它：握手不经过请求拦截，是从引擎的浏览器直接连出去的；边缘也没法替它答复，
@@ -634,7 +636,7 @@ function leftPage(session, wanted) {
 // 带着操作的请求，只有“他手上就是这一页（不是填好的页）、要的还是这一页停着的路径、这一页做过的和交来的这一串对得上（见 carries）”才接着用、只做还没做的：
 //   别的情况都先把那一页重新打开到这条路径，这一串从头做一遍。他手上是填好的页时更要重新打开——骨架要拿新打开的真实页面对
 async function collectPage(session, full, anonymous, held, list, rec, pre, why) {
-  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
+  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), capture: true, page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   job.why = why || 'other'; // 这一次为什么是收的、不是填的（只有叫法，见 pageForBody）
   stats.captured[job.why] = (stats.captured[job.why] || 0) + 1;
   const mine = session ? keptPage(session) : null; // 他留着的那一页
@@ -751,7 +753,7 @@ async function warmPage(session, wanted) {
 const IDENT_NAME = /display|nick|name/i, IDENT_USER = /user|login|account|email/i;
 async function collectRecorded(actor, full, actions, perturb, opts) {
   const record = new Map();
-  const user = actor.user || {}, fake = fakeToken(), role = String(user.role || ''), seeded = SITE.storage({ fake, user });
+  const user = actor.user || {}, claims = standin.claimsOf(actor.token), fake = standin.standIn(actor.token, user, { salt: actor.owner || user.username || '' }), role = String(user.role || standin.roleOf(actor.token) || ''), seeded = SITE.storage({ fake, user, claims });
   const job = { sid: 'shape', background: true, session: null, token: actor.token, owner: actor.owner || '', role, held: SITE.held.includes(shape(String(full).split('?')[0])), replay: true, page: full, path: full, pagePath: full, actions: actions || [], storage: seeded, record, denied: 0,
     settle: opts && Number(opts.settle) > 0 ? Math.min(8000, Math.round(Number(opts.settle))) : 0,
     quiet: SHAPE_QUIET_MS }; // 抠样子的页要整页：静止窗口自己带 300 毫秒，不跟着宿主给访客调小的那个（RBI_QUIET_MS）缩
@@ -781,7 +783,7 @@ async function fetchJson(session, url, held) {
   const u = new URL(url, 'http://x');
   const rule = 'GET ' + shape(u.pathname);
   if (held && !SITE.shellRules.includes(rule)) return null;
-  if (!manifest.learn && !manifest.rules[rule]) return null;
+  if (!manifest.learn && !manifest.rules[rule] && !pagecalls.anyAllows(manifest, rule)) return null; // 全局清单，或任何一页在收页时自己请求过
   if (manifest.learn) { bump(manifest.rules, rule); saveManifest(); }
   const up = await upstream('GET', u.pathname + u.search, { headers: { accept: 'application/json, */*', authorization: 'Bearer ' + session.token } });
   if (!up || up.status !== 200) return null;
@@ -924,10 +926,17 @@ async function answerData(jobId, call) {
   stats.calls++;
   counters[key] = (counters[key] || 0) + 1;
   let why = null;
+  const getish = /^(GET|HEAD|OPTIONS)$/.test(method);
+  const capture = !!job.capture || !!job.record; // 收页任务（按人收、抠样子、第一次打开）：这一页自己发的 GET 先放行，收完记到页名下
+  const pageKey = shape(String(job.pagePath || job.page || '').split(/[?#]/)[0]);
   if (u.origin !== ORIGIN.origin) why = 'other origin';
   else if (job.held && !SITE.shellRules.includes(key)) why = 'held page';
-  else if (job.replay && !/^(GET|HEAD|OPTIONS)$/.test(method)) why = 'replay'; // 给样子重走一遍操作时只读：不替访客再做一次写操作
-  else if (!manifest.learn && !manifest.rules[key]) why = 'not in the manifest';
+  else if (job.replay && !getish) why = 'replay'; // 给样子重走一遍操作时只读：不替访客再做一次写操作
+  else if (manifest.learn) { /* 侦察：都放行 */ }
+  else if (manifest.rules[key]) { /* 全局清单 */ }
+  else if (getish && pagecalls.allows(manifest, pageKey, key)) { /* 这一页在收页时自己请求过 */ }
+  else if (getish && capture) { /* 第一次收这一页：先放行，收完记到页名下 */ }
+  else why = 'not in the manifest';
   if (why) { stats.denied++; stats.deniedBy[why] = (stats.deniedBy[why] || 0) + 1; if (job.denied !== undefined) job.denied++; return { deny: true, status: 403, why }; } // 被拒的按原因计数（原因是固定的一种叫法）
   const ch = (call && call.headers) || {};
   const headers = { accept: typeof ch.accept === 'string' ? ch.accept.slice(0, 200) : '*/*' };
@@ -939,9 +948,9 @@ async function answerData(jobId, call) {
   let out = up.body;
   if (job.perturb && /^(GET|HEAD)$/.test(method) && up.status === 200 && !/^(?:image|font|audio|video|model)\//i.test(String(up.headers['content-type'] || ''))) out = job.perturb.body(out); // 换了数据收的那一遍：交给页面的答复换成假数据，源站那边不变
   if (process.env.RBI_DEBUG === '1') { let shapeKeys = ''; try { shapeKeys = up.headers['content-type'].includes('json') ? Object.keys(JSON.parse(up.body.toString('utf8'))).join(',').slice(0, 80) : ''; } catch (e) { shapeKeys = 'non-json'; } log('call', key, up.status, up.body.length, shapeKeys); }
-  if (manifest.learn && !job.held) { // 侦察：记下转过的接口
+  if (!job.held && job.rules) job.rules.add(key); // 这一页这一次转过的接口：收页结束时记到页名下（见 recordPageCalls）
+  if (manifest.learn && !job.held) { // 侦察：同时记进全局清单
     bump(manifest.rules, key, { lastStatus: up.status });
-    if (job.rules) job.rules.add(key);
     saveManifest();
   }
   if (job.record && /^(GET|HEAD)$/.test(method) && up.status === 200) { // 这一次转发过的接口和答复正文，留给抠样子用。只留在内存里，用完即丢，不写进清单
@@ -989,7 +998,7 @@ async function onEnter(req, res, body) {
   if (got.token) {
     if (sessions.size >= MAX_SESSIONS) { let oldest = null; for (const s of sessions.values()) if (!oldest || s.at < oldest.at) oldest = s; if (oldest) sessions.delete(oldest.sid); }
     const sid = newId(24);
-    sessions.set(sid, { sid, token: got.token, fake: fakeToken(), user: got.user, owner: String(got.user.username || ''), at: Date.now(), skel: new Map() });
+    sessions.set(sid, { sid, token: got.token, fake: standin.standIn(got.token, got.user, { salt: String(got.user.username || '') }), claims: standin.claimsOf(got.token), user: got.user, owner: String(got.user.username || ''), at: Date.now(), skel: new Map() });
     res.setHeader('set-cookie', 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000));
     return sendJson(res, 200, { ok: true, to: SITE.homePath, user: { display_name: got.user.display_name, role: got.user.role } }); // 令牌不出边缘
   }
@@ -1161,7 +1170,7 @@ const server = http.createServer(async (req, res) => {
         const count = Math.min(500, Math.max(1, Number(b.count) || 1));
         if (!base || !base.token) return sendJson(res, 409, { ok: false, msg: 'no session to copy' });
         const out = [];
-        for (let i = 0; i < count; i++) { const sid = newId(24); sessions.set(sid, { sid, token: base.token, fake: fakeToken(), user: base.user, owner: 'test-' + (++testSeq), test: true, at: Date.now(), skel: new Map() }); out.push(sid); } // 各算各的账号（页面缓存互不相通），凭证是同一个的
+        for (let i = 0; i < count; i++) { const sid = newId(24); sessions.set(sid, { sid, token: base.token, fake: standin.standIn(base.token, base.user, { salt: 'test-' + (testSeq + 1) }), claims: base.claims || standin.claimsOf(base.token), user: base.user, owner: 'test-' + (++testSeq), test: true, at: Date.now(), skel: new Map() }); out.push(sid); } // 各算各的账号（页面缓存互不相通），凭证是同一个的
         return sendJson(res, 200, { ok: true, sids: out });
       }
       if (p === '/rbi/admin/test-click' && req.method === 'POST') {
