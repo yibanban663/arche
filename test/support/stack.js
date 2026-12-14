@@ -105,6 +105,10 @@ function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, deals
     if (page === '/projects' || page === '/jobs') return list(0, 3, true);
     if (page === '/admin') return showAdmin();
     if (page === '/live') { extra = '<h1>Live</h1><p class="live">connecting</p>'; render(); var sayLive = function (t) { extra = '<h1>Live</h1><p class="live">' + t + '</p>'; render(); }; try { var ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'); ws.onopen = function () { sayLive('open'); }; ws.onclose = function () { sayLive('closed'); }; } catch (e) { sayLive('closed'); } return null; } // 实时连接：引擎替不了它答复，会断开——页面上写的是它自己看到的
+    var twoPhase = function (midAt, gap) { extra = '<h1>Late</h1><p class="first"></p><p class="wait"></p><p class="second"></p>'; render(); return Promise.all([api('/api/late/1'), api('/api/late/2'), api('/api/late/3')]).then(function (a) { content.querySelector('.first').textContent = 'first ' + a.length; return new Promise(function (done) { setTimeout(function () { if (midAt !== null) content.querySelector('.wait').textContent = 'waiting'; done(); }, midAt === null ? 0 : midAt); }); }).then(function () { return new Promise(function (done) { setTimeout(done, gap); }); }).then(function () { return Promise.all([api('/api/late/4'), api('/api/late/5')]); }).then(function (b) { content.querySelector('.second').textContent = 'second ' + b.length; }); }; // 两段式加载：先问三个，自己停着（midAt 毫秒时页面上变一次，再过 gap 毫秒），再问两个
+    if (page === '/late') return twoPhase(350, 200); // 头三个回来之后停 550 毫秒，中间（350 毫秒时）页面上变一次：变化之后剩下的 200 毫秒比平常的窗口（300）短、比短的（60）长——平常的窗口要在那次变化之前还没判成静止才跨得过，那一点余量靠不住，所以这一页只拿来核开着长窗口的时候
+    if (page === '/late2') return twoPhase(null, 350); // 停着的 350 毫秒里页面不变：平常的窗口（300）跨不过去——没有长的窗口就拍到半截
+    if (page === '/late3') return twoPhase(150, 200); // 头三个回来之后停 350 毫秒，早就变过一次（150 毫秒时）：从那次变化起等一个平常的窗口（300）稳稳跨得过剩下的 200 毫秒，短的（60）跨不过——拿来核不带长窗口时和以前一样
     if (page === '/chat') return api('/api/sessions/7/messages').then(function (m) { extra = '<div class="msg">' + esc(m.content) + '</div>'; render(); });
     var d = /^\\/projects\\/(proj_\\d+)$/.exec(page);
     if (d) return api('/api/projects/' + d[1]).then(function (it) { extra = '<h1>' + esc(it.name) + '</h1><p class="desc">' + esc(it.desc) + '</p><a href="/projects/' + it.id + '/edit">Edit</a> <a class="next" href="/projects/' + it.next + '">Next</a>'; render(); });
@@ -171,6 +175,8 @@ async function startOrigin(redirect, go) {
         if (u.pathname === '/api/sessions/7/messages') return json(res, 200, { id: 7, content: 'private answer for ' + user.display });
         if (u.pathname === '/api/notifications/count') return json(res, 200, { count: 3 });
         if (u.pathname === '/api/chain') return json(res, 200, { ok: true }); // 点了第一步之后才问的：答复回来，第二步的按钮才画出来（st.slow 可以让它慢）
+        const lt = /^\/api\/late\/(\d)$/.exec(u.pathname);
+        if (lt) return json(res, 200, { n: Number(lt[1]) }); // 两段式加载的那一页问的五个接口
         return json(res, 404, { detail: 'not found' });
       }
       const count = hit('page:' + u.pathname);
@@ -187,11 +193,11 @@ async function startOrigin(redirect, go) {
 // 收 DOM 的服务：与线上的那一个同一份代码（service/collector.js），这里开在本进程里。引擎由这里建，测试用的浏览器不给沙箱。
 // 一个人收完的页留着（与线上一样开着，见 service/collector.js 的 RBI_KEEP_PAGE_MS）。keepMs = 留多久（缺省和线上一样 20 秒；要看“留着的那一页到期了”的用例调短）
 // stop() 把它停掉（引擎、监听都关），start() 在同一个端口上再起一个：“后面的服务停了又起来”的用例用（e2e/universal-fallback.test.js）
-async function startCollector(origin, edgeUrl, chrome, keepMs, quietMs) {
+async function startCollector(origin, edgeUrl, chrome, keepMs, quietMs, quietLongMs) {
   const quiet = { log() {} };
   let engine = null, service = null, server = null, port = 0;
   const start = async () => {
-    engine = createEngine({ originUrl: origin, maxConcurrent: 8, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, logger: quiet, keepAliveMs: keepMs || 20000, keepAliveMax: 4, quietMs: quietMs || 300 }); // quietMs：静止窗口（另起进程时读的是 RBI_QUIET_MS，见 service/collector.js）
+    engine = createEngine(Object.assign({ originUrl: origin, maxConcurrent: 8, chromiumSandbox: false, launchOptions: chrome ? { executablePath: chrome } : {}, logger: quiet, keepAliveMs: keepMs || 20000, keepAliveMax: 4, quietMs: quietMs || 300 }, quietLongMs === undefined ? {} : { quietLongMs })); // quietMs：静止窗口；quietLongMs：往常的数据请求还没到齐时用的长窗口（另起进程时读的是 RBI_QUIET_MS、RBI_QUIET_LONG_MS，见 service/collector.js）
     service = createCollectorService({ engine, secret: SECRET, edgeUrl, maxConcurrent: 8 });
     server = http.createServer((req, res) => { res.writeHead(404); res.end(); });
     server.on('upgrade', service.handleUpgrade);
@@ -273,10 +279,10 @@ async function startStack(opts) {
   const url = 'http://127.0.0.1:' + eport;
   // o.engine === 'local'：引擎开在边缘自己的进程里（RBI_ENGINE=local），不另起收 DOM 的服务
   const local = o.engine === 'local';
-  const engine = local ? { port: 0, stats: null, close: async () => {} } : await startCollector(origin.url, url, chrome, o.keepMs, o.quietMs);
+  const engine = local ? { port: 0, stats: null, close: async () => {} } : await startCollector(origin.url, url, chrome, o.keepMs, o.quietMs, o.quietLongMs);
   const env = Object.assign({}, process.env, { RBI_ORIGIN: origin.url + '/', RBI_SITE: o.site === 'norole' ? SITE_NOROLE_FILE : SITE_FILE, RBI_COLLECT_SECRET: SECRET, RBI_STATE_DIR: state,
     RBI_PORT: String(eport), RBI_BIND: '127.0.0.1', RBI_MAX_PAR: o.maxPar ? String(o.maxPar) : '4', RBI_TEST_SESSIONS: '1', RBI_SHELL_CHECK_MS: '3600000', RBI_SHAPE_QUIET_MS: '100', RBI_SHAPE_YIELD_MS: '200', HOME: dir }, // 测试里后台收样子只等访客安静 100 毫秒、让路后 200 毫秒就再试（缺省 1.5 秒、15 秒：用例里访客是一个接一个来的，让一次路就多等十几秒）
-    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}, o.shapeText ? { RBI_SHAPE_TEXT: '1' } : {}, o.zeroconf ? { RBI_ZEROCONF: '1' } : {}, o.queueMaxMs ? { RBI_QUEUE_MAX_MS: String(o.queueMaxMs) } : {}, o.jobTimeoutMs ? { RBI_JOB_TIMEOUT_MS: String(o.jobTimeoutMs) } : {}, o.retryPage ? { RBI_RETRY_PAGE: '1' } : {}, o.roleFp ? { RBI_ROLE_FP: '1' } : {}, o.idStyles ? { RBI_ID_STYLES: '1' } : {}, o.siteIds ? { SITE_IDS: o.siteIds } : {}, o.quietMs ? { RBI_QUIET_MS: String(o.quietMs) } : {}, o.debug ? { RBI_DEBUG: '1' } : {}); // o.quietMs 静止窗口调小（RBI_QUIET_MS，缺省 300 毫秒；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）；o.debug 边缘写排查用的行（RBI_DEBUG：每一次收页的分段那一行） // o.idStyles 让边缘多认一种编号写法（RBI_ID_STYLES，缺省关）、o.siteIds 站点配置点名编号的写法（合成站点的 ids，几条用 | 隔开；缺省没有这一项） // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）；o.shapeText 样子里认页面自己写出来的字（缺省关：这些格子留空）；o.maxPar 同时收几页（缺省 4）、o.queueMaxMs 排队最多等多久、o.jobTimeoutMs 一次收页多久算超时、o.retryPage 取不到页时给一页“稍后重试”（缺省关）、o.roleFp 登录结果里没有角色的人按导航的样子分组（缺省关）
+    local ? { RBI_COLLECT_URL: '', RBI_ENGINE: 'local', RBI_NO_SANDBOX: '1', RBI_CHROME: chrome || '' } : { RBI_COLLECT_URL: 'ws://127.0.0.1:' + engine.port + '/ws' }, o.templates ? { RBI_TEMPLATE_ACCOUNTS: JSON.stringify(o.templates) } : {}, o.parkMs ? { RBI_SHAPE_PARK_MS: String(o.parkMs) } : {}, o.prefetch ? { RBI_PREFETCH: '1' } : {}, o.reach ? { RBI_REACH: '1' } : {}, o.reachWaitMs ? { RBI_REACH_WAIT_MS: String(o.reachWaitMs) } : {}, o.morph ? { RBI_MORPH: '1' } : {}, o.keepMs ? { RBI_KEEP_PAGE_MS: String(o.keepMs) } : {}, o.pageCacheMax ? { RBI_PAGE_CACHE_MAX: String(o.pageCacheMax) } : {}, o.pageTtlMs ? { RBI_PAGE_TTL_MS: String(o.pageTtlMs) } : {}, o.noShapes ? { RBI_SHAPES: '0' } : {}, o.sanitizeWorkers ? { RBI_SANITIZE_WORKERS: String(o.sanitizeWorkers) } : {}, o.shapeText ? { RBI_SHAPE_TEXT: '1' } : {}, o.zeroconf ? { RBI_ZEROCONF: '1' } : {}, o.queueMaxMs ? { RBI_QUEUE_MAX_MS: String(o.queueMaxMs) } : {}, o.jobTimeoutMs ? { RBI_JOB_TIMEOUT_MS: String(o.jobTimeoutMs) } : {}, o.retryPage ? { RBI_RETRY_PAGE: '1' } : {}, o.roleFp ? { RBI_ROLE_FP: '1' } : {}, o.idStyles ? { RBI_ID_STYLES: '1' } : {}, o.siteIds ? { SITE_IDS: o.siteIds } : {}, o.quietMs ? { RBI_QUIET_MS: String(o.quietMs) } : {}, o.quietLongMs !== undefined ? { RBI_QUIET_LONG_MS: String(o.quietLongMs) } : {}, o.quietShortMs !== undefined ? { RBI_QUIET_SHORT_MS: String(o.quietShortMs) } : {}, o.debug ? { RBI_DEBUG: '1' } : {}); // o.quietMs 静止窗口调小（RBI_QUIET_MS，缺省 300 毫秒；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）；o.quietLongMs 往常的数据请求还没到齐时的长窗口（RBI_QUIET_LONG_MS，缺省不给 = 这整件事不开；边缘和收 DOM 的服务都带）、o.quietShortMs 到齐之后只等这么久（RBI_QUIET_SHORT_MS，只在边缘上）；o.debug 边缘写排查用的行（RBI_DEBUG：每一次收页的分段那一行） // o.idStyles 让边缘多认一种编号写法（RBI_ID_STYLES，缺省关）、o.siteIds 站点配置点名编号的写法（合成站点的 ids，几条用 | 隔开；缺省没有这一项） // 预取、直达兜底、原地换缺省都关着（和线上一样），要用得说 o.prefetch / o.reach / o.morph；o.noShapes 关掉后台收样子（要数“收了几次”的用例用：有了样子，页就是照样子填的，不再收）；o.sanitizeWorkers 净化放进几个线程（缺省 0，在主线程上做）；o.shapeText 样子里认页面自己写出来的字（缺省关：这些格子留空）；o.maxPar 同时收几页（缺省 4）、o.queueMaxMs 排队最多等多久、o.jobTimeoutMs 一次收页多久算超时、o.retryPage 取不到页时给一页“稍后重试”（缺省关）、o.roleFp 登录结果里没有角色的人按导航的样子分组（缺省关）
   if (!o.zeroconf) delete env.RBI_ZEROCONF; else if (o.zeroconf !== 'module') delete env.RBI_SITE; // o.zeroconf：不带站点配置模块，只给回源地址（RBI_ZEROCONF，缺省关：没有模块就起不来）；o.zeroconf = 'module' 是开关开着、模块照带。不带模块时源站用 o.plain 那个普通拼好页面的站
   if (!o.templates) delete env.RBI_TEMPLATE_ACCOUNTS; // 环境里不该带着别的模板账号
   if (!o.prefetch) delete env.RBI_PREFETCH;
@@ -286,6 +292,8 @@ async function startStack(opts) {
   if (!o.idStyles) delete env.RBI_ID_STYLES;
   if (!o.siteIds) delete env.SITE_IDS;
   if (!o.quietMs) delete env.RBI_QUIET_MS;
+  if (o.quietLongMs === undefined) delete env.RBI_QUIET_LONG_MS;
+  if (o.quietShortMs === undefined) delete env.RBI_QUIET_SHORT_MS;
   if (!o.debug) delete env.RBI_DEBUG;
   if (!o.pageCacheMax) delete env.RBI_PAGE_CACHE_MAX;
   if (!o.pageTtlMs) delete env.RBI_PAGE_TTL_MS;

@@ -9,6 +9,8 @@ export interface EngineOptions {
   maxConcurrent?: number;
   /** How long the page must stay still, in milliseconds. Default 300. */
   quietMs?: number;
+  /** The longer stillness used while a job's `expectCalls` usual data calls have not all come back (0–60000). Left out, or not above `quietMs`: never longer — the window is always the capture's own. */
+  quietLongMs?: number;
   /** Longest wait for the page to settle, in milliseconds. Default 8000. */
   maxWaitMs?: number;
   /** Longest wait for the host to answer one data call, in milliseconds. Default 15000. */
@@ -67,6 +69,8 @@ export interface CaptureJob {
   settle?: number;
   /** Stillness that counts as settled for this capture, in milliseconds (0–60000). Left out: the engine's quietMs. */
   quiet?: number;
+  /** How many data calls this page usually makes (a count only, from the host's own records). While fewer than this have come back, the stillness counted is the engine's `quietLongMs` — only when that is set above the window. Once that many are in, it is the capture's own window (`quiet`, else `quietMs`). Left out: always the capture's own window. Some applications load in two rounds with a pause of their own in between, longer than any window: a short window alone would take the page half done. */
+  expectCalls?: number;
   /** Answers every data call the page makes. The real credential is added here, never inside the engine. */
   data: (call: DataCall) => DataAnswer | Promise<DataAnswer | null>;
   /** Called with the first document. Return false to skip the actions and receive that first document with `dropped`. */
@@ -106,6 +110,8 @@ export interface CaptureTiming {
   calls: number;
   /** How long those calls took, each one counted on its own (ones that overlapped are both counted). */
   callMs: number;
+  /** Not milliseconds. How many times in this capture the page was taken without the longer stillness, the usual data calls of a job's `expectCalls` being all in (0: never). */
+  short: number;
 }
 
 /** A document without origin scripts. Same-origin stylesheets appear as one @import each; the host fetches their text itself. */

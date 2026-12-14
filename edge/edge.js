@@ -33,6 +33,7 @@ const cssImports = require('./lib/cssimports');
 const createRoleShapes = require('./lib/roles');
 const navfp = require('./lib/navfp');
 const { makeIsId, shapeWith, toPatterns } = require('./lib/ids');
+const callLogLib = require('./lib/calls');
 
 // —— 这个站点的几样东西：地址、登录、登录结果里怎么取出角色、空壳路径。在一个配置模块里（RBI_SITE 给它的路径）——
 // 这个文件和 lib/ 里没有站点专名，换站点只换那一个模块
@@ -108,6 +109,16 @@ const WARM_PAGES = whole('RBI_WARM_PAGES', 0); // 引擎开在本进程里时：
 const QUIET_MS = whole('RBI_QUIET_MS', 300); // 引擎开在本进程里时：静止窗口（与收 DOM 的服务那边的 RBI_QUIET_MS 同义）。缺省 300 毫秒：和以前一样
 const SHAPE_QUIET_MS = 300; // 为抠样子收的那几次的静止窗口（任务上带给引擎，见 collectRecorded）：要整页，不跟着 RBI_QUIET_MS 缩
 if (ENGINE_MODE === 'local' && process.env.RBI_QUIET_MS && QUIET_MS !== Number(process.env.RBI_QUIET_MS)) { console.error('RBI_QUIET_MS must be a whole number between 0 and 60000 (milliseconds)'); process.exit(2); }
+// 长的、短的两个静止窗口（毫秒），管的是“这个人的这一页往常有几个数据请求”这件事（lib/calls.js 记着个数）：
+//   为什么不能干脆把窗口调小：有的应用加载是两段式——先发几个请求，自己停一会儿（可以比窗口还长），再发几个，窗口短了就在半截拍下来。
+//   长的（RBI_QUIET_LONG_MS，收 DOM 的服务那边也读它）：还说不准往常几个的时候（学的时候）、和还没到往常个数的时候，等这么久。不带 = 和平常的一样，那这整件事都不开
+//   短的（RBI_QUIET_SHORT_MS，只在边缘上带）：到了往常个数之后只等这么久。不带就是平常的窗口
+const QUIET_LONG_MS = Math.max(QUIET_MS, whole('RBI_QUIET_LONG_MS', QUIET_MS));
+if (ENGINE_MODE === 'local' && process.env.RBI_QUIET_LONG_MS && QUIET_LONG_MS !== Math.max(QUIET_MS, Number(process.env.RBI_QUIET_LONG_MS))) { console.error('RBI_QUIET_LONG_MS must be a whole number between 0 and 60000 (milliseconds)'); process.exit(2); }
+const QUIET_SHORT_MS = whole('RBI_QUIET_SHORT_MS', QUIET_MS);
+if (ENGINE_MODE === 'local' && process.env.RBI_QUIET_SHORT_MS && QUIET_SHORT_MS !== Number(process.env.RBI_QUIET_SHORT_MS)) { console.error('RBI_QUIET_SHORT_MS must be a whole number between 0 and 60000 (milliseconds)'); process.exit(2); }
+const CALLS_ON = QUIET_LONG_MS > QUIET_MS; // 长窗口开着才记个数、才给任务带（见 lib/calls.js 的 plan）
+const callLog = callLogLib.createCallLog(); // 这一页往常有几个数据请求（只在内存里）
 const PREFETCH = process.env.RBI_PREFETCH === '1'; // 预取：访客的鼠标指着站内链接，先把那一页填好留着（见下面“预取”）。缺省关
 const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、这个角色还没走过的页，直接输地址来时按人收一次（见 pageAllowed）。缺省关
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
@@ -128,12 +139,12 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
 // 引擎那边拍的各段（lib/capture.js 的 timing）。收 DOM 的服务给来的数：只要这几样里的整数
-const ENGINE_PARTS = ['ctx', 'setup', 'goto', 'settle', 'shot', 'act', 'wait', 'calls', 'callMs'];
+const ENGINE_PARTS = ['ctx', 'setup', 'goto', 'settle', 'shot', 'act', 'wait', 'calls', 'callMs', 'short'];
 const timingOf = (m) => { const out = {}; if (!m || typeof m !== 'object') return out; for (const k of ENGINE_PARTS) { const v = Number(m[k]); out[k] = Number.isFinite(v) && v > 0 ? Math.round(v) : 0; } return out; };
 class Fail extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
@@ -263,7 +274,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, quietMs: QUIET_MS });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -352,7 +363,7 @@ function collect(job) {
     };
     chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage);
     timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
-    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet } }); // quiet：为抠样子的任务自己带的静止窗口
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）
   });
 }
 
@@ -381,6 +392,7 @@ async function render(job) {
     if (!job.held) recordPageCalls(job, r);
     noteLive(job, r);
     noteTiming(job, r, Date.now() - t0, waited);
+    if (job.callsKey && !job.again) callLog.note(job.callsKey, job.answered || 0); // 这个人的这一页、这一回收页问了几个数据请求，记下来（接着用留着的那一页不算：那一回没从头打开）
     learnAssets(r);
     if (process.env.RBI_DEBUG === '1') log('job done', job.page, '->', r.path, (Date.now() - t0) + 'ms');
     return r;
@@ -416,7 +428,7 @@ function noteLive(job, r) {
 function noteTiming(job, r, whole, queue) {
   const tm = timingOf(r && r.timing);
   if (r && typeof r === 'object') delete r.timing; // 记过就不要了：这一份随后要发给访客
-  if (process.env.RBI_DEBUG === '1') log('timing', job.background ? 'bg' : 'fg', shape(String(job.page).split('?')[0]).slice(0, 80), 'whole=' + whole, 'queue=' + queue, 'actions=' + (job.actions || []).length, job.again ? 'again=1' : 'again=0', 'why=' + (job.why || '-'), ENGINE_PARTS.map((k) => k + '=' + tm[k]).join(' '));
+  if (process.env.RBI_DEBUG === '1') log('timing', job.background ? 'bg' : 'fg', shape(String(job.page).split('?')[0]).slice(0, 80), 'whole=' + whole, 'queue=' + queue, 'actions=' + (job.actions || []).length, 'expect=' + (job.expectCalls || 0), job.again ? 'again=1' : 'again=0', 'why=' + (job.why || '-'), ENGINE_PARTS.map((k) => k + '=' + tm[k]).join(' '));
   if (job.background) return;
   const t = stats.timing;
   t.n++; t.queue += queue;
@@ -640,6 +652,10 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why) 
   const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   job.why = why || 'other'; // 这一次为什么是收的、不是填的（只有叫法，见 pageForBody）
   stats.captured[job.why] = (stats.captured[job.why] || 0) + 1;
+  if (session && !list.length && CALLS_ON) { // 记下“谁的哪一页”，收完了记这一回问了几个；照记着的给这一回带：说不准往常几个就带长窗口，说得准就带那个数（见 lib/calls.js）。带操作的不算：操作之后问几个另说
+    job.callsKey = roleOf(session) + '|' + shape(full.split('?')[0]);
+    Object.assign(job, callLogLib.plan(callLog, job.callsKey, { long: QUIET_LONG_MS, short: QUIET_SHORT_MS, base: QUIET_MS }));
+  }
   const mine = session ? keptPage(session) : null; // 他留着的那一页
   if (session) {
     job.keep = true;
@@ -920,6 +936,7 @@ function cleanActions(list) {
 async function answerData(jobId, call) {
   const job = jobs.get(String(jobId || ''));
   if (!job) return null;
+  job.answered = (job.answered || 0) + 1; // 这一次收页页面问了几个数据请求（转了的、没转的都算）
   let u;
   try { u = new URL(String(call && call.url)); } catch (e) { return { deny: true, status: 403 }; }
   const method = String(call.method || 'GET').toUpperCase();

@@ -35,7 +35,7 @@ function fake(gates, shut, reuse, shot) {
 const hear = (ch) => { const got = []; ch.onmessage = (m) => got.push(m.type + (m.id === undefined ? '' : ':' + m.id)); return got; };
 
 test('how long each part of the capture took goes with the picture (numbers only, as it is): the edge adds it up to see where a click’s time goes', async () => {
-  const TIMING = { ctx: 12, setup: 30, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0 };
+  const TIMING = { ctx: 12, setup: 30, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, short: 1 };
   const engine = fake(undefined, undefined, undefined, Object.assign({}, SHOT, { timing: TIMING }));
   const ch = new CaptureChannel(engine, async () => null);
   const got = [];
@@ -57,6 +57,19 @@ test('the quiet window the edge names for this capture (collector.quiet in the h
     opened.push(engine.pages[0].job.quiet);
   }
   assert.deepEqual(opened, [300, undefined]);
+});
+
+test('how many data calls this page usually makes (collector.expectCalls in the hello) reaches the job the engine opens; nothing named, nothing passed on', async () => {
+  const opened = [];
+  for (const expectCalls of [7, undefined]) {
+    const engine = fake();
+    const ch = new CaptureChannel(engine, async () => null);
+    hear(ch);
+    ch.message(Object.assign({}, HELLO, { collector: Object.assign({}, HELLO.collector, expectCalls === undefined ? {} : { expectCalls }) }));
+    await tick(); await tick();
+    opened.push(engine.pages[0].job.expectCalls);
+  }
+  assert.deepEqual(opened, [7, undefined]);
 });
 
 test('release while the engine is still opening the page: nothing is answered, and the page that comes out is closed all the same', async () => {

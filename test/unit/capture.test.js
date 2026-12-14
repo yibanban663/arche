@@ -128,3 +128,65 @@ test('after an action the page is given the quiet window to settle — the engin
   assert.equal(long.doc.html, 'second', 'and it is the later snapshot that is given');
   assert.ok(long.took >= 40 + 500, 'what the job asked for on top is still waited: took ' + long.took + 'ms');
 });
+
+// ---------- 长的那个静止窗口：这一页往常有几个数据请求，没到齐就等长的 ----------
+// 有的应用加载是两段式：先发几个请求，自己停一会儿（可以比窗口还长），再发几个。窗口不能比这段停顿短；
+//   而“往常那几个都回来了”之后还等那么久是白等。宿主在任务上带 expectCalls（往常几个），引擎这边 quietLongMs 是长的那个窗口。
+//   引擎没给长的、任务没带数、已经到了这个数：都是这一次平常的窗口（任务的 quiet，没有就是 quietMs），和以前一模一样
+const jobLong = (opts, extra) => new CaptureSession(normalizeEngineOptions(Object.assign({ originUrl: 'http://127.0.0.1:1/', quietMs: 400, maxWaitMs: 4000, logger: quiet }, opts)), null, Object.assign({ path: '/projects', data() {} }, extra), quiet.log);
+
+test('a job that says how many data calls this page usually makes is given the long window while fewer have come back; once that many are in, the capture’s own window', async () => {
+  const run = async (opts, extra, calls) => {
+    const sess = jobLong(opts, extra);
+    sess.page = { evaluate: async () => SIG };
+    sess.times.calls = calls; // 到这一会儿页面问过几个（都回来了）
+    const t0 = Date.now();
+    const how = await sess.settle();
+    return { how, took: Date.now() - t0, short: sess.times.short };
+  };
+  const few = await run({ quietLongMs: 700 }, { expectCalls: 7 }, 6);
+  assert.equal(few.how, 'quiet');
+  assert.ok(few.took >= 700 && few.took < 1000, 'one short of the usual number: the long window (700ms): took ' + few.took + 'ms');
+  assert.equal(few.short, 0, 'not counted: that one was the long wait');
+  const all = await run({ quietLongMs: 700 }, { expectCalls: 7 }, 7);
+  assert.ok(all.took >= 400 && all.took < 680, 'the usual number is in: the capture’s own window (400ms): took ' + all.took + 'ms');
+  assert.equal(all.short, 1, 'counted: one time the long window was not waited');
+  const more = await run({ quietLongMs: 700 }, { expectCalls: 7 }, 9);
+  assert.ok(more.took >= 400 && more.took < 680 && more.short === 1, 'more calls than usual: the capture’s own window all the same (took ' + more.took + 'ms)');
+  const own = await run({ quietLongMs: 700 }, { expectCalls: 7, quiet: 40 }, 7);
+  assert.ok(own.took >= 40 && own.took < 380, 'the job names a shorter window of its own: that one, once the usual number is in: took ' + own.took + 'ms');
+  assert.equal(own.short, 1);
+  const ownFew = await run({ quietLongMs: 700 }, { expectCalls: 7, quiet: 40 }, 3);
+  assert.ok(ownFew.took >= 700 && ownFew.short === 0, 'one short of it: the long window, whatever window the job names: took ' + ownFew.took + 'ms');
+  const none = await run({ quietLongMs: 700 }, {}, 3);
+  assert.ok(none.took >= 400 && none.took < 680, 'no number on the job: the capture’s own window, as always, long or not (took ' + none.took + 'ms)');
+  const off = await run({}, { expectCalls: 7 }, 3);
+  assert.ok(off.took >= 400 && off.took < 680, 'the engine was not given a long window: nothing long ever, whatever the job says (took ' + off.took + 'ms)');
+  const junk = await run({ quietLongMs: 700 }, { expectCalls: 0 }, 0);
+  assert.ok(junk.took >= 400 && junk.took < 680, 'a number that is not a count (0) is left alone: the capture’s own window (took ' + junk.took + 'ms)');
+});
+
+test('the long window is dropped from the moment the usual number of calls has come back — not before, with the page still all along', async () => {
+  const sess = jobLong({ quietLongMs: 700 }, { expectCalls: 5 });
+  sess.page = { evaluate: async () => SIG };
+  setTimeout(() => { sess.times.calls = 5; sess.bridgeLastAt = Date.now(); }, 120); // 第 5 个数据请求过 120 毫秒才回来
+  const t0 = Date.now();
+  assert.equal(await sess.settle(), 'quiet');
+  const took = Date.now() - t0;
+  assert.ok(took >= 120 + 400 && took < 120 + 680, 'from then on the capture’s own window (400ms): took ' + took + 'ms');
+  assert.equal(sess.times.short, 1);
+});
+
+test('what a job asks for on top (settle) is still waited on top of the long window, and is not counted as “the long window was not waited”', async () => {
+  const sess = jobLong({ quietLongMs: 700 }, { expectCalls: 7, settle: 500, actions: [] });
+  sess.page = { evaluate: async () => SIG };
+  sess.goto = async () => '/projects';
+  sess.firstSnapshot = async () => ({ html: 'first' });
+  sess.snapshot = async () => ({ html: 'second' });
+  const t0 = Date.now();
+  const doc = await sess.run();
+  const took = Date.now() - t0;
+  assert.equal(doc.html, 'second');
+  assert.ok(took >= 700 + 700, 'both waits were the long window (no call ever came): took ' + took + 'ms');
+  assert.equal(sess.times.short, 0);
+});
