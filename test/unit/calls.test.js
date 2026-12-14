@@ -60,6 +60,30 @@ test('a number that is not a count is not noted, and there is a limit to how man
   assert.equal(log.expect('c|/p'), null, 'noted once: nothing said yet');
 });
 
+// 上一回收页问了几个（last）：不问“往常认不认得出”，刚记一回也看得见（预取时拿它看这一页是不是要问上百次接口的，见 edge.js 的 warmPage）
+test('last: the count of the most recent round, usual or not; nothing for a page no count was noted for; read back from disk at the next start', (t) => {
+  const log = createCallLog({ need: 3 });
+  assert.equal(log.last('a|/map'), null, 'nothing noted');
+  log.note('a|/map', 143);
+  assert.equal(log.expect('a|/map'), null, 'one round does not make a usual number');
+  assert.equal(log.last('a|/map'), 143, 'but the last round is there to be seen');
+  log.note('a|/map', 150);
+  assert.equal(log.last('a|/map'), 150, 'the most recent one');
+  log.note('b|/p', NaN);
+  assert.equal(log.last('b|/p'), null, 'a number that is not a count is not a round');
+  log.clear();
+  assert.equal(log.last('a|/map'), null, 'cleared');
+  const d = dir(), file = path.join(d, 'calls.json');
+  t.after(() => gone(d));
+  const kept = createCallLog({ need: 3, file });
+  kept.setShell('shell-1');
+  kept.note('a|/map', 143);
+  kept.flush();
+  const again = createCallLog({ need: 3, file });
+  again.setShell('shell-1');
+  assert.equal(again.last('a|/map'), 143, 'read back from disk at the next start');
+});
+
 // 这一回怎么等
 const O = { long: 600, short: 150, base: 300 };
 

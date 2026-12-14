@@ -61,6 +61,7 @@ function createCallLog(opts) {
     },
     size: () => log.size,
     known: () => { let n = 0; for (const k of log.keys()) if (expect(k) !== null) n++; return n; }, // 已经说得准平常几个的有几页
+    last: (key) => { const h = log.get(String(key || '')); return h && h.length ? h[h.length - 1] : null; }, // 上一回收页问了几个数据请求（这一页没记过：null）
     state: () => ({ keys: log.size, known: api.known(), loaded, file: !!file }), // keys：记着几页；loaded：这一回启动时从盘上读进来几页
     // 源站外壳的指纹（见 edge.js 的 shellFingerprint）。只在记到盘上时有用：头一回调用把盘上那份读进来（指纹一样才要；读盘之前就已经记下的几回接在后面，不丢），
     // 以后指纹变了（源站换了版本）就全清。没给 file：什么都不做
