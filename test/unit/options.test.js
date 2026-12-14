@@ -21,6 +21,7 @@ test('engine options have one required field and safe defaults', () => {
   assert.equal(c.keepAliveMax, 8);
   assert.equal(c.warmPages, 0); // no blank page is got ready unless the host asks for it
   assert.equal(c.warmPageMaxAgeMs, 60000);
+  assert.equal(c.warmPrepare, false); // a page that is got ready is left empty unless the host asks for the set-up to be installed on it
   assert.equal(c.chromiumSandbox, true);
   assert.deepEqual(c.viewport, { width: 1400, height: 900 });
   assert.equal(c.page.noPaint, 'opacity');
@@ -46,7 +47,7 @@ test('invalid options fail before anything is created', () => {
     { ...o, maxConcurrent: 0 }, { ...o, maxConcurrent: 1.5 }, { ...o, maxConcurrent: 257 }, { ...o, quietMs: -1 }, { ...o, quietLongMs: -1 }, { ...o, quietLongMs: 1.5 }, { ...o, quietLongMs: 60001 }, { ...o, maxWaitMs: 50 },
     { ...o, bridgeTimeoutMs: 100 }, { ...o, stepTimeoutMs: 500 }, { ...o, snapshotTimeoutMs: 10 }, { ...o, bodyMaxChars: 10 },
     { ...o, keepAliveMs: -1 }, { ...o, keepAliveMs: 1.5 }, { ...o, keepAliveMs: 3600001 }, { ...o, keepAliveMax: -1 }, { ...o, keepAliveMax: 257 }, { ...o, keepAliveMax: 2.5 },
-    { ...o, warmPages: -1 }, { ...o, warmPages: 9 }, { ...o, warmPages: 1.5 }, { ...o, warmPages: '2' }, { ...o, warmPageMaxAgeMs: 99 }, { ...o, warmPageMaxAgeMs: 3600001 },
+    { ...o, warmPages: -1 }, { ...o, warmPages: 9 }, { ...o, warmPages: 1.5 }, { ...o, warmPages: '2' }, { ...o, warmPageMaxAgeMs: 99 }, { ...o, warmPageMaxAgeMs: 3600001 }, { ...o, warmPrepare: 'yes' }, { ...o, warmPrepare: 1 },
     { ...o, chromiumSandbox: 'no' }, { ...o, requestOrigins: 'https://a.example' }, { ...o, requestOrigins: [42] }, { ...o, requestOrigins: ['ftp://a.example'] }, { ...o, requestOrigins: ['https://u:p@a.example'] },
     { ...o, viewport: 1400 }, { ...o, viewport: [] }, { ...o, viewport: { width: 100 } }, { ...o, viewport: { width: 3000, height: 900 } },
     { ...o, launchOptions: [] }, { ...o, logger: 5 }]) {

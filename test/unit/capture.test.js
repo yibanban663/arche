@@ -190,3 +190,66 @@ test('what a job asks for on top (settle) is still waited on top of the long win
   assert.ok(took >= 700 + 700, 'both waits were the long window (no call ever came): took ' + took + 'ms');
   assert.equal(sess.times.short, 0);
 });
+
+// ---------- 开场里和这一次任务无关的几样：备好的空白页上可以先装 ----------
+// 备好的空白页（prepare）先把这几样装好：页面脚本跑之前要装的三段、自己的 CDP 会话、网络事件、请求拦截、上行绑定、不走服务工作线程。
+//   收页时（setup）只装这一次任务自己的：替身凭证、视口、区域、时区。装的还是那几样，一样不少，只是挪到没人等的时候装；没装过的页照旧全装
+// 这里不开浏览器：页面是替身，装的每一步记一笔
+const recordingPage = () => {
+  const calls = [];
+  const cdp = { send: async (m) => { calls.push('cdp:' + m); }, on: (ev) => { calls.push('cdpOn:' + ev); } };
+  const what = (fn) => (typeof fn === 'string' ? 'helpers' : /__xyEarlyShadow/.test(String(fn)) ? 'early' : 'open');
+  return {
+    calls, cdp,
+    isClosed: () => false,
+    setDefaultTimeout: (ms) => { calls.push('timeout:' + ms); },
+    on: (ev) => { calls.push('on:' + ev); },
+    evaluateOnNewDocument: async (fn, ...args) => { calls.push(args.length ? 'newDoc:seeding' : 'newDoc:' + what(fn)); },
+    evaluate: async () => { calls.push('eval'); return { ua: 'UA', meta: null }; },
+    createCDPSession: async () => cdp,
+    setRequestInterception: async (v) => { calls.push('intercept:' + v); },
+    exposeFunction: async (name) => { calls.push('bind:' + name); },
+  };
+};
+const cfg = (extra) => { const c = normalizeEngineOptions(Object.assign({ originUrl: 'http://127.0.0.1:1/', logger: quiet }, extra)); c.helpers = 'var helpers'; return c; }; // 辅助脚本的正文是引擎建引擎时按配置写好放上去的（lib/engine.js）：这里给一段假的
+const PREPARED = ['timeout:20000', 'newDoc:early', 'newDoc:helpers', 'newDoc:open', 'eval', 'cdp:Network.enable', 'intercept:true', 'bind:__xyCanvasOps', 'cdp:Network.setBypassServiceWorker'];
+const OWN = ['on:dialog', 'ctxOn:targetcreated', 'cdpOn:Network.webSocketCreated', 'on:request', 'newDoc:seeding', 'cdp:Emulation.setDeviceMetricsOverride', 'cdp:Emulation.setLocaleOverride', 'cdp:Emulation.setTimezoneOverride', 'eval', 'cdp:Emulation.setUserAgentOverride'];
+
+test('prepare installs on a blank page, once, the part of the set-up that does not depend on the capture — and gives back the page’s CDP session to keep with it', async () => {
+  const page = recordingPage();
+  const c = cfg();
+  const cdp = await CaptureSession.prepare(page, c, quiet.log);
+  assert.equal(cdp, page.cdp, 'the session made on that page');
+  assert.deepEqual(page.calls, PREPARED, 'in the order the set-up always had');
+});
+
+test('a capture that takes a prepared page installs only what is its own — the stand-in credentials, the viewport, the locale and time zone — and none of the prepared part again; an unprepared page gets all of it, as before', async () => {
+  const c = cfg({ viewport: { width: 1200, height: 800 } });
+  const run = async (prepared) => {
+    const page = recordingPage();
+    const context = { on: (ev) => { page.calls.push('ctxOn:' + ev); }, newPage: async () => page };
+    const cdp = prepared ? await CaptureSession.prepare(page, c, quiet.log) : null;
+    const sess = new CaptureSession(c, null, { path: '/projects', data() {}, storage: { tok: 'FAKE' }, lang: 'zh-CN', tz: 'Asia/Shanghai' }, quiet.log);
+    sess.browser = { createBrowserContext: async () => context };
+    page.calls.length = 0; // 只看 setup 这一段装了什么
+    await sess.setup(prepared ? { context, page, prepared: true, cdp } : null);
+    return page.calls.slice(1); // 头一笔都是 setDefaultTimeout，不比它
+  };
+  const onPrepared = await run(true), fresh = await run(false);
+  assert.deepEqual(onPrepared, OWN, 'the capture’s own steps only, on the session that was made when the page was got ready');
+  const FRESH = ['on:dialog', 'ctxOn:targetcreated', ...PREPARED.slice(1), 'cdpOn:Network.webSocketCreated', ...OWN.slice(3)];
+  assert.deepEqual(fresh, FRESH, 'an unprepared page: everything, as before (the order the set-up always had, give or take the listener for live connections, which is now attached after Network.enable)');
+  const sorted = (list) => list.slice().sort();
+  assert.deepEqual(sorted(onPrepared.concat(PREPARED.slice(1))), sorted(fresh), 'prepared + own is exactly what a capture installs on a page of its own: nothing missing, nothing twice');
+});
+
+test('a blank page said to be prepared but without its CDP session is not taken as prepared: the capture installs everything itself', async () => {
+  const c = cfg();
+  const page = recordingPage();
+  const context = { on: () => {}, newPage: async () => page };
+  const sess = new CaptureSession(c, null, { path: '/projects', data() {} }, quiet.log);
+  sess.browser = { createBrowserContext: async () => context };
+  page.calls.length = 0;
+  await sess.setup({ context, page, prepared: true });
+  assert.ok(page.calls.includes('intercept:true') && page.calls.includes('bind:__xyCanvasOps') && page.calls.includes('cdp:Network.enable'), 'installed after all');
+});

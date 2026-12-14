@@ -14,6 +14,8 @@
 //   RBI_KEEP_PAGE_MAX    同时最多留几页（缺省 8）。到了先关留得最久的；新来的收页不够用时也先关它们，所以留着的页不挡新来的
 //   RBI_WARM_PAGES       没事的时候先备几张空白页（缺省 0：不备）。现开一个上下文、现开一页是一次收页开场里最大的一段；备好的页谁也没用过
 //                        （停在 about:blank，替身凭证、视口还是每次收页按那一次的任务装），下一次收页直接拿。它不是留着的页，也不占同时在收的名额
+//   RBI_WARM_PREPARE     1：备空白页的时候把开场里和这一次任务无关的几样也先装好（页面脚本跑之前要装的几段、网络事件、请求拦截、上行绑定），
+//                        收页时只剩下这一次任务自己的几样。缺省不带：备的只是空白的上下文和页，那几样照旧每次收页时装。RBI_WARM_PAGES 没开时它不起作用
 //   RBI_QUIET_MS        静止窗口（毫秒，缺省 300）：访客等着的收页，页面静止多久算静止。调小它访客少等，可窗口越短越可能拍到没画完的页——量着调。
 //                        只管访客等着的收页（为抠样子收的那几次不归它管：那种任务自己带 300，要整页）
 //   RBI_QUIET_LONG_MS    长的那个静止窗口（毫秒，缺省不带 = 和 RBI_QUIET_MS 一样，就没有长的这回事）。有的应用加载是两段式：先发几个数据请求，
@@ -34,7 +36,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, quietMs: o.quietMs, quietLongMs: o.quietLongMs });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -117,7 +119,7 @@ function settingsFromEnv(env) {
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), quietMs, quietLongMs,
+    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs,
   };
 }
 

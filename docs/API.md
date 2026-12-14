@@ -41,6 +41,7 @@ await engine.close();
 | `keepAliveMs` | `0` | 收完的一页最多留多久（毫秒），留给同一个 `key` 的下一次收页（见“留着的页”）。`0`：不留，收完就关 |
 | `keepAliveMax` | `8` | 同时最多留几页。到了先关留得最久的那一页 |
 | `warmPages` | `0` | 没事的时候先备几张**空白页**（新的浏览器上下文、里面一个新的页，停在 `about:blank`，谁也没用过），下一次收页直接拿一张，省掉现开的那一下（见“备好的空白页”）。`0`：不备 |
+| `warmPrepare` | `false` | 备空白页的时候把开场里和这一次任务无关的几样也先装好（页面脚本跑之前要装的几段、CDP 会话、网络事件、请求拦截、上行绑定、不走服务工作线程），收页时只剩下这一次任务自己的几样。装的还是那几样，一个不少（见“备好的空白页”）。`warmPages` 为 `0` 时不起作用 |
 | `warmPageMaxAgeMs` | `60000` | 备好的空白页放多久就不用了：关掉，再备一张 |
 | `chromiumSandbox` | `true` | 保留 Chromium 的沙箱。宿主要以非 root 运行并提供用户命名空间（容器见 `docker/seccomp-chromium.json`）。`false` 只用在拿不到的环境：渲染进程被攻破就拿到宿主进程的权限 |
 | `viewport` | `1400 x 900` | 引擎页面的视口 |
@@ -96,7 +97,7 @@ await engine.close();
 - `unchangedSinceShot()`：最近一张拍了之后页面动过没有（元素的次序没变、中间没有做过操作、没有数据请求在途或者刚回来）。核对的那一次（`precheck`）靠它决定要不要再拍一张。
 - `close()`：幂等。
 
-`engine.capture(job)` 是 `open` + `run` + `close`，从来不留页。`engine.stats()` 只有计数：`opened`、`done`、`failed`、`refused`、`active`、`peak`、`ms`、`launches`、`reused`（接着用了留着的那一页的次数）、`keptClosed`、`kept`（此刻留着的页数，算在 `active` 里）、`warmTaken`（拿了备好的空白页的次数）、`warmStale`（备好的页放着没用上、关掉的次数）、`warm`（此刻备着几张空白页，不算在 `active` 里）、`browser`。`engine.close()` 幂等：在收的几页（留着的也算）一起收掉，备着的空白页也关掉，浏览器关掉；关了以后再 `open` 是 `CLOSED`。
+`engine.capture(job)` 是 `open` + `run` + `close`，从来不留页。`engine.stats()` 只有计数：`opened`、`done`、`failed`、`refused`、`active`、`peak`、`ms`、`launches`、`reused`（接着用了留着的那一页的次数）、`keptClosed`、`kept`（此刻留着的页数，算在 `active` 里）、`warmTaken`（拿了备好的空白页的次数）、`warmStale`（备好的页放着没用上、关掉的次数）、`warmPrepared`（备的时候连开场里和任务无关的几样一起装好的张数）、`warm`（此刻备着几张空白页，不算在 `active` 里）、`browser`。`engine.close()` 幂等：在收的几页（留着的也算）一起收掉，备着的空白页也关掉，浏览器关掉；关了以后再 `open` 是 `CLOSED`。
 
 ## 备好的空白页
 
@@ -109,6 +110,7 @@ await engine.close();
 - 放得太久（`warmPageMaxAgeMs`）、页已经不在了、浏览器换过了：关掉，不用；下一次收页照旧自己开。
 - `engine.close()` 时一起关掉。浏览器断了，备着的页跟着没了。
 - 缺省 `0`：不备，每一次收页都自己开，和以前一样。
+- 再开 `warmPrepare`（缺省关）：备的时候把开场里**和这一次任务无关的几样**也先装好——页面脚本跑之前要装的几段、这一页的 CDP 会话、网络事件、请求拦截、上行绑定、不走服务工作线程。收页拿到它时只剩下这一次任务自己的几样（替身凭证、视口、区域、时区）。装的还是那几样，一个不少，只是挪到没人等的时候装。装不上（出错）的那张页照旧备着、什么都不带，收页时自己装。`warmPages` 为 `0` 时它不起作用。计数里多一项 `warmPrepared`（这样装过的几张）。
 
 ## 留着的页
 

@@ -162,6 +162,29 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.equal(engine.stats().warmStale, 0);
   });
 
+  await t.test('with warmPrepare on: the page that is got ready has the part of the set-up that does not depend on the capture installed on it already — the capture that takes it is as whole as one that installed everything itself', async (t) => {
+    const engine = createEngine(opts(origin.url + '/', { warmPages: 1, warmPrepare: true }));
+    t.after(() => engine.close());
+    const token = await login(origin.url, 'admin2'), calls = [];
+    const data = forwarder(origin.url, token, calls);
+    const ready = async () => { for (let i = 0; i < 200 && engine.stats().warm !== 1; i++) await new Promise((r) => setTimeout(r, 50)); return engine.stats().warm; };
+    const rows = (doc) => (doc.html.match(/<tr/g) || []).length;
+    const a = await engine.capture({ path: '/projects', storage: storage('admin2'), data });
+    assert.equal(await ready(), 1, 'one is got ready after the first capture');
+    assert.equal(engine.stats().warmPrepared, 1, 'with that part of the set-up installed on it');
+    for (let i = 0; i < 2; i++) { // 连着两回：每一回拿的都是备好的、装过的那一张
+      const seen = calls.length;
+      const b = await engine.capture({ path: '/projects', storage: storage('admin2'), data });
+      assert.equal(engine.stats().warmTaken, i + 1, 'took the page that was got ready');
+      assert.match(b.html, /data-seen="none"/, 'nothing left from an earlier capture');
+      assert.ok(b.html.includes('Bravo') && rows(b) === rows(a) && rows(a) > 0, 'his rows, as many as the capture that made a page of its own');
+      assert.ok(calls.length > seen && calls.slice(seen).every((c) => c.auth === 'Bearer ' + FAKE), 'the data calls went to the host, with the stand-in token of this capture');
+      assert.ok(!/<script[\s>]/i.test(b.html), 'no script tag in what was taken');
+      assert.equal(await ready(), 1, 'another one is got ready for the capture after that');
+    }
+    assert.equal(engine.stats().warmStale, 0);
+  });
+
   await t.test('the page script the engine injects leaves the page’s own functions alone: nothing of the mirror’s reporting, and what the capture needs is there', async (t) => {
     const engine = createEngine(opts(origin.url + '/'));
     t.after(() => engine.close());

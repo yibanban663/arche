@@ -74,7 +74,7 @@ test('invalid package options fail before creating resources', async () => {
   const engine = createEngine({ originUrl: 'http://localhost/', logger: quiet });
   assert.strictEqual(engine.close(), engine.close());
   await engine.close();
-  assert.deepEqual(engine.stats(), { opened: 0, done: 0, failed: 0, refused: 0, active: 0, peak: 0, ms: 0, launches: 0, reused: 0, keptClosed: 0, warmTaken: 0, warmStale: 0, browser: false, kept: 0, warm: 0 });
+  assert.deepEqual(engine.stats(), { opened: 0, done: 0, failed: 0, refused: 0, active: 0, peak: 0, ms: 0, launches: 0, reused: 0, keptClosed: 0, warmTaken: 0, warmStale: 0, warmPrepared: 0, browser: false, kept: 0, warm: 0 });
 });
 
 test('a job that is not well formed is refused before any browser starts', async (t) => {
@@ -371,4 +371,63 @@ test('when the browser is gone the ready pages are dropped with it: the next cap
   const b = await engine.open(JOB);
   assert.deepEqual([launches.length, b.context === browser.contexts[1], engine.stats().warmTaken], [2, false, 0]);
   assert.ok(browsers.indexOf(b.context.browser()) === 1, 'a page of the new browser');
+});
+
+// ---------- 备好的空白页上先装开场里和任务无关的几样（warmPrepare，缺省关）----------
+// 宿主开了 warmPrepare：备的时候调 CaptureSession.prepare 把那几样装在备好的页上，这张页带着装好的记号（prepared）和它的 CDP 会话；收页拿到它时就知道不用再装。
+//   缺省关：备的只是空白的上下文和页，什么都没装。装不上（出错）：这张页照旧备着、什么都不带，收页时自己装。
+//   这里 prepare 也换成替身（真的那一个装了什么在 test/unit/capture.test.js 里核）：记下它在哪张页上被调过，回一个假的 CDP 会话
+async function fakePrepare(t, fail) {
+  const original = CaptureSession.prepare, seen = [];
+  const fakeCdp = { send: async () => {} };
+  CaptureSession.prepare = async (page) => { seen.push(page); if (fail) throw new Error('no session on that page'); return fakeCdp; };
+  t.after(() => { CaptureSession.prepare = original; });
+  return { seen, fakeCdp };
+}
+// 记下每一次收页开场拿到的备好的那张页（fakeLaunch 的替身开场之上再包一层；还原由 fakeLaunch 自己的 after 做）
+function watchBlanks() {
+  const fakeSetup = CaptureSession.prototype.setup, got = [];
+  CaptureSession.prototype.setup = async function (blank) { got.push(blank); return fakeSetup.call(this, blank); };
+  return got;
+}
+
+test('with warmPrepare on: the page that is got ready comes with the part of the set-up that does not depend on the capture already installed, and the capture that takes it is told so', { timeout: 10000 }, async (t) => {
+  const { browser } = await fakeLaunch(t);
+  const { seen, fakeCdp } = await fakePrepare(t);
+  const got = watchBlanks();
+  const engine = withKeep({ warmPages: 1, warmPrepare: true });
+  t.after(() => engine.close());
+  await (await engine.open(JOB)).close();
+  assert.deepEqual([seen.length, engine.stats().warmPrepared], [0, 0], 'the first capture makes a page of its own: nothing is got ready yet');
+  await until(() => engine.stats().warm === 1);
+  const ready = browser.contexts[1];
+  assert.deepEqual([seen, engine.stats().warmPrepared], [[ready.pages[0]], 1], 'on the page that was got ready, once');
+  await engine.open({ path: '/two', data });
+  assert.deepEqual([got.length, got[0], got[1].context, got[1].page, got[1].prepared, got[1].cdp, engine.stats().warmTaken], [2, null, ready, ready.pages[0], true, fakeCdp, 1], 'the capture that took it was told what is on it; the first one, which made its own page, was told nothing');
+});
+
+test('warmPrepare off (the default): the page that is got ready has nothing installed on it — every capture installs everything itself, as before', { timeout: 10000 }, async (t) => {
+  const { browser } = await fakeLaunch(t);
+  const { seen } = await fakePrepare(t);
+  const got = watchBlanks();
+  const engine = withKeep({ warmPages: 1 });
+  t.after(() => engine.close());
+  await (await engine.open(JOB)).close();
+  await until(() => engine.stats().warm === 1);
+  const ready = browser.contexts[1];
+  await engine.open({ path: '/two', data });
+  assert.deepEqual([seen.length, engine.stats().warmPrepared, got[1].context, got[1].page, got[1].prepared, got[1].cdp], [0, 0, ready, ready.pages[0], undefined, undefined]);
+});
+
+test('when installing on the page that is being got ready fails, that page is still got ready — without it: the capture installs everything itself, as before', { timeout: 10000 }, async (t) => {
+  await fakeLaunch(t);
+  const { seen } = await fakePrepare(t, true);
+  const got = watchBlanks();
+  const engine = withKeep({ warmPages: 1, warmPrepare: true });
+  t.after(() => engine.close());
+  await (await engine.open(JOB)).close();
+  await until(() => engine.stats().warm === 1);
+  assert.equal(seen.length, 1, 'it was tried, once');
+  await engine.open({ path: '/two', data });
+  assert.deepEqual([engine.stats().warmPrepared, engine.stats().warmTaken, got[1].prepared, got[1].cdp], [0, 1, undefined, undefined], 'the page was got ready all the same and taken; nothing claimed to be on it');
 });
