@@ -106,6 +106,7 @@ const PAGE_CACHE_MAX = int('RBI_PAGE_CACHE_MAX', 200);
 const whole = (name, fallback) => { const v = Number(process.env[name]); return Number.isInteger(v) && v >= 0 ? v : fallback; };
 const KEEP_MS = whole('RBI_KEEP_PAGE_MS', 20000), KEEP_MAX = whole('RBI_KEEP_PAGE_MAX', 8);
 const WARM_PAGES = whole('RBI_WARM_PAGES', 0); // 引擎开在本进程里时：没事先备几张空白页（与收 DOM 的服务那边的 RBI_WARM_PAGES 同义）。缺省 0：不备
+const WARM_PREPARE = process.env.RBI_WARM_PREPARE === '1'; // 引擎开在本进程里时：备空白页的时候连开场里和任务无关的几样一起装好（与收 DOM 的服务那边的 RBI_WARM_PREPARE 同义）。缺省关
 const QUIET_MS = whole('RBI_QUIET_MS', 300); // 引擎开在本进程里时：静止窗口（与收 DOM 的服务那边的 RBI_QUIET_MS 同义）。缺省 300 毫秒：和以前一样
 const SHAPE_QUIET_MS = 300; // 为抠样子收的那几次的静止窗口（任务上带给引擎，见 collectRecorded）：要整页，不跟着 RBI_QUIET_MS 缩
 if (ENGINE_MODE === 'local' && process.env.RBI_QUIET_MS && QUIET_MS !== Number(process.env.RBI_QUIET_MS)) { console.error('RBI_QUIET_MS must be a whole number between 0 and 60000 (milliseconds)'); process.exit(2); }
@@ -274,7 +275,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：

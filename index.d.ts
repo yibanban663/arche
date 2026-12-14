@@ -29,6 +29,8 @@ export interface EngineOptions {
   warmPages?: number;
   /** How long a ready blank page may sit unused, in milliseconds. Past it the page is closed and another one is got ready. Default 60000. */
   warmPageMaxAgeMs?: number;
+  /** While a blank page is got ready, install on it the part of the set-up that does not depend on the capture (the scripts that run before the page's own, the CDP session, network events, request interception, the upstream binding). The capture that takes it then only sets up what is its own (the stand-in credentials, the viewport, the locale and time zone). The same steps, none left out, only moved to a moment when nobody is waiting. Default false. Does nothing while `warmPages` is 0. */
+  warmPrepare?: boolean;
   /** Keep Chromium's sandbox (default true). Disable only where user namespaces are unavailable; a compromised renderer then runs with the host's privileges. */
   chromiumSandbox?: boolean;
   /** Default 1400 x 900. */
