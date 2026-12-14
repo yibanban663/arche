@@ -98,6 +98,7 @@ const PAGE_CACHE_MAX = int('RBI_PAGE_CACHE_MAX', 200);
 // 引擎开在本进程里时（RBI_ENGINE=local）：一个人收完的那一页冻着最多留多久、同时最多留几页（与收 DOM 的服务那边的 RBI_KEEP_PAGE_MS / RBI_KEEP_PAGE_MAX 同义）
 const whole = (name, fallback) => { const v = Number(process.env[name]); return Number.isInteger(v) && v >= 0 ? v : fallback; };
 const KEEP_MS = whole('RBI_KEEP_PAGE_MS', 20000), KEEP_MAX = whole('RBI_KEEP_PAGE_MAX', 8);
+const WARM_PAGES = whole('RBI_WARM_PAGES', 0); // 引擎开在本进程里时：没事先备几张空白页（与收 DOM 的服务那边的 RBI_WARM_PAGES 同义）。缺省 0：不备
 const PREFETCH = process.env.RBI_PREFETCH === '1'; // 预取：访客的鼠标指着站内链接，先把那一页填好留着（见下面“预取”）。缺省关
 const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、这个角色还没走过的页，直接输地址来时按人收一次（见 pageAllowed）。缺省关
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
@@ -261,7 +262,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：

@@ -16,32 +16,36 @@ const JOB = { path: '/one', data: () => null };
 const data = () => null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const withKeep = (extra) => createEngine(Object.assign({ originUrl: 'https://example.test/', logger: quiet }, extra));
-const at = (sess, path) => { sess.where = 'https://example.test' + path; return sess; }; // 替身页面停在哪儿
+const at = (sess, path) => { sess.where = 'https://example.test' + path; if (sess.page) sess.page.where = sess.where; return sess; }; // 替身页面停在哪儿
+const until = async (fn, ms) => { const t0 = Date.now(); while (!(await fn())) { if (Date.now() - t0 > (ms || 5000)) throw new Error('not in time'); await sleep(10); } };
 
 function fakeBrowser() {
-  return {
+  const self = {
     connected: true, contexts: [], closed: 0,
-    async createBrowserContext() { const ctx = { closed: 0, lifecycle: [], async close() { this.closed++; } }; this.contexts.push(ctx); return ctx; }, // lifecycle：冻住、解冻各记一笔
+    async createBrowserContext() { const ctx = { closed: 0, lifecycle: [], pages: [], browser: () => self, async newPage() { const p = { isClosed: () => ctx.closed > 0, url: () => p.where || 'about:blank' }; ctx.pages.push(p); return p; }, async close() { this.closed++; } }; this.contexts.push(ctx); return ctx; }, // lifecycle：冻住、解冻各记一笔
     async close() { this.closed++; this.connected = false; this.emit && this.emit('disconnected'); },
     on(event, fn) { this.emit = fn; },
   };
+  return self;
 }
 
 // 把“启动浏览器”“开页”换成假的：只留引擎这一层的调度。页面也是替身：关没关看它的上下文，停在哪儿看 sess.where
+//   browsers：每启动一次浏览器给一个新的替身（第一个也记在 browser 上）。宿主给了预备的空白页（blank）时开场就用它
 async function fakeLaunch(t) {
-  const browser = fakeBrowser(), launches = [];
+  const browsers = [fakeBrowser()], launches = [];
   const originalLaunch = puppeteer.launch, originalSetup = CaptureSession.prototype.setup, originalRun = CaptureSession.prototype.run;
-  puppeteer.launch = async (options) => { launches.push(options); return browser; };
-  CaptureSession.prototype.setup = async function () {
-    this.context = await this.browser.createBrowserContext();
+  puppeteer.launch = async (options) => { launches.push(options); if (launches.length > 1) { const b = fakeBrowser(); browsers.push(b); return b; } return browsers[0]; };
+  CaptureSession.prototype.setup = async function (blank) {
+    const ready = blank && blank.page && !blank.page.isClosed() ? blank : null;
+    this.context = ready ? ready.context : await this.browser.createBrowserContext();
     const ctx = this.context;
-    this.page = { isClosed: () => ctx.closed > 0, url: () => this.where || 'about:blank' };
+    this.page = ready ? ready.page : { isClosed: () => ctx.closed > 0, url: () => this.where || 'about:blank' };
     this.cdp = { send: async (method, params) => { ctx.lifecycle.push(params.state); } };
     return this;
   };
   CaptureSession.prototype.run = async function () { return { path: this.job.path, html: '<p>document</p>' }; };
   t.after(() => { puppeteer.launch = originalLaunch; CaptureSession.prototype.setup = originalSetup; CaptureSession.prototype.run = originalRun; });
-  return { browser, launches };
+  return { browser: browsers[0], browsers, launches };
 }
 
 test('import never listens, launches Chromium or owns process signals', () => {
@@ -70,7 +74,7 @@ test('invalid package options fail before creating resources', async () => {
   const engine = createEngine({ originUrl: 'http://localhost/', logger: quiet });
   assert.strictEqual(engine.close(), engine.close());
   await engine.close();
-  assert.deepEqual(engine.stats(), { opened: 0, done: 0, failed: 0, refused: 0, active: 0, peak: 0, ms: 0, launches: 0, reused: 0, keptClosed: 0, browser: false, kept: 0 });
+  assert.deepEqual(engine.stats(), { opened: 0, done: 0, failed: 0, refused: 0, active: 0, peak: 0, ms: 0, launches: 0, reused: 0, keptClosed: 0, warmTaken: 0, warmStale: 0, browser: false, kept: 0, warm: 0 });
 });
 
 test('a job that is not well formed is refused before any browser starts', async (t) => {
@@ -261,4 +265,84 @@ test('the one-call capture never keeps a page, even when the engine is told it m
   await capture({ originUrl: 'https://example.test/', logger: quiet, keepAliveMs: 5000 }, { path: '/page', data, key: 'k', again: true });
   assert.deepEqual(browser.contexts.map((c) => c.closed), [1]);
   assert.deepEqual(browser.contexts[0].lifecycle, [], 'never frozen');
+});
+
+// ---------- 预备的空白页（warmPages，缺省 0：不预备）----------
+// 现开一个上下文、现开一页是一次收页开场里最大的一段。宿主开了它，引擎在没事的时候先备好一张空白页（新的上下文、新的页，停在 about:blank，谁也没用过）：
+//   下一次收页直接拿它，省掉这一下；拿走一张，后台再备一张。它不是留着的页（留着的页里有一个人的数据），也不会拿去顶留着的页。
+
+test('ready blank pages are off unless the host turns them on: nothing is got ready, every capture creates its own context and page', { timeout: 10000 }, async (t) => {
+  const { browser } = await fakeLaunch(t);
+  const engine = withKeep({});
+  t.after(() => engine.close());
+  await (await engine.open(JOB)).close();
+  await sleep(60);
+  assert.deepEqual([engine.stats().warm, engine.stats().warmTaken, engine.stats().warmStale, browser.contexts.length], [0, 0, 0, 1], 'one context for one capture, nothing beside');
+});
+
+test('with warmPages on: a blank page is got ready after a capture; the next capture takes it instead of creating one, and another one is got ready', { timeout: 10000 }, async (t) => {
+  const { browser } = await fakeLaunch(t);
+  const engine = withKeep({ warmPages: 1 });
+  t.after(() => engine.close());
+  const a = await engine.open(JOB); // 头一次没有现成的：照旧自己开
+  assert.deepEqual([engine.stats().warmTaken, a.context === browser.contexts[0], a.context.pages.length], [0, true, 0], 'a context of its own, made on the spot: not a ready one');
+  await until(() => engine.stats().warm === 1); // 后台备了一张
+  const ready = browser.contexts[1];
+  assert.equal(ready.pages.length, 1, 'a new context with one new page in it');
+  assert.equal(ready.closed, 0);
+  const b = await engine.open({ path: '/two', data });
+  assert.deepEqual([b.context, b.page, engine.stats().warmTaken], [ready, ready.pages[0], 1], 'the capture got the ready one');
+  assert.equal(a.context, browser.contexts[0], 'the first capture keeps the context it created');
+  await until(() => engine.stats().warm === 1, 3000);
+  assert.equal(browser.contexts.length, 3, 'another one is got ready for the capture after that');
+  assert.deepEqual([engine.stats().active, engine.stats().opened, engine.stats().peak], [2, 2, 2], 'a ready page is nobody’s capture: it does not count');
+  await engine.close();
+  assert.deepEqual(browser.contexts.map((c) => c.closed), [1, 1, 1], 'close() closes the ready one too');
+  assert.equal(engine.stats().warm, 0);
+});
+
+test('a ready page never stands in for a kept page: again takes the kept one, the ready one is left for a new capture', { timeout: 10000 }, async (t) => {
+  const { browser } = await fakeLaunch(t);
+  const engine = withKeep({ keepAliveMs: 5000, warmPages: 1 });
+  t.after(() => engine.close());
+  const a = at(await engine.open({ path: '/one', data, key: 'alice' }), '/one');
+  await a.keep();
+  await until(() => engine.stats().warm === 1);
+  const ready = browser.contexts[1];
+  const back = await engine.open({ path: '/one', data, key: 'alice', again: true });
+  assert.deepEqual([back, back.context, engine.stats().warmTaken, engine.stats().warm], [a, a.context, 0, 1], 'the kept page, as before; the ready one untouched');
+  const next = await engine.open(JOB);
+  assert.equal(next.context, ready, 'a new capture gets it');
+  assert.notEqual(next.context, a.context);
+});
+
+test('a ready page that sat too long is not used: it is closed and a new one is created on the spot; on its own it is closed and replaced once it is past its time', { timeout: 10000 }, async (t) => {
+  const { browser } = await fakeLaunch(t);
+  const engine = withKeep({ warmPages: 1, warmPageMaxAgeMs: 200 });
+  t.after(() => engine.close());
+  await (await engine.open(JOB)).close();
+  await until(() => engine.stats().warm === 1);
+  const ready = browser.contexts[1];
+  await sleep(260); // 过了时限
+  const b = await engine.open(JOB);
+  assert.deepEqual([b.context === ready, ready.closed, engine.stats().warmStale, engine.stats().warmTaken], [false, 1, 1, 0], 'too old: closed, not used');
+  await b.close();
+  await until(() => engine.stats().warm === 1, 3000);
+  const second = browser.contexts[browser.contexts.length - 1];
+  await until(() => second.closed === 1, 4000); // 没人来拿：到点自己关掉
+  assert.equal(engine.stats().warmStale, 2);
+  await until(() => engine.stats().warm === 1, 3000); // 再备一张新的
+});
+
+test('when the browser is gone the ready pages are dropped with it: the next capture starts a new browser and nothing of the old one is used', { timeout: 10000 }, async (t) => {
+  const { browser, browsers, launches } = await fakeLaunch(t);
+  const engine = withKeep({ warmPages: 1 });
+  t.after(() => engine.close());
+  await (await engine.open(JOB)).close();
+  await until(() => engine.stats().warm === 1);
+  await browser.close();
+  assert.equal(engine.stats().warm, 0, 'dropped with the browser');
+  const b = await engine.open(JOB);
+  assert.deepEqual([launches.length, b.context === browser.contexts[1], engine.stats().warmTaken], [2, false, 0]);
+  assert.ok(browsers.indexOf(b.context.browser()) === 1, 'a page of the new browser');
 });
