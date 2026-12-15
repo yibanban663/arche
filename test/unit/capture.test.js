@@ -169,11 +169,13 @@ test('a job that says how many data calls this page usually makes is given the l
 test('the long window is dropped from the moment the usual number of calls has come back — not before, with the page still all along', async () => {
   const sess = jobLong({ quietLongMs: 700 }, { expectCalls: 5 });
   sess.page = { evaluate: async () => SIG };
-  setTimeout(() => { sess.times.calls = 5; sess.bridgeLastAt = Date.now(); }, 120); // 第 5 个数据请求过 120 毫秒才回来
+  let back = 0; // 第 5 个请求回来那一刻（按同一只表量）：窗口从这一刻算，下限也从这一刻算。定时器本身按 Date.now() 量可以早到一两毫秒（CPU 被限速的容器里就会），拿它当下限会偶尔红
+  setTimeout(() => { sess.times.calls = 5; sess.bridgeLastAt = back = Date.now(); }, 120); // 第 5 个数据请求过 120 毫秒才回来
   const t0 = Date.now();
   assert.equal(await sess.settle(), 'quiet');
   const took = Date.now() - t0;
-  assert.ok(took >= 120 + 400 && took < 120 + 680, 'from then on the capture’s own window (400ms): took ' + took + 'ms');
+  assert.ok(back, 'the request did come back');
+  assert.ok(took - (back - t0) >= 400 && took - (back - t0) < 400 + 280, 'from then on the capture’s own window (400ms) after the request came back: took ' + took + 'ms, the request at ' + (back - t0) + 'ms');
   assert.equal(sess.times.short, 1);
 });
 

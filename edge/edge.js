@@ -133,6 +133,9 @@ const WARM_TTL_MS = int('RBI_PREFETCH_TTL_MS', PREFETCH_EAGER || PREFETCH_CAPTUR
 const WARM_CAPTURE_MAX = int('RBI_PREFETCH_CAPTURE_MAX', 2); // 同时替访客先收着备用的页最多几页（谁的都算）：到了就先不收，回空的
 const WARM_CAPTURE_CALLS = int('RBI_PREFETCH_CAPTURE_CALLS', 40); // 一页一回收页要问几十上百次接口的（地图瓦片一类）：不等鼠标、一出来就要的时候不替他先收着备用；鼠标指上了才收
 const WARM_RENEW_MS = 1500; // 先备着的那一页只剩不到这么点儿时间了：预取时不拿它凑数，重新填、重新收（访客从看到页到点常常要一秒上下，剩得太少的给他也用不上；固定脚本手里那一份快到期时要的新的一份也才来得及）
+const EARLY_FRAME = process.env.RBI_EARLY_FRAME === '1'; // 页内点按先发一帧：带着操作的那一次，操作之后页面头一回变了、稳了一小会儿，就先把那一张发给访客（答应里带 early 和 follow），
+                                                         // 停稳的那一张随后给（固定脚本拿着 follow 来要，见 follows）。缺省关：等到页面静止、只给那一张
+const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、这个角色还没走过的页，直接输地址来时按人收一次（见 pageAllowed）。缺省关
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
 const SHAPE_TEXT = process.env.RBI_SHAPE_TEXT === '1'; // 样子里认“页面自己写出来的字”：格式化过的数字、列表行里照一个值写出来的字（见 docs/EDGE.md“页面自己写出来的字”）。缺省关：这些格子照旧留空
@@ -152,7 +155,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
@@ -311,6 +314,8 @@ function channelLocal(onMessage) {
   ch.onmessage = onMessage;
   return { send: (m) => { ch.message(m).catch(() => {}); }, kill: () => { ch.close().catch(() => {}); } };
 }
+// 引擎发来的一张（service/channel.js 的 dom-snapshot）→ 边缘手里的一页。css 传最近一份（样式没变时引擎不重发）
+const shotOf = (m, css) => ({ path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType, live: Number(m.live) > 0 ? Math.round(Number(m.live)) : 0, timing: timingOf(m.timing) }); // live：这一页开过几条实时连接（只有个数，见 noteLive）；timing：各段用了多少毫秒（只有数，见 noteTiming）
 function collect(job) {
   return new Promise((resolve, reject) => {
     const id = newId(12);
@@ -339,7 +344,7 @@ function collect(job) {
         msgs.push(...one);
       });
       for (const m of msgs) chan.send(m);
-      chan.send({ type: 'collect', id: 1, wait: 0 }); // 操作之后等页面静止再拍：等的还是这一次收页的静止窗口（引擎的 quietMs，或者任务自己带的 quiet）
+      chan.send({ type: 'collect', id: 1, wait: 0, early: job.onEarly ? true : undefined }); // 操作之后等页面静止再拍：等的还是这一次收页的静止窗口（引擎的 quietMs，或者任务自己带的 quiet）。这一位要先发一帧的（见 collectPage 的 early）：操作之后页面变了就多拍一张、标着 early 先来
     };
     const onMessage = (m) => {
       if (!m || typeof m !== 'object' || finished) return;
@@ -350,9 +355,13 @@ function collect(job) {
         return;
       }
       if (m.type === 'dom-snapshot') {
-        if (m.kept === true) job.stayed = true; // 这一张就是他留着的那一页，没有重新打开过
         if (m.css) css = m.css; // 样式没变时引擎不重发，留最近一份
-        last = { path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType, live: Number(m.live) > 0 ? Math.round(Number(m.live)) : 0, timing: timingOf(m.timing) }; // live：这一页开过几条实时连接（只有个数，见 noteLive）；timing：各段用了多少毫秒（只有数，见 noteTiming）
+        if (m.early === true) { // “先发一帧”的那一张（操作之后页面刚变了的样子）：只交给要它的那一位（见 collectPage 的 early），不当结果；停稳的那一张照旧等
+          if (job.onEarly) { try { job.onEarly(shotOf(m, css)); } catch (e) {} }
+          return;
+        }
+        if (m.kept === true) job.stayed = true; // 这一张就是他留着的那一页，没有重新打开过
+        last = shotOf(m, css);
         if (!job.actions.length && !job.settle) finish(null); // 没有操作要转：等页面静止后的第一张就是结果（要求多等一会儿的见下面 collect）
         return;
       }
@@ -674,7 +683,7 @@ function leftPage(session, wanted) {
 //   别的情况都先把那一页重新打开到这条路径，这一串从头做一遍。他手上是填好的页时更要重新打开——骨架要拿新打开的真实页面对
 // warm（见 warmPage）：这一次不是访客要的，是替他先收着备用的。收的是同一个人、同一个会话的页，但他这会儿还看着别的页：
 //   不留页（留着他现在看着的那一个）、不动“他现在看的是哪一页”、不动骨架；接口个数、给抠样子用的照常记
-async function collectPage(session, full, anonymous, held, list, rec, pre, why, warm) {
+async function collectPage(session, full, anonymous, held, list, rec, pre, why, warm, early) {
   const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   const his = !!session && !warm; // 他自己要的这一页
   if (warm) { job.speculative = true; job.entry = warm; }
@@ -684,6 +693,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
     job.callsKey = roleOf(session) + '|' + shape(full.split('?')[0]);
     Object.assign(job, callLogLib.plan(callLog, job.callsKey, { long: QUIET_LONG_MS, short: QUIET_SHORT_MS, base: QUIET_MS }));
   }
+  if (early && his && list.length) job.onEarly = (shot) => { try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME）：操作之后头一张变了的样子交给要它的那一位（见 /rbi/act）。净化不了的那一张就算了，照旧等停稳的
   const mine = his ? keptPage(session) : null; // 他留着的那一页
   if (his) {
     job.keep = true;
@@ -726,16 +736,36 @@ function noteDoc(session, full, r) {
   if (!r.skel) r.skel = shapeLib.skelOfHtml(r.html);
   session.skel.set(full, r.skel);
 }
+// 先发一帧的后半截（RBI_EARLY_FRAME，见 collectPage 的 early）：/rbi/act 先发了操作之后头一张变了的样子，停稳的那一张收在 asking 里；
+//   固定脚本拿着票来要（POST /rbi/page { follow }）。一张票只给同一个人、只用一回、FOLLOW_MS 内有效；同一个人手里的票最多 FOLLOW_MAX 张，多了最早的那张作废
+const follows = new Map(); // 票 → { sid, at, asking, page }（page：先发出去的那一页——停稳的那一张和它一样，就只说一声 same）
+const FOLLOW_MAX = 2;
+function followNote(session, token, asking, page) {
+  const now = Date.now();
+  for (const [k, f] of follows) if (now - f.at > FOLLOW_MS) follows.delete(k);
+  const mine = [...follows].filter(([, f]) => f.sid === session.sid).sort((a, b) => a[1].at - b[1].at);
+  while (mine.length >= FOLLOW_MAX) follows.delete(mine.shift()[0]);
+  follows.set(token, { sid: session.sid, at: now, asking, page });
+}
+// 先发一帧：停稳的那一张（asking）和操作之后头一张变了的样子（first.take 交来的）谁先到算谁。头一张先到：回 { first: 那一页（净化好了才给）}，停稳的那一张还在 asking 里；
+//   停稳的先到（页面没变、变得晚）：回 { got }
+function raceFirst(asking, first) {
+  return new Promise((resolve, reject) => {
+    asking.then((g) => resolve({ got: g }), reject);
+    first.take = (page) => resolve({ first: page });
+  });
+}
 // 访客要某一页（可带一串操作）。session 为空 = 还没登录的人（只有登录页）
 //   没有点击、输入要重放的，走角色样子：样子已经有了就填，不去收页（见 lib/roles.js）
 //   带着点击、输入要重放的：这个操作已经核实过“只是去另一页”（见 lib/roles.js 的 whereTo）、他手上那一页的骨架也对得上，
 //   就直接去那一页——同样走样子、用他自己的凭证填，不再为他开浏览器。其余的照旧按人重放
-const pageFor = (session, wanted, actions, pre) => { // 访客的一次请求：从头到尾记着，后台抠样式的给访客让路（见 lib/roles.js）
+//   early（RBI_EARLY_FRAME 开着、带着操作）：这一位要先发一帧的那一位 { take }，操作之后头一张变了的样子交给它（见 collectPage）；停稳的那一张还是这里给的
+const pageFor = (session, wanted, actions, pre, early) => { // 访客的一次请求：从头到尾记着，后台抠样式的给访客让路（见 lib/roles.js）
   const visitor = roles ? roles.begin() : null;
-  const got = pageFor_(session, wanted, actions, pre, visitor);
+  const got = pageFor_(session, wanted, actions, pre, visitor, early);
   return visitor ? got.finally(() => visitor.end()) : got;
 };
-async function pageFor_(session, wanted, actions, pre, visitor) {
+async function pageFor_(session, wanted, actions, pre, visitor, early) {
   const p = safePath(wanted);
   if (!p) throw new Fail(404, 'no such page');
   const full = p.split('#')[0];
@@ -744,17 +774,17 @@ async function pageFor_(session, wanted, actions, pre, visitor) {
   const list = held ? [] : actions || [];
   const way = pageAllowed(session, full.split('?')[0], !list.length); // 不带操作的才是“打开一页”：只有这种可能走直达兜底
   if (!way) throw new Fail(404, 'not offered');
-  try { return await pageForBody(session, full, sp, held, list, pre, visitor); }
+  try { return await pageForBody(session, full, sp, held, list, pre, visitor, early); }
   catch (e) { if (way === 'reach') roles.reachFailed(roleOf(session), sp); throw e; } // 走了直达兜底的这一次没收成：这一页不算他走过的，过一段再试
 }
-async function pageForBody(session, full, sp, held, list, pre, visitor) {
+async function pageForBody(session, full, sp, held, list, pre, visitor, early) {
   const anonymous = !session;
   if (anonymous && !BARE && sp !== SITE.loginPath) throw new Fail(401, 'login required'); // 只给了回源地址时没登录的人不只有登录页（整页打开先看过 anonRedirect；页内换页收成什么是什么）
   const go = list.length && session && roles && pre ? roles.whereTo(session, full, list, pre) : null; // 只是去另一页的操作（核实过的）：不为他重放
   if (go) return pageFor(session, go, [], null);
   const key = pageKey(session, full, list);
   let why = 'other'; // 这一次为什么是收页（只有叫法）：记在 stats.captured 里，看访客的时间有多少是花在“没有样子、只好现收”上
-  const perPerson = (rec, code) => { if (code) why = code; return cachedPage(key, () => collectPage(session, full, anonymous, held, list, rec, pre, why)); };
+  const perPerson = (rec, code) => { if (code) why = code; return cachedPage(key, () => collectPage(session, full, anonymous, held, list, rec, pre, why, undefined, early && !rec ? early : null)); }; // 先发一帧只给他自己要的这一回（等着同一个人同一串请求的那一份不另发）
   if (anonymous) return perPerson(undefined, 'anon'); // 还没登录的人不走样子
   if (list.length) return perPerson(undefined, 'actions'); // 带着点击、输入要重放的：照旧按人重放（只是去另一页的那种在前面就走了样子）
   if (!roles) return perPerson(undefined, 'noShapes');
@@ -1313,6 +1343,14 @@ const server = http.createServer(async (req, res) => {
       if (!session && !BARE && shape(want.split(/[?#]/)[0]) !== SITE.loginPath) return sendJson(res, 401, { ok: false, msg: 'login required' }); // 只给了回源地址时没登录的人也能要页、交操作（页内换页）：源站怎么对待不带凭证的人，他就得到什么
       const actions = p === '/rbi/act' ? cleanActions(b.actions) : [];
       if (p === '/rbi/act' && session && !pageAllowed(session, want.split(/[?#]/)[0])) return sendJson(res, 404, { ok: false, msg: 'not offered' });
+      if (p === '/rbi/page' && typeof b.follow === 'string') { // 停稳的那一张（先发一帧的后半截，见 /rbi/act）：拿着票来要
+        const f = session ? follows.get(b.follow.length <= 64 ? b.follow : '') : null;
+        if (!f || f.sid !== session.sid) return sendJson(res, 404, { ok: false, msg: 'no such follow' }); // 不是他的票、用过一回的、过期了的
+        follows.delete(b.follow); // 一张票只用一回
+        const got = await f.asking; // 这一会儿多半还在收：等到它收完（收不成的错照 /rbi/act 一样回）
+        if (got && got.r && got.r.html === f.page.html && String(got.r.css || '') === String(f.page.css || '')) { stats.earlySame++; return sendJson(res, 200, { ok: true, same: true }); } // 停稳的和先发的一模一样：不用再换，说一声就是
+        return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got));
+      }
       if (p === '/rbi/page' && b.warm === true) { // 预取（见 warmPage）。缺省关着：回空的，什么也不做
         if (!PREFETCH) return sendEmpty(res);
         const tWarm = Date.now();
@@ -1331,7 +1369,22 @@ const server = http.createServer(async (req, res) => {
       scriptNow(); // 给他的是拼好的文档：脚本文件换了的话，先作废拼好的旧文档
       if (b.back === true) { const left = leftPage(session, want); if (left) return sendBuffer(res, req, 200, left.text, JSON_HEADERS, once(left.holder)); } // 浏览器的前进、后退回到他留着的那一页：上一次那一份原样再给他，不找引擎
       const tReq = Date.now();
-      const got = early ? early.got : await pageFor(session, want, actions, pre);
+      const first = EARLY_FRAME && p === '/rbi/act' && session && actions.length ? { take: null } : null; // 先发一帧的那一位（RBI_EARLY_FRAME，见 collectPage）：只有他自己带着操作来的这一回
+      const asking = pageFor(session, want, actions, pre, first);
+      asking.catch(() => {}); // 先发一帧给出去了、停稳的那一张没人来要：它收完、收不成，都不落成没人接的错
+      let got = early ? { got: early.got } : first ? await raceFirst(asking, first) : { got: await asking };
+      if (got.first) { // 操作之后头一张变了的样子先到：就是它先给他；停稳的那一张记下，他拿着票来要（见 followNote）
+        const page = await got.first.catch(() => null); // 净化好了的那一张（净化不了的不要：照旧等停稳的）
+        if (page) {
+          const token = newId(12);
+          followNote(session, token, asking, page);
+          stats.early++;
+          if (process.env.RBI_DEBUG === '1') log('early', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'actions=' + actions.length, 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
+          return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, page, { early: true, follow: token }))), JSON_HEADERS, once({}));
+        }
+        got = { got: await asking };
+      }
+      got = got.got;
       if (process.env.RBI_DEBUG === '1') log('req', p === '/rbi/act' ? 'act' : 'page', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'filled=' + (got && got.r && got.r.filled ? 1 : 0), 'actions=' + actions.length, 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 固定脚本要一页、交操作用了多久（排查用：只有路径形态和数）
       if (p === '/rbi/page' && !actions.length && PREFETCH_CAPTURE && (got.spec || (b.refresh === true && b.real === true))) return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, got.r, got.spec && !got.r.filled ? { real: true, h: hashOf(got.r.html) } : {}, b.refresh === true && b.real === true ? { h: hashOf(got.r.html) } : {}))), JSON_HEADERS, { gz: null }); // 他要的这一页是先替他收着备用的那一次收的：多带一样 real 和正文指纹——他换上去之后悄悄再要一份，那一份才留页。那一份（带着 real 来要的）多带正文指纹
       if (session && got && got.r) {

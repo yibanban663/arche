@@ -32,7 +32,7 @@
   //   warmNo    路径 → 不等鼠标要过一回、边缘说预取不了（204）是什么时候：这一阵不再自己要它（鼠标指上了照旧要）
   //   warmReal  预取来、留着的是真收下来的一页（边缘没拿样子填、先替他收了一页备着，real）有几回
   //   lastInput 访客上一次在这份文档上动（动鼠标、点、按键、滚）是什么时候：不等鼠标的那一套只在他动着的这一阵要（见 warmLinks）
-  var warmed = {}, warmAt = {}, warmOrder = [], warmKept = 0, warmFail = 0, warming = 0, warmOff = !WARM, dwellT = null, mySkel = null, refreshed = 0, docGen = 0, warmNo = {}, warmReal = 0, lastInput = Date.now();
+  var warmed = {}, warmAt = {}, warmOrder = [], warmKept = 0, warmFail = 0, warming = 0, warmOff = !WARM, dwellT = null, mySkel = null, refreshed = 0, docGen = 0, warmNo = {}, warmReal = 0, lastInput = Date.now(), early = 0;
   var WARM_WAIT = 5000, WARM_MAX = 2, WARM_KEEP = 12, WARM_FRESH = 800, DWELL = 50; // WARM_FRESH：预取来的那一页多久之内算“刚取的”，不用再要一份
   var EAGER_MAX = 12, EAGER_GAP = 60, EAGER_AGAIN = 4000, EAGER_IDLE = 15000, EAGER_MISS = 30000, REAL_REFRESH = 400; // 不等鼠标：一回最多要几条去处、换上来之后隔多久要第一回、隔多久再巡一遍、他多久没动就不巡了、说预取不了的多久不再问；真收下来的那一页换上来隔多久再要一份（见 refresh）
   var swaps = 0, morphs = 0, morphFail = 0; // 这一份文档里：body 整个换了几次、原地改了几次、原地改不成退回整页换几次
@@ -144,7 +144,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -166,7 +166,18 @@
       if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
       apply(o.j, actions, 'push');
+      if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, actions); // 边缘先发了一帧（RBI_EARLY_FRAME）：手上先换上这一张，停稳的那一张拿着票去要，要到了才放手（见 follow）
     }).catch(function () { fail(); }).then(next);
+  }
+  // 停稳的那一张（边缘先发了一帧：见 flush）：拿着票去要。和先发的一模一样（边缘只说一声 same）、没要到（票过期了、边缘那边收页出了错）：什么都不换，
+  //   手上留着先发的那一张，也不提示——他看到的已经是操作之后的样子了。操作那一串照先发的那一回带：页面没换地方时它们还得留着（见 apply）
+  function follow(token, actions) {
+    show(false); // 手上已经是换过的页面：进度条、忙的鼠标都收了（busy 还占着：后面的操作等停稳的那一张到了再发）
+    early++;
+    return call('/rbi/page', { follow: token }).then(function (o) {
+      if (expired(o.status) || queued || !o.j || o.j.ok !== true || o.j.same === true) return;
+      try { apply(o.j, actions, 'push'); } catch (e) {}
+    }).catch(function () {});
   }
   // back = 浏览器的前进、后退：告诉边缘这是回到刚离开的那一页（边缘手里有他离开时的那一份就原样给他）
   function go(p, nav, back) {

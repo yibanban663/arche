@@ -203,3 +203,31 @@ test('kept: the host is told when the picture is of the page kept for him and no
   assert.deepEqual(page.calls.slice(mid), ['reused:/a:true:s', 'goto', 'settle', 'first'], 'fresh: opened again on this path, from the top');
   assert.deepEqual(got, [['dom-snapshot', undefined], ['sync-ready', undefined]], 'and not said to be the kept page: what was done on it before does not count');
 });
+
+// 先发一帧（collect 带 early）：和等着页面静止同时看。操作之后页面头一回变了（页面还在动、还没静止）就先拍一张、标着 early 发出去，然后照旧等静止、拍停稳的那一张。
+//   没说要、页面在等的这一阵里没变、或者页面先静止了（停稳的那一张马上就到）：没有这一张，和以前一样——停稳的那一张也不为这个多等
+test('an early frame: collect { early } sends a picture marked early as soon as the page has changed after the action, then the settled one as before; not asked for, the page did not change, or the page settled first: nothing early and nothing held up', async () => {
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (const [ask, moves, still] of [[true, true, false], [false, true, false], [true, false, false], [true, true, true]]) {
+    const engine = fake();
+    const ch = new CaptureChannel(engine, async () => null);
+    const got = [];
+    ch.onmessage = (m) => got.push(m.type + (m.early === true ? ':early' : '') + (m.id === undefined ? '' : ':' + m.id));
+    ch.message(HELLO);
+    await tick(); await tick();
+    const page = engine.pages[0];
+    let asked = 0;
+    if (!still) page.settle = async function () { this.calls.push('settle'); await nap(40); return 'quiet'; }; // 页面还在动：静止要过一会儿才等到
+    page.changed = async (maxMs) => { asked++; assert.equal(maxMs, 800, 'how long at most to wait for the page to change'); return moves; };
+    ch.message({ type: 'dom', kind: 'click', path: '0/1' });
+    await tick();
+    got.length = 0;
+    const before = page.calls.length;
+    ch.message({ type: 'collect', id: 1, wait: 0, early: ask });
+    await nap(130);
+    const early = ask && moves && !still;
+    assert.deepEqual(got, early ? ['dom-snapshot:early', 'dom-snapshot', 'collect-done:1'] : ['dom-snapshot', 'collect-done:1'], 'ask=' + ask + ' moved=' + moves + ' still=' + still);
+    assert.deepEqual(page.calls.slice(before), early ? ['settle', 'snapshot', 'snapshot'] : ['settle', 'snapshot'], 'the early picture is one more; without it the settled one is not held up (ask=' + ask + ' moved=' + moves + ' still=' + still + ')');
+    assert.equal(asked, ask ? 1 : 0, 'the page is asked whether it changed only when the early frame was asked for');
+  }
+});
