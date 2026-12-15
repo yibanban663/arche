@@ -49,7 +49,7 @@ const projectsOf = (u, offset, limit) => {
 // /graphics 页：一张图片、一个图标文件里的图标、一个字体文件，和一个名字像图片、源站给的却是页面的文件（给“资源只给引用过的站内文件”的用例）
 // /wallet 页：问一个接口，把余额照页面自己的写法写出来（千分位、两位小数）——答复里没有页面上这个字（给“页面自己写出来的字”的用例）
 const DIRTY_HTML = '<div class="dirty"><script>window.__dirtyScript = 1;</script><a href="https://elsewhere.example/x" onclick="window.__dirtyClick = 1">off-site</a><img src="https://elsewhere.example/p.png" onerror="window.__dirtyErr = 1"><iframe src="https://elsewhere.example/frame"></iframe><object data="https://elsewhere.example/o"></object><embed src="https://elsewhere.example/e"><img srcset="https://elsewhere.example/a.png 1x"><style>.dirty{background:url(https://elsewhere.example/bg.png)} .dirty em{color:blue}</style><p onclick="window.__dirtyP = 1">text <em>here</em></p><a href="/projects">in site</a><form action="https://elsewhere.example/f"></form><svg><a xlink:href="javascript:window.__dirtySvg = 1"><circle r="3"></circle></a></svg></div>';
-function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, dealsLink, later) {
+function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, dealsLink, later, clockMs) {
   return `(function () {
   'use strict';
   var root = document.getElementById('root');
@@ -67,7 +67,7 @@ function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, deals
   var clock = root.querySelector('.clock'), pad = function (n) { return (n < 10 ? '0' : '') + n; }; // 侧栏里的实时时钟：每秒变
   var money = function (n) { return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }; // 金额照页面自己的写法：千分位、两位小数
   var drawClock = function () { var d = new Date(); clock.textContent = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()); };
-  drawClock(); setInterval(drawClock, 1000);
+  drawClock(); setInterval(drawClock, ${clockMs || 1000}); // clockMs：侧栏时钟多久走一格（缺省 1000）；调快是给“停稳的和先发的只差时钟那一格”的用例用
   var sclock = root.querySelector('.sclock');
   var inZone = function (ms, z) { var o = {}; new Intl.DateTimeFormat('en-US', { timeZone: z, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(ms)).forEach(function (p) { o[p.type] = p.value; }); return o.year + '-' + o.month + '-' + o.day + ' ' + o.hour + ':' + o.minute + ':' + o.second; }; // 某一刻在那个时区的墙上时间
   var content = root.querySelector('.content'), who = root.querySelector('.who');
@@ -123,7 +123,7 @@ function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, deals
 }
 
 async function startOrigin(redirect, go) {
-  const st = { hits: {}, auth: [], logins: [], shellJs: 'app-1111', shellCss: 'app-1111', rich: false, redirect: redirect || null, dirty: false, undrawn: new Set(), go: !!go, form: false, fewer: false, chain: false, bodyAttrs: false, slow: {}, navMore: false, landingPlain: false, dealsLink: false, later: 0 }; // later = 点了第一步之后隔多久（毫秒）才去问数据（见 appJs；0 = 马上问）；redirect = 哪些地址源站跳转到别处 { 路径: 地址 }；undrawn = 哪几次打开主区域没画出来（“路径#这是它第几次被打开”）
+  const st = { hits: {}, auth: [], logins: [], shellJs: 'app-1111', shellCss: 'app-1111', cssPad: 0, clockMs: 1000, rich: false, redirect: redirect || null, dirty: false, undrawn: new Set(), go: !!go, form: false, fewer: false, chain: false, bodyAttrs: false, slow: {}, navMore: false, landingPlain: false, dealsLink: false, later: 0 }; // later = 点了第一步之后隔多久（毫秒）才去问数据（见 appJs；0 = 马上问）；redirect = 哪些地址源站跳转到别处 { 路径: 地址 }；undrawn = 哪几次打开主区域没画出来（“路径#这是它第几次被打开”）
   const tokens = new Map();
   let seq = 0;
   const hit = (k) => { st.hits[k] = (st.hits[k] || 0) + 1; return st.hits[k]; };
@@ -144,8 +144,8 @@ async function startOrigin(redirect, go) {
         st.logins.push(name);
         return json(res, 200, { token, username: name, display_name: user.display, role: user.role });
       }
-      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form, st.fewer, st.chain, st.navMore, st.landingPlain, st.dealsLink, st.later)); return; }
-      if (u.pathname === '/assets/app-' + st.shellCss + '.css') { hit('css'); res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' }); res.end('body{font-family:sans-serif;margin:16px}.nav{display:flex;gap:16px;border-bottom:1px solid #ccc}'); return; }
+      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form, st.fewer, st.chain, st.navMore, st.landingPlain, st.dealsLink, st.later, st.clockMs)); return; }
+      if (u.pathname === '/assets/app-' + st.shellCss + '.css') { hit('css'); res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' }); res.end('body{font-family:sans-serif;margin:16px}.nav{display:flex;gap:16px;border-bottom:1px solid #ccc}' + (st.cssPad ? Array.from({ length: st.cssPad }, (_, i) => '.pad' + i + '{margin:0}').join('') : '')); return; } // cssPad：样式后面垫这么多条没用的规矩（样式是读规矩拼回来的，垫注释不算）——让每一页的回答大到值得压缩（合成站点的页平时不到 2 KB，碰不到压缩那一步）
       if (u.pathname === '/img/q.png') { hit('png'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(PNG); return; }
       if (u.pathname === '/img/page.png') { hit('page-as-png'); res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); res.end('<p>a page behind a picture' + String.fromCharCode(8217) + 's name</p>'); return; } // 名字像图片，给的却是页面
       if (u.pathname === '/img/other.png') { hit('other-png'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(PNG); return; } // 源站上有，可是没有哪一页引用它
