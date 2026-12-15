@@ -14,6 +14,9 @@
   var EAGER = META('rbi-prefetch-eager') === '1'; // 不等鼠标（docs/EDGE.md“预取”）：边缘开着，一页换上来就把这一页上的去处挨个要来备着（见 warmLinks）
   var MORPH = META('rbi-morph') === '1'; // 原地换（docs/EDGE.md“原地换”）：边缘开着，还在这一页的操作回来时不整页换，对着手上的改（见 swap）
   var REALDOC = /^1;([A-Za-z0-9]{1,32})$/.exec(META('rbi-real')); // 这一份文档是边缘先替他收着备用的那一页（后面是它的正文指纹）：隔一小会儿自己再要一份（见 refresh）
+  var PAUSE = /^(\d{2,5})$/.exec(META('rbi-type-pause')); // 输入停顿（docs/EDGE.md“输入停顿”）：边缘说输字停了多久交给它。没有这一行：停 0.7 秒，和以前一样
+  var TYPE_PAUSE = PAUSE ? Number(PAUSE[1]) : 700, TYPE_SAFE = !!PAUSE; // TYPE_SAFE：新的做法——输入法还在组字的时候不计时，组完再计时（见输入那一段）
+  var PREPARE_ON = META('rbi-prepare') === '1'; // 落页备真页（docs/EDGE.md“落页备真页”）：边缘开着，落在照样子填的一页上之后隔一小会儿，叫边缘替他先收一页留着（见 prepare）
   var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
   var pending = []; // 自这一页以来访客做过、还没换成新 DOM 的操作
   var version = 0; // 访客每做一步加一（换 DOM 自己的整理不算）：发出去之后访客又动了，回来要再发一次
@@ -32,7 +35,7 @@
   //   warmNo    路径 → 不等鼠标要过一回、边缘说预取不了（204）是什么时候：这一阵不再自己要它（鼠标指上了照旧要）
   //   warmReal  预取来、留着的是真收下来的一页（边缘没拿样子填、先替他收了一页备着，real）有几回
   //   lastInput 访客上一次在这份文档上动（动鼠标、点、按键、滚）是什么时候：不等鼠标的那一套只在他动着的这一阵要（见 warmLinks）
-  var warmed = {}, warmAt = {}, warmOrder = [], warmKept = 0, warmFail = 0, warming = 0, warmOff = !WARM, dwellT = null, mySkel = null, refreshed = 0, docGen = 0, warmNo = {}, warmReal = 0, lastInput = Date.now(), early = 0;
+  var warmed = {}, warmAt = {}, warmOrder = [], warmKept = 0, warmFail = 0, warming = 0, warmOff = !WARM, dwellT = null, mySkel = null, refreshed = 0, docGen = 0, warmNo = {}, warmReal = 0, lastInput = Date.now(), early = 0, prepared = 0; // prepared：落页备真页叫了几回
   var WARM_WAIT = 5000, WARM_MAX = 2, WARM_KEEP = 12, WARM_FRESH = 800, DWELL = 50; // WARM_FRESH：预取来的那一页多久之内算“刚取的”，不用再要一份
   var EAGER_MAX = 12, EAGER_GAP = 60, EAGER_AGAIN = 4000, EAGER_IDLE = 15000, EAGER_MISS = 30000, REAL_REFRESH = 400; // 不等鼠标：一回最多要几条去处、换上来之后隔多久要第一回、隔多久再巡一遍、他多久没动就不巡了、说预取不了的多久不再问；真收下来的那一页换上来隔多久再要一份（见 refresh）
   var swaps = 0, morphs = 0, morphFail = 0; // 这一份文档里：body 整个换了几次、原地改了几次、原地改不成退回整页换几次
@@ -144,7 +147,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -185,14 +188,15 @@
     if (busy) { queued = { p: p, nav: nav, back: back }; return; } // 手上这一次还没完：记下，完了就去（以前直接丢掉：点了没反应）
     if (leaving) return;
     var kept = back ? null : takeWarmed(p); // 预取来的那一页还在、还能用：就是它，不用再要（浏览器的前进、后退不算：那是要回到刚离开的那一页）
-    if (kept) { apply(kept.j, [], nav, kept.j.skel); refresh(p, kept); return; }
+    if (kept) { apply(kept.j, [], nav, kept.j.skel); refresh(p, kept); if (PREPARE_ON && kept.j.real !== true) prepare(p); return; }
     busy = true; show(true);
     call('/rbi/page?path=' + encodeURIComponent(p) + (back ? '&back=1' : '')).then(function (o) {
       if (expired(o.status)) return;
       if (queued) return; // 他又要去别处了：这一页换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
       apply(o.j, [], nav);
-      if (o.j.real === true) refresh(p, { at: Date.now(), j: o.j }); // 这一份是边缘先替他收着备用的（真收下来的，没拿样子填）：换上来之后悄悄再要一份（见 refresh）
+      if (o.j.real === true) refresh(p, { at: Date.now(), j: o.j }); // 这一份是边缘先替他收着备用的（真收下来的，没拿样子填）：换上去之后悄悄再要一份（见 refresh）
+      else if (PREPARE_ON) prepare(p); // 照样子填的：隔一小会儿叫边缘替他先备一页真页留着（见 prepare）
     }).catch(function () { fail(); }).then(next);
   }
   // 一次请求完了：先去排队的那一页；没有的话，发出去之后访客又做了什么就接着发
@@ -249,6 +253,16 @@
     };
     if (!real) { ask(); return; }
     setTimeout(function () { if (idle() && !HELD) ask(); }, REAL_REFRESH);
+  }
+  // 落页备真页（rbi-prepare）：这一页是照样子填的，边缘手里没有他留着的真页，页内头一下操作要重新打开一页（一秒多）。
+  //   换上来之后隔一小会儿，他还停在这一页、什么都没做，就让边缘替他先收一页留着（POST /rbi/page { prepare }）：他接下来的点按、输入接着用那一页。
+  //   手上这一份已经是真收下来的（real）不用：那一路（见 refresh）自己会留。不出声、不亮进度条；要不到就算了，头一下操作照常
+  function prepare(p) {
+    setTimeout(function () {
+      if (leaving || HELD || LOGIN || busy || queued || pending.length || dirty().length || document.visibilityState === 'hidden' || base.split('#')[0] !== p.split('#')[0]) return;
+      prepared++;
+      call('/rbi/page', { path: p, prepare: true }).catch(function () {}); // 回的是空的（204）：没什么要换上去的
+    }, REAL_REFRESH);
   }
   // 预取：访客的鼠标指着哪个元素，里面那个“有真实去处的站内链接”就是他可能要去的页（和下面点按那一处同一个规矩）。去处就是手上这一页的不算
   function linkOf(el) {
@@ -625,16 +639,31 @@
   }, true);
 
   // ② 输入：先留在访客自己的页面上；停顿一会儿，或者点按、提交、选择时，才连同其它操作一起交出去
+  //   停多久：边缘在文档里写了 rbi-type-pause 就是它；没写是 0.7 秒，和以前一样。写了的时候（TYPE_SAFE）输入法还在组字的那一会儿不计时——组到一半时框里的字不是他要交的，
+  //   交出去源站照着它筛、回来再把框里的字换掉，他正在组的字就乱了。组完（compositionend）再开始计时。Chrome 里组字时每一下 input 都带 isComposing、最后那一下排在 compositionend 前面，
+  //   别的浏览器排在后面：两头都接，以晚的那一下为准
+  var armType = function (t) { // 输入停下来，过一会儿交给边缘
+    clearTimeout(typeTimer);
+    typeTimer = setTimeout(function () { // “边输边筛”的框：停顿一会儿交给边缘，才有反应
+      if (HELD || LOGIN || !t.isConnected) return;
+      collectInputs(); flush();
+    }, TYPE_PAUSE);
+  };
   document.addEventListener('input', function (e) {
     var t = e.target;
     if (!isText(t)) return;
     t.setAttribute('data-rbi-dirty', '1');
     armForm(t);
     clearTimeout(typeTimer);
-    typeTimer = setTimeout(function () { // “边输边筛”的框：停顿一会儿交给边缘，才有反应
-      if (HELD || LOGIN || !t.isConnected) return;
-      collectInputs(); flush();
-    }, 700);
+    if (TYPE_SAFE && e.isComposing === true) return; // 输入法还在组字：先不计时
+    armType(t);
+  }, true);
+  if (TYPE_SAFE) document.addEventListener('compositionend', function (e) {
+    var t = e.target;
+    if (!isText(t)) return;
+    t.setAttribute('data-rbi-dirty', '1');
+    armForm(t);
+    armType(t); // 组完了：框里的字定了，从这一刻起计时
   }, true);
   document.addEventListener('change', function (e) {
     var t = e.target;
@@ -701,4 +730,5 @@
     go(now, 'replace', true);
   });
   if (REALDOC) refresh(base.split('#')[0], { at: Date.now(), j: { real: true, h: REALDOC[1] } }); // 整页打开拿到的就是边缘先替他收着备用的那一页：和点链接换上来的一样，隔一小会儿、还停在这一页、什么都没做，悄悄再要一份
+  else if (PREPARE_ON) prepare(base.split('#')[0]); // 整页打开拿到的是照样子填的：隔一小会儿叫边缘替他先备一页真页留着（见 prepare）
 })();
