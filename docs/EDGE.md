@@ -433,7 +433,7 @@ RBI_COLLECT_URL=ws://collector:18136/ws node edge/edge.js
 | `RBI_PREFETCH_CAPTURE` | 关 | `1`：没有能用的样子的页，预取时也先替访客收一页备着，他真点的时候直接换上来（见上面“预取”） |
 | `RBI_PREFETCH_TTL_MS` | 上面两样都没开时同 `RBI_PAGE_TTL_MS`；开了 `60000` | 先备着的那一页备多久 |
 | `RBI_PREFETCH_CAPTURE_MAX` | `2` | 同时替访客先收着备用的页最多几页（谁的都算） |
-| `RBI_PREFETCH_CAPTURE_CALLS` | `40` | 一页一回收页问了超过这么多次数据接口的，不替他先收着备用 |
+| `RBI_PREFETCH_CAPTURE_CALLS` | `40` | 一页一回收页问了超过这么多次数据接口的，不替他先收着备用；地图页那类一回上百个请求的，要调大（比如 300）才提前备 |
 | `RBI_REACH` | 关 | `1`：直达兜底——清单里有、这个角色还没走过的页，直接输地址打开时按人收一次（见上面“没走过的页”） |
 | `RBI_REACH_WAIT_MS` / `RBI_REACH_MAX` | `30000` / `3` | 直达兜底：同一条路径试过一次之后多久里不再试；每个角色每分钟最多试几次 |
 | `RBI_MORPH` | 关 | `1`：原地换——还在这一页的操作回来时不整页换，固定脚本对着手上的改（见上面“原地换”） |

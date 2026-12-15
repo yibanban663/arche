@@ -1204,11 +1204,13 @@ async function asset(req, res, pathname) {
 
 // ---------- 应答 ----------
 // 大的回答（页面、脚本、样式这些文字类的）访客的浏览器收得下哪种压缩就压着发（见 encOf）。gz 是“压一次”的函数 gz(body, enc)：收下的页面跟着缓存走，之后的人直接给压好的那份
+//   不是函数就当没有、原样发：传错了也不能让访客的请求回 500（v0.61.0 里先替他收着备用的那几份回答传了个对象，页面大到值得压缩时全回 500）
 function sendBuffer(res, req, status, body, headers, gz) {
   const head = req.method === 'HEAD';
-  const enc = gz && body.length >= 2048 ? encOf(String(req.headers['accept-encoding'] || '')) : '';
-  if (gz && enc) {
-    gz(body, enc).then((out) => {
+  const z = typeof gz === 'function' ? gz : null;
+  const enc = z && body.length >= 2048 ? encOf(String(req.headers['accept-encoding'] || '')) : '';
+  if (z && enc) {
+    z(body, enc).then((out) => {
       if (res.headersSent) return;
       if (out && out.length < body.length) { res.writeHead(status, { ...headers, 'content-encoding': enc, vary: 'Accept-Encoding', 'content-length': out.length }); res.end(head ? undefined : out); return; }
       res.writeHead(status, { ...headers, 'content-length': body.length }); res.end(head ? undefined : body);
@@ -1375,7 +1377,8 @@ const server = http.createServer(async (req, res) => {
         if (!f || f.sid !== session.sid) return sendJson(res, 404, { ok: false, msg: 'no such follow' }); // 不是他的票、用过一回的、过期了的
         follows.delete(b.follow); // 一张票只用一回
         const got = await f.asking; // 这一会儿多半还在收：等到它收完（收不成的错照 /rbi/act 一样回）
-        if (got && got.r && got.r.html === f.page.html && String(got.r.css || '') === String(f.page.css || '')) { stats.earlySame++; return sendJson(res, 200, { ok: true, same: true }); } // 停稳的和先发的一模一样：不用再换，说一声就是
+        // 停稳的和先发的一模一样：不用再换，说一声就是。按正文指纹的规矩比（见 pagePrint）：边缘编的元素编号、时间那一格里的字不算——时钟走了一秒不算变
+        if (got && got.r && pagePrint(got.r.html) === pagePrint(f.page.html) && String(got.r.css || '') === String(f.page.css || '')) { stats.earlySame++; return sendJson(res, 200, { ok: true, same: true }); }
         return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got));
       }
       if (p === '/rbi/page' && b.prepare === true) { // 落页备真页（RBI_PREPARE_PAGE，见 preparePage）。缺省关着：404，什么也不做
@@ -1419,7 +1422,7 @@ const server = http.createServer(async (req, res) => {
       }
       got = got.got;
       if (process.env.RBI_DEBUG === '1') log('req', p === '/rbi/act' ? 'act' : 'page', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'filled=' + (got && got.r && got.r.filled ? 1 : 0), 'actions=' + actions.length, 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 固定脚本要一页、交操作用了多久（排查用：只有路径形态和数）
-      if (p === '/rbi/page' && !actions.length && PREFETCH_CAPTURE && (got.spec || (b.refresh === true && b.real === true))) return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, got.r, got.spec && !got.r.filled ? { real: true, h: hashOf(got.r.html) } : {}, b.refresh === true && b.real === true ? { h: hashOf(got.r.html) } : {}))), JSON_HEADERS, { gz: null }); // 他要的这一页是先替他收着备用的那一次收的：多带一样 real 和正文指纹——他换上去之后悄悄再要一份，那一份才留页。那一份（带着 real 来要的）多带正文指纹
+      if (p === '/rbi/page' && !actions.length && PREFETCH_CAPTURE && (got.spec || (b.refresh === true && b.real === true))) return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, got.r, got.spec && !got.r.filled ? { real: true, h: hashOf(got.r.html) } : {}, b.refresh === true && b.real === true ? { h: hashOf(got.r.html) } : {}))), JSON_HEADERS, once({})); // 他要的这一页是先替他收着备用的那一次收的：多带一样 real 和正文指纹——他换上去之后悄悄再要一份，那一份才留页。那一份（带着 real 来要的）多带正文指纹
       if (session && got && got.r) {
         if (p === '/rbi/act' && got.r.filled && got.r.path && got.r.path !== want) { if (session.skel) session.skel.delete(want); noteDoc(session, got.r.path, got.r); } // 只是去另一页的操作：他现在看的是落地那一页（填好的），骨架记在它名下；出发那一页的记号作废（他已经不在那一页上了）
         else noteDoc(session, want, got.r);

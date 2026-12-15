@@ -233,6 +233,7 @@ async function arm(page) {
 test('in a real browser: a per-person page asked for ahead of time is the real page; his click swaps it in at once; a moment later the page asks for it again on its own — that is the copy the edge keeps for him, and his click on the page is replayed on it', { timeout: 900000 }, async (t) => {
   const stack = await startStack({ prefetch: true, prefetchCapture: true });
   t.after(() => stack.stop());
+  stack.origin.st.cssPad = 200; // 每一页的回答都大到值得压缩：浏览器说自己收得下压缩，这些回答就都走压缩那一步（v0.61.0 里这一步传错了，换上去之后悄悄再要的那一份全是 500，页留不下来）
   const whole = await ready(stack, ['/projects', '/admin']);
   assert.equal((await person(stack, '/projects', true)).status, 200);
   const page = await visitor(t, stack, await stack.login('admin1'));
