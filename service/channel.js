@@ -20,6 +20,7 @@
 // 这一层不碰网络：消息都是对象，边缘把引擎开在自己进程里的时候直接调 message()。
 const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType', 'live', 'timing'];
 const EARLY_WAIT_MS = 800; // “先发一帧”：操作之后最多等这么久页面变第一回（变了还要稳一小会儿，见 lib/capture.js 的 changed）；不变就不先发
+const EARLY_OPEN_WAIT_MS = 2500; // “打开一页也先发一帧”：打开之后最多等这么久页面变第一回——打开一页比点一下慢，头一段数据要绕几圈（地图页这类一回上百个接口的，画出来要一秒多）；和等静止同时看，先静止了就不等它（见 hello）
 
 class CaptureChannel {
   constructor(engine, answer, log) {
@@ -79,7 +80,26 @@ class CaptureChannel {
     //   （解冻之后排着的定时器会跑，不去陪它等：等它静止，一直在动的页面比重新打开还慢）
     const inPlace = !!(this.sess.reused && c.fresh !== true && this.sess.at(page));
     let shot = inPlace ? this.sess.lastSnapshot() : null;
-    if (!inPlace) { await this.sess.goto(); await this.sess.settle(); } // 单页应用先是骨架，数据经宿主喂回来才上屏
+    if (!inPlace) {
+      await this.sess.goto(); // 单页应用先是骨架，数据经宿主喂回来才上屏
+      if (c.early === true && typeof this.sess.changed === 'function' && typeof this.sess.noteDom === 'function') {
+        // 打开一页也先发一帧（RBI_EARLY_OPEN，宿主要了才做）：页面打开之后先记下此刻的样子当基准，和等静止同时看——页面变了、稳了一会儿（见 lib/capture.js 的 changed），
+        //   就先拍一张、标着 early 发出去，然后照常等静止、拍停稳的那一张。页面在 EARLY_OPEN_WAIT_MS 里没变、或者先静止了：不拍，和没要一样
+        await this.sess.noteDom();
+        const gate = { done: false };
+        const settling = this.sess.settle();
+        const looking = Promise.resolve().then(() => this.sess.changed(EARLY_OPEN_WAIT_MS, gate)).then((moved) => ({ moved }), () => ({ moved: false })); // 看的时候出了错：就当没变
+        const first = await Promise.race([settling.then(() => null, () => null), looking]); // 先静止了：不等先发的那一张了
+        if (first && first.moved) {
+          const es = await this.sess.snapshot();
+          if (this.closed) return;
+          this.emit(Object.assign({ type: 'dom-snapshot', early: true, path: es.path }, pick(es)));
+        }
+        gate.done = true; // 不论哪一边先到：先发一帧这边不看了
+        await settling;
+        if (this.closed) return;
+      } else await this.sess.settle();
+    }
     if (this.closed) return;
     shot = shot || await this.sess.firstSnapshot();
     if (this.closed) return;

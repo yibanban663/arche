@@ -135,6 +135,8 @@ const WARM_CAPTURE_CALLS = int('RBI_PREFETCH_CAPTURE_CALLS', 40); // 一页一�
 const WARM_RENEW_MS = 1500; // 先备着的那一页只剩不到这么点儿时间了：预取时不拿它凑数，重新填、重新收（访客从看到页到点常常要一秒上下，剩得太少的给他也用不上；固定脚本手里那一份快到期时要的新的一份也才来得及）
 const EARLY_FRAME = process.env.RBI_EARLY_FRAME === '1'; // 页内点按先发一帧：带着操作的那一次，操作之后页面头一回变了、稳了一小会儿，就先把那一张发给访客（答应里带 early 和 follow），
                                                          // 停稳的那一张随后给（固定脚本拿着 follow 来要，见 follows）。缺省关：等到页面静止、只给那一张
+const EARLY_OPEN = process.env.RBI_EARLY_OPEN === '1'; // 打开一页也先发一帧：他自己要一页、这一页要现收（没有样子可填）的那一回，页面一打开、变了、稳了一小会儿，就先把那一张给他
+                                                       // （/rbi/page 的答应里带 early 和 follow；整页打开时文档里多一行 rbi-early 带着票），停稳的那一张随后给。缺省关
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const TYPE_PAUSE_ASKED = whole('RBI_TYPE_PAUSE_MS', 0), TYPE_PAUSE_MS = TYPE_PAUSE_ASKED >= 100 ? Math.min(5000, TYPE_PAUSE_ASKED) : 0; // 输入停顿：访客在框里输字，停了这么久就交给边缘（毫秒，100–5000；小于 100 的当没给）。不给：固定脚本停 0.7 秒才交，和以前一模一样；
                                                                                                                                                // 给了才在文档里写一行 rbi-type-pause，固定脚本照它计时，而且输入法还在组字的时候不计时、组完再计时（见 public/rbi.js 的输入）。缺省关
@@ -389,7 +391,7 @@ function collect(job) {
     };
     chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage);
     timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
-    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls, early: job.onEarly ? true : undefined } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）；early：打开一页也先发一帧（页面打开之后变了、稳了一会儿就先拍一张标着 early 来，见 service/channel.js 的 hello）
   });
 }
 
@@ -562,11 +564,11 @@ function attrText(s) {
 function stylesOf(css) {
   return String(css || '').split('/*__xy_css_segment_v76__*/').map((s) => s.trim()).filter(Boolean).map((s) => '<style data-rbi="1">' + s.replace(/<\/style/gi, '<\\/style') + '</style>').join('\n');
 }
-function documentFor(r, mode, held, real) { // real = 这一页是先替他收着备用的那一份时正文指纹（只有字母数字）：文档里多一行 rbi-real，固定脚本隔一小会儿自己再要一份（见 public/rbi.js 的 refresh）
+function documentFor(r, mode, held, real, earlyToken) { // real = 这一页是先替他收着备用的那一份时正文指纹（只有字母数字）：文档里多一行 rbi-real，固定脚本隔一小会儿自己再要一份（见 public/rbi.js 的 refresh）；earlyToken = 这一份是打开一页先发的那一帧（RBI_EARLY_OPEN）：多一行 rbi-early 带着票，固定脚本拿着它去要停稳的那一张
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -697,7 +699,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
     job.callsKey = roleOf(session) + '|' + shape(full.split('?')[0]);
     Object.assign(job, callLogLib.plan(callLog, job.callsKey, { long: QUIET_LONG_MS, short: QUIET_SHORT_MS, base: QUIET_MS }));
   }
-  if (early && his && list.length) job.onEarly = (shot) => { try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME）：操作之后头一张变了的样子交给要它的那一位（见 /rbi/act）。净化不了的那一张就算了，照旧等停稳的
+  if (early && his) job.onEarly = (shot) => { try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME / RBI_EARLY_OPEN）：操作之后、或者打开之后头一张变了的样子交给要它的那一位（见 /rbi/act、/rbi/page）。净化不了的那一张就算了，照旧等停稳的
   const mine = his ? keptPage(session) : null; // 他留着的那一页
   if (his) {
     job.keep = true;
@@ -1405,7 +1407,8 @@ const server = http.createServer(async (req, res) => {
       if (b.back === true) { const left = leftPage(session, want); if (left) return sendBuffer(res, req, 200, left.text, JSON_HEADERS, once(left.holder)); } // 浏览器的前进、后退回到他留着的那一页：上一次那一份原样再给他，不找引擎
       const tReq = Date.now();
       if (session && p === '/rbi/act' && session.preparing && session.preparing.full === want.split('#')[0]) await session.preparing.promise.catch(() => {}); // 正替他备着一页：等它收完，这一下接着用留着的那一页（见 preparePage）
-      const first = EARLY_FRAME && p === '/rbi/act' && session && actions.length ? { take: null } : null; // 先发一帧的那一位（RBI_EARLY_FRAME，见 collectPage）：只有他自己带着操作来的这一回
+      const openEarly = EARLY_OPEN && p === '/rbi/page' && session && !actions.length && !early && b.warm !== true && b.refresh !== true && b.prepare !== true && b.back !== true && typeof b.follow !== 'string'; // 打开一页也先发一帧（RBI_EARLY_OPEN）：他自己要一页、这一页要现收的那一回（预取来的、刷新、预取都不算）
+      const first = (EARLY_FRAME && p === '/rbi/act' && session && actions.length) || openEarly ? { take: null } : null; // 先发一帧的那一位（RBI_EARLY_FRAME / RBI_EARLY_OPEN，见 collectPage）：页内带着操作的、打开一页的
       const asking = pageFor(session, want, actions, pre, first);
       asking.catch(() => {}); // 先发一帧给出去了、停稳的那一张没人来要：它收完、收不成，都不落成没人接的错
       let got = early ? { got: early.got } : first ? await raceFirst(asking, first) : { got: await asking };
@@ -1452,7 +1455,24 @@ const server = http.createServer(async (req, res) => {
     // 刷新（浏览器自己带着 max-age=0 / no-cache 来要）：不给他先收着备用的那一份，照常重新收——他要的就是现在的
     const early = /no-cache|max-age=0/i.test(String(req.headers['cache-control'] || '')) ? null : warmedReal(session, p + u.search); // 这一页正好是先替他收着备用的那一份（见 warmedReal）：就是它，不重新收
     const tDoc = Date.now();
-    const got = early ? early.got : await pageFor(session, p + u.search, []);
+    const first = EARLY_OPEN && !early ? { take: null } : null; // 打开一页也先发一帧（RBI_EARLY_OPEN）：整页打开、这一页要现收的那一回
+    const asking = first ? pageFor(session, p + u.search, [], null, first) : null;
+    if (asking) asking.catch(() => {}); // 先发的那一张给出去了、停稳的那一张没人来要：它收完、收不成，都不落成没人接的错
+    let got = early ? { got: early.got } : first ? await raceFirst(asking, first) : { got: await pageFor(session, p + u.search, []) };
+    if (got.first) { // 打开之后头一张变了的样子先到：文档就是它（多一行 rbi-early 带着票），停稳的那一张收在 asking 里，固定脚本拿着票来要（见 followNote）
+      const page = await got.first.catch(() => null);
+      if (page) {
+        const token = newId(12);
+        followNote(session, token, asking, page);
+        stats.early++;
+        noteDoc(session, p + u.search, page);
+        if (process.env.RBI_DEBUG === '1') log('early', shape(p).slice(0, 80), 'ms=' + (Date.now() - tDoc), 'actions=0', 'doc=1', 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
+        const doc = Buffer.from(documentFor(page, 'page', page.held, null, token), 'utf8');
+        return sendHtml(res, req, doc, shape(String(page.path || p).split('?')[0]), onceOn({}, 'docGz'));
+      }
+      got = { got: await asking };
+    }
+    got = got.got;
     if (process.env.RBI_DEBUG === '1') log('doc', shape(p), 'ms=' + (Date.now() - tDoc), 'filled=' + (got && got.r && got.r.filled ? 1 : 0), 'early=' + (early ? 1 : 0), 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 整页打开取这一页用了多久（排查用：只有路径形态和数）
     if (got && got.r) noteDoc(session, p + u.search, got.r);
     if (early) { // 文档里多一行 rbi-real：固定脚本隔一小会儿自己再要一份，那一份才留页
