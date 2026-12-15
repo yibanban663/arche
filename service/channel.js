@@ -7,16 +7,19 @@
 //   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage, again?, fresh?, quiet?, expectCalls? } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）；quiet 是这一次的静止窗口（毫秒），不给就是引擎自己的；
 //                                                                                          expectCalls 是这一页往常有几个数据请求，到了这个数静止窗口换成短的（引擎的 quietShortMs）
 //                 dom { kind, path | id, value, more? } / key { key, text, action, more? }                      一次操作。more: true = 后面还有一步：这一步带出来的数据请求都回来了，那一步才做
-//                 collect { id, wait }                                                        等页面静止（不少于 wait 毫秒，也不少于这一次的静止窗口）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
+//                 collect { id, wait, early? }                                                等页面静止（不少于 wait 毫秒，也不少于这一次的静止窗口）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
+//                                                                                          early: true（id 不是 0）= 先发一帧：操作之后页面头一回变了就先拍一张、标着 early 发出去，然后再照常等静止、拍停稳的那一张
 //                 release { keep? }                                                           放手；keep: true 这一页留给同一个人的下一次收页
-//   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, timing, kept? }
+//   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, timing, kept?, early? }
 //                 sync-ready { kept? }   collect-done { id, ok, settled, path }   error { code }
 //   kept: true 只在接着用他留着的那一页、而且没有重新打开时带：这一页上之前做过什么，宿主那边记得的是对的
+//   early: true 只在“先发一帧”的那一张上带：它后面还有停稳的那一张，宿主别把它当成结果
 //   live: 这一页开过几条实时连接（WebSocket；引擎拦不住，只数着，见 lib/capture.js 文件开头）：只有个数
 //   timing: 到这一张为止各段用了多少毫秒（见 lib/capture.js 的 timing）：只有整数，原样带过去
 // 页面里的数据请求不发给源站，交给 answer(job, page, call)：宿主拿真凭证去取，把答复喂回来；返回空值页面就收到 403。
 // 这一层不碰网络：消息都是对象，边缘把引擎开在自己进程里的时候直接调 message()。
 const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType', 'live', 'timing'];
+const EARLY_WAIT_MS = 800; // “先发一帧”：操作之后最多等这么久页面变第一回（变了还要稳一小会儿，见 lib/capture.js 的 changed）；不变就不先发
 
 class CaptureChannel {
   constructor(engine, answer, log) {
@@ -92,7 +95,23 @@ class CaptureChannel {
       this.emit({ type: 'collect-done', id: m.id, ok: true, settled: 'quiet', path: this.sess.shotPath });
       return;
     }
-    const settled = await this.sess.settle(m.wait);
+    // 先发一帧（宿主要了才做：collect 带 early，见文件开头）：和等着页面静止同时看——操作之后页面头一回变了、又稳了一会儿（见 lib/capture.js 的 changed），
+    //   就先拍一张、标着 early 发出去，访客手上先动起来；然后照常等静止、拍停稳的那一张。
+    //   页面在 EARLY_WAIT_MS 里没变、或者先静止了（停稳的那一张马上就到）：不拍，和没要一样，停稳的那一张也不为这个多等。
+    //   先发的那一张不让停稳的那一张晚到多少：只是多拍一张的工夫
+    const gate = { done: false };
+    const settling = this.sess.settle(m.wait);
+    if (m.early === true && typeof this.sess.changed === 'function') {
+      const looking = Promise.resolve().then(() => this.sess.changed(EARLY_WAIT_MS, gate)).then((moved) => ({ moved }), () => ({ moved: false })); // 看的时候出了错：就当没变
+      const first = await Promise.race([settling.then(() => null, () => null), looking]); // 先静止了：不等先发的那一张了
+      if (first && first.moved) {
+        const shot = await this.sess.snapshot();
+        if (this.closed) return;
+        this.emit(Object.assign({ type: 'dom-snapshot', early: true, path: shot.path }, pick(shot)));
+      }
+    }
+    gate.done = true; // 不论哪一边先到：先发一帧这边不看了
+    const settled = await settling;
     const shot = await this.sess.snapshot();
     if (this.closed) return;
     this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));

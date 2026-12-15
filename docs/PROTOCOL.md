@@ -26,8 +26,9 @@ sequenceDiagram
   C-->>E: dom-snapshot（页面静止之后）
   C-->>E: sync-ready { kept? }
   E->>C: dom / key（访客的操作）
-  E->>C: collect { id, wait }
-  C-->>E: dom-snapshot
+  E->>C: collect { id, wait, early? }
+  C-->>E: dom-snapshot（early: true——操作之后页面刚变了、稳了一小会儿的样子；宿主要了才有）
+  C-->>E: dom-snapshot（页面静止之后）
   C-->>E: collect-done { id, ok, settled, path }
   E->>C: release { keep? }
 ```
@@ -39,7 +40,7 @@ sequenceDiagram
 | `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage, again?, fresh?, quiet?, expectCalls? }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED`。`collector.quiet`：这一次收页的静止窗口（毫秒）；不给就是引擎自己的。`collector.expectCalls`：这一页往常有几个数据请求（只有个数）；还没到这个数，静止窗口是引擎的长窗口（`quietLongMs`，没开就是平常的）。`collector.again: true`：接着用这个会话号留着的那一页。它正停在 `path` 上：不打开、不等、不拍，解冻之后第一张就是它冻起来之前拍的最近那一张（回话里带 `kept`）；停在别处，先把它打开到 `path`。`collector.fresh`：接着用的时候也先把它打开到 `path`，从头做起——宿主要在新打开的这一页上对骨架，或者要把一串操作从头重放 |
 | `dom` | `kind, path?, id?, value?, more?` | 一次操作：`click`、`input`、`change`。有结构位置就用位置，没有就用编号。`more: true`：后面还有一步——这一步带出来的数据请求都回来了再做下一步 |
 | `key` | `key, text?, action?, more?` | 一次按键；`action: 'up'` 是抬起。`more` 同上 |
-| `collect` | `id, wait` | 等页面静止（至少 `wait` 毫秒）再拍一张。`id: 0` 是边缘核对骨架的那一次：第一张拍了之后页面没再动过（元素的次序没变、中间没有做过操作、没有数据请求在途或者刚回来）就不再等、不再拍，只回 `collect-done`，边缘拿第一张核对 |
+| `collect` | `id, wait, early?` | 等页面静止（至少 `wait` 毫秒）再拍一张。`id: 0` 是边缘核对骨架的那一次：第一张拍了之后页面没再动过（元素的次序没变、中间没有做过操作、没有数据请求在途或者刚回来）就不再等、不再拍，只回 `collect-done`，边缘拿第一张核对。`early: true`（`id` 不是 0）：先发一帧——和等着静止同时看，操作之后页面头一回变了、又稳了一小会儿（没有数据请求在途、刚回来），先拍一张、带 `early` 发出去，然后照常等静止、拍停稳的那一张；页面在 0.8 秒里没变，或者已经静止了（停稳的那一张马上就到），就不多拍这一张 |
 | `release` | `keep?` | 放手：这一页关掉。`keep: true`：这一页冻着留给这个会话号（服务得开着 `RBI_KEEP_PAGE_MS`）；到时间就关，新来的收页不够用时也先关它，留不成照样关。只给访客自己的页说留 |
 
 同一条连接上的消息按来的先后处理：操作先于后面那一次拍。
@@ -48,7 +49,7 @@ sequenceDiagram
 
 | type | 字段 | 用途 |
 |---|---|---|
-| `dom-snapshot` | `path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, timing, kept?` | 一份没有源站脚本的文档。每一次收页的每一张都带样式（这里不留会话状态）。`kept: true` 只出现在接着用他留着的那一页、而且没有重新打开的时候：这一张就是上一次的那一张，这一页上之前替他做过的操作都还在。`live` 是这一页开过几条实时连接（WebSocket；引擎拦不住，只数着），只有个数。`timing` 是到这一张为止各段用了多少毫秒（只有整数，见 [API.md](API.md)“拿到的文档”），原样带过去 |
+| `dom-snapshot` | `path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, timing, kept?, early?` | 一份没有源站脚本的文档。每一次收页的每一张都带样式（这里不留会话状态）。`kept: true` 只出现在接着用他留着的那一页、而且没有重新打开的时候：这一张就是上一次的那一张，这一页上之前替他做过的操作都还在。`early: true` 只出现在“先发一帧”的那一张上（见 `collect` 的 `early`）：它后面还有停稳的那一张，宿主别把它当成结果。`live` 是这一页开过几条实时连接（WebSocket；引擎拦不住，只数着），只有个数。`timing` 是到这一张为止各段用了多少毫秒（只有整数，见 [API.md](API.md)“拿到的文档”），原样带过去 |
 | `sync-ready` | `kept?` | 第一张已经发了。`kept` 同上 |
 | `collect-done` | `id, ok, settled, path` | `collect` 做完了。`settled` 是 `quiet`（页面静止了）或 `timeout`（等满了） |
 | `error` | `code, terminal?` | `COLLECTOR_DENIED`（没给够东西，带 `terminal`）、`LIMIT`（同时在收的页到了上限）、`NAVIGATION_BLOCKED`（要的地址或源站跳去的地方不在许可的源里）、`TIMEOUT`（哪一步没在时限内完成）、`SNAPSHOT`（拍不出文档）、`CLOSED`（引擎已经关了）、`CAPTURE_FAILED`（别的错）。出错之后这一页就关了 |
@@ -57,7 +58,7 @@ sequenceDiagram
 
 1. 收到第一张 `dom-snapshot`：没有操作要转、也不要求多等，这一张就是结果，放手。
 2. 否则等到 `sync-ready`：访客手上是填好的页面时先 `collect { id: 0, wait: 200 }`，拿他真实的页面对一对骨架（页面没动过就是第一张，动过才再拍一张）；对得上再转操作，对不上把真实页面给他、操作丢掉。
-3. 转操作（`dom`、`key`），然后 `collect { id: 1, wait: 300 }`；`collect-done` 之后拿最近一张。
+3. 转操作（`dom`、`key`），然后 `collect { id: 1, wait: 300 }`（开着 `RBI_EARLY_FRAME`、这一位要先发一帧的带 `early: true`）；`collect-done` 之后拿最近一张。带 `early` 的那一张不当结果：先给访客换上，停稳的那一张随后再给。
 4. `release`（访客自己的页收成了带 `keep: true`）。
 
 ## 页面里的数据请求
