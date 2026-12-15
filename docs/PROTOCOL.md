@@ -23,6 +23,8 @@ sequenceDiagram
   O-->>E: 数据
   E-->>C: { status, headers, body }
   C-->>O: 喂回页面
+  E->>C: hello { collector: { …, early? } }
+  C-->>E: dom-snapshot（early: true——打开之后页面刚变了、稳了一小会儿的样子；宿主要了才有）
   C-->>E: dom-snapshot（页面静止之后）
   C-->>E: sync-ready { kept? }
   E->>C: dom / key（访客的操作）
@@ -37,7 +39,7 @@ sequenceDiagram
 
 | type | 字段 | 用途 |
 |---|---|---|
-| `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage, again?, fresh?, quiet?, expectCalls? }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED`。`collector.quiet`：这一次收页的静止窗口（毫秒）；不给就是引擎自己的。`collector.expectCalls`：这一页往常有几个数据请求（只有个数）；还没到这个数，静止窗口是引擎的长窗口（`quietLongMs`，没开就是平常的）。`collector.again: true`：接着用这个会话号留着的那一页。它正停在 `path` 上：不打开、不等、不拍，解冻之后第一张就是它冻起来之前拍的最近那一张（回话里带 `kept`）；停在别处，先把它打开到 `path`。`collector.fresh`：接着用的时候也先把它打开到 `path`，从头做起——宿主要在新打开的这一页上对骨架，或者要把一串操作从头重放 |
+| `hello` | `dpr, w, h, path, lang, langs?, tz, collector: { sid, job, storage, again?, fresh?, quiet?, expectCalls?, early? }` | 开一页。必须是第一条。`collector.storage` 是宿主给的本地存储（里面是替身凭证）；`job` 是边缘给这次收页的编号，数据请求按它找回；`sid` 是会话号。缺了任务号、会话号、存储的不开页：回 `error COLLECTOR_DENIED`。`collector.quiet`：这一次收页的静止窗口（毫秒）；不给就是引擎自己的。`collector.expectCalls`：这一页往常有几个数据请求（只有个数）；还没到这个数，静止窗口是引擎的长窗口（`quietLongMs`，没开就是平常的）。`collector.early: true`：打开一页也先发一帧（`RBI_EARLY_OPEN`）——页面打开之后先记下那一刻的样子当基准，和等静止同时看，变了、稳了一会儿就先拍一张、带 `early` 发出去，然后照常等静止、拍停稳的那一张（同 `collect` 的 `early`，只是不等操作）。`collector.again: true`：接着用这个会话号留着的那一页。它正停在 `path` 上：不打开、不等、不拍，解冻之后第一张就是它冻起来之前拍的最近那一张（回话里带 `kept`）；停在别处，先把它打开到 `path`。`collector.fresh`：接着用的时候也先把它打开到 `path`，从头做起——宿主要在新打开的这一页上对骨架，或者要把一串操作从头重放 |
 | `dom` | `kind, path?, id?, value?, more?` | 一次操作：`click`、`input`、`change`。有结构位置就用位置，没有就用编号。`more: true`：后面还有一步——这一步带出来的数据请求都回来了再做下一步 |
 | `key` | `key, text?, action?, more?` | 一次按键；`action: 'up'` 是抬起。`more` 同上 |
 | `collect` | `id, wait, early?` | 等页面静止（至少 `wait` 毫秒）再拍一张。`id: 0` 是边缘核对骨架的那一次：第一张拍了之后页面没再动过（元素的次序没变、中间没有做过操作、没有数据请求在途或者刚回来）就不再等、不再拍，只回 `collect-done`，边缘拿第一张核对。`early: true`（`id` 不是 0）：先发一帧——和等着静止同时看，操作之后页面头一回变了、又稳了一小会儿（没有数据请求在途、刚回来），先拍一张、带 `early` 发出去，然后照常等静止、拍停稳的那一张；页面在 0.8 秒里没变，或者已经静止了（停稳的那一张马上就到），就不多拍这一张 |

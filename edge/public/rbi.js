@@ -14,6 +14,8 @@
   var EAGER = META('rbi-prefetch-eager') === '1'; // 不等鼠标（docs/EDGE.md“预取”）：边缘开着，一页换上来就把这一页上的去处挨个要来备着（见 warmLinks）
   var MORPH = META('rbi-morph') === '1'; // 原地换（docs/EDGE.md“原地换”）：边缘开着，还在这一页的操作回来时不整页换，对着手上的改（见 swap）
   var REALDOC = /^1;([A-Za-z0-9]{1,32})$/.exec(META('rbi-real')); // 这一份文档是边缘先替他收着备用的那一页（后面是它的正文指纹）：隔一小会儿自己再要一份（见 refresh）
+  var EARLYDOC = /^([A-Za-z0-9]{1,32})$/.exec(META('rbi-early')); // 这一份文档是打开一页先发的那一帧（RBI_EARLY_OPEN，后面是票）：拿着票去要停稳的那一张（见 follow）
+  if (EARLYDOC) { var em = document.querySelector('meta[name="rbi-early"]'); if (em && em.parentNode) em.parentNode.removeChild(em); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
   var PAUSE = /^(\d{2,5})$/.exec(META('rbi-type-pause')); // 输入停顿（docs/EDGE.md“输入停顿”）：边缘说输字停了多久交给它。没有这一行：停 0.7 秒，和以前一样
   var TYPE_PAUSE = PAUSE ? Number(PAUSE[1]) : 700, TYPE_SAFE = !!PAUSE; // TYPE_SAFE：新的做法——输入法还在组字的时候不计时，组完再计时（见输入那一段）
   var PREPARE_ON = META('rbi-prepare') === '1'; // 落页备真页（docs/EDGE.md“落页备真页”）：边缘开着，落在照样子填的一页上之后隔一小会儿，叫边缘替他先收一页留着（见 prepare）
@@ -195,6 +197,7 @@
       if (queued) return; // 他又要去别处了：这一页换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
       apply(o.j, [], nav);
+      if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, []); // 打开一页也先发一帧（RBI_EARLY_OPEN）：手上先换上这一张，停稳的那一张拿着票去要（见 follow）
       if (o.j.real === true) refresh(p, { at: Date.now(), j: o.j }); // 这一份是边缘先替他收着备用的（真收下来的，没拿样子填）：换上去之后悄悄再要一份（见 refresh）
       else if (PREPARE_ON) prepare(p); // 照样子填的：隔一小会儿叫边缘替他先备一页真页留着（见 prepare）
     }).catch(function () { fail(); }).then(next);
@@ -729,6 +732,7 @@
     if (now.split('#')[0] === base.split('#')[0]) return;
     go(now, 'replace', true);
   });
-  if (REALDOC) refresh(base.split('#')[0], { at: Date.now(), j: { real: true, h: REALDOC[1] } }); // 整页打开拿到的就是边缘先替他收着备用的那一页：和点链接换上来的一样，隔一小会儿、还停在这一页、什么都没做，悄悄再要一份
+  if (EARLYDOC) follow(EARLYDOC[1], []); // 整页打开拿到的就是打开一页先发的那一帧：拿着票去要停稳的那一张（见 follow）
+  else if (REALDOC) refresh(base.split('#')[0], { at: Date.now(), j: { real: true, h: REALDOC[1] } }); // 整页打开拿到的就是边缘先替他收着备用的那一页：和点链接换上来的一样，隔一小会儿、还停在这一页、什么都没做，悄悄再要一份
   else if (PREPARE_ON) prepare(base.split('#')[0]); // 整页打开拿到的是照样子填的：隔一小会儿叫边缘替他先备一页真页留着（见 prepare）
 })();
