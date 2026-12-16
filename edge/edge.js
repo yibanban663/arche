@@ -32,7 +32,8 @@ const { createTidyPool } = require('./lib/tidy-pool');
 const cssImports = require('./lib/cssimports');
 const createRoleShapes = require('./lib/roles');
 const navfp = require('./lib/navfp');
-const { makeIsId, shapeWith, toPatterns } = require('./lib/ids');
+const { makeIsId, shapeWith, shapeWithGiven, toPatterns } = require('./lib/ids');
+const offeredLib = require('./lib/offered');
 const callLogLib = require('./lib/calls');
 
 // —— 这个站点的几样东西：地址、登录、登录结果里怎么取出角色、空壳路径。在一个配置模块里（RBI_SITE 给它的路径）——
@@ -183,6 +184,13 @@ class Fail extends Error { constructor(status, msg) { super(msg); this.status = 
 const isStar = makeIsId(process.env.RBI_ID_STYLES === '1', SITE.ids);
 // 路径的形态：编号的段落记成 *（/projects/proj_12 → /projects/*）。清单按形态记
 const shape = shapeWith(isStar);
+// 编号不用人写（RBI_ID_OFFERED，见 lib/offered.js）：认法认不出的一段，是这个站自己交给这个人的，就当它是编号。缺省关：认不出的照旧不算
+const OFFERED = process.env.RBI_ID_OFFERED === '1';
+const offered = OFFERED ? offeredLib.createOffered() : null;
+// 这一个人的路径形态：这个站交给他的、像编号的那几段也算编号。没开、没登录：就是认法说的算
+const shapeOf = (owner, p) => { const set = OFFERED && owner ? offered.set(owner) : null; return set ? shapeWithGiven(isStar, set)(p) : shape(p); };
+// 这一份发给访客了：页面链接里像编号的那几段记成这个站交给他的（只记开着的、登录了的）
+function noteGiven(session, r) { if (OFFERED && session && r && typeof r === 'object' && typeof r.html === 'string') offered.page(session.owner, r.html); }
 // 访客要的页面：只收单个 / 开头、没有反斜杠与协议的路径，连 ?查询 与 #锚点 一起带回
 function safePath(wanted) {
   const s = String(wanted || '/');
@@ -213,6 +221,8 @@ const saveManifest = () => {
   }, 500);
 };
 const bump = (bag, key, extra) => { const e = bag[key] || (bag[key] = { n: 0 }); e.n++; if (extra) Object.assign(e, extra); };
+// 动作预取只在没有写接口时工作（见 /rbi/act 的 warm）：清单里放行了不是读的接口，或者开着侦察（什么都转）
+function writesAllowed() { return manifest.learn || Object.keys(manifest.rules).some((k) => !/^(GET|HEAD|OPTIONS) /.test(k)); }
 // 给不给这一页。登录之后先看这个角色：有这一页的样子，或者从自己的页面上走得到；再看清单。
 // 清单是用某个角色学出来的，不能因此让别的角色走那一页；没有这个角色的样子就不给，不拿别的角色的样子去填。
 // reach = 这一次是“打开一页”（不带操作、不是预取）。开着直达兜底（RBI_REACH）时，清单里有、这个角色却没走过的页，这种请求放他按人收一次
@@ -829,7 +839,9 @@ function docOf(session, id) { // 他手上这一份的编号 → 边缘手里那
   return byNumber ? byNumber.r : null;
 }
 function noteSent(session, r) { // 这一份发给访客了：记在他的会话里，他下一次可以拿它当底
-  if (!DELTA || !session || !r || typeof r !== 'object' || typeof r.html !== 'string') return;
+  if (!session || !r || typeof r !== 'object' || typeof r.html !== 'string') return;
+  noteGiven(session, r);
+  if (!DELTA) return;
   if (!r.id) r.id = newId(10);
   if (!session.docs) session.docs = new Map();
   session.docs.delete(r.id);
@@ -1022,13 +1034,13 @@ async function collectRecorded(actor, full, actions, perturb, opts) {
 async function fetchJson(session, url, held) {
   if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//')) return null;
   const u = new URL(url, 'http://x');
-  const rule = 'GET ' + shape(u.pathname);
+  const rule = 'GET ' + shapeOf(session.owner, u.pathname);
   if (held && !SITE.shellRules.includes(rule)) return null;
   if (!manifest.learn && !manifest.rules[rule] && !pagecalls.anyAllows(manifest, rule)) return null; // 全局清单，或任何一页在收页时自己请求过
   if (manifest.learn) { bump(manifest.rules, rule); saveManifest(); }
   const up = await upstream('GET', u.pathname + u.search, { headers: { accept: 'application/json, */*', authorization: 'Bearer ' + session.token } });
   if (!up || up.status !== 200) return null;
-  try { const j = JSON.parse(up.body.toString('utf8')); return j && typeof j === 'object' ? j : null; } catch (e) { return null; }
+  try { const j = JSON.parse(up.body.toString('utf8')); if (OFFERED) offered.answer(session.owner, j); return j && typeof j === 'object' ? j : null; } catch (e) { return null; } // 编号不用人写：照样子填页时转给他的答复，也是这个站交给他的
 }
 // 模板账号：由边缘进程的环境变量提供，一对角色一组 {"<角色>": [{"username": "…", "password": "…"}, {…}]}。
 // 不写进仓库、清单、日志、样子文件或文档；也不拿访客刚提交的密码来当模板
@@ -1164,7 +1176,7 @@ async function answerData(jobId, call) {
   let u;
   try { u = new URL(String(call && call.url)); } catch (e) { return { deny: true, status: 403 }; }
   const method = String(call.method || 'GET').toUpperCase();
-  const key = method + ' ' + shape(u.pathname);
+  const key = method + ' ' + shapeOf(job.owner, u.pathname); // 编号不用人写：这个站交给他的像编号的那几段，在这里记成 *（清单、计数里都不带编号本身）
   stats.calls++;
   counters[key] = (counters[key] || 0) + 1;
   let why = null;
@@ -1189,6 +1201,7 @@ async function answerData(jobId, call) {
   if (job.perturb && /^(GET|HEAD)$/.test(method) && up.status === 200 && !/^(?:image|font|audio|video|model)\//i.test(String(up.headers['content-type'] || ''))) out = job.perturb.body(out); // 换了数据收的那一遍：交给页面的答复换成假数据，源站那边不变
   if (process.env.RBI_DEBUG === '1') { let shapeKeys = ''; try { shapeKeys = up.headers['content-type'].includes('json') ? Object.keys(JSON.parse(up.body.toString('utf8'))).join(',').slice(0, 80) : ''; } catch (e) { shapeKeys = 'non-json'; } log('call', key, up.status, up.body.length, shapeKeys); }
   if (!job.held && job.rules) job.rules.add(key); // 这一页这一次转过的接口：收页结束时记到页名下（见 recordPageCalls）
+  if (OFFERED && job.owner && /^(GET|HEAD)$/.test(method) && up.status === 200 && /json/i.test(String(up.headers['content-type'] || ''))) offered.json(job.owner, out); // 编号不用人写：转给他的答复里像编号的值，是这个站交给他的
   if (manifest.learn && !job.held) { // 侦察：同时记进全局清单
     bump(manifest.rules, key, { lastStatus: up.status });
     saveManifest();
@@ -1496,6 +1509,7 @@ const server = http.createServer(async (req, res) => {
       //   写操作照旧；预取带值的操作（输入）不做；同一会话同时只预跑一回，真点下来时先等它跑完。
       if (p === '/rbi/act' && b.warm === true) {
         if (!ACT_PREFETCH || !session || !actions.length || actions.some((a) => a && a.value !== undefined) || session.warmAct) return sendEmpty(res);
+        if (writesAllowed()) { stats.actWarmSkip = (stats.actWarmSkip || 0) + 1; return sendEmpty(res); } // 清单里有写接口（或者开着侦察、什么都转）：不预跑。预跑的是点击，点下去页面做不做写操作边缘事先不知道——鼠标停上去就可能真的写下去。真点了照旧回放
         const tWarm = Date.now();
         session.warmAct = (async () => {
           try {
@@ -1588,7 +1602,7 @@ const server = http.createServer(async (req, res) => {
     }
     got = got.got;
     if (process.env.RBI_DEBUG === '1') log('doc', shape(p), 'ms=' + (Date.now() - tDoc), 'filled=' + (got && got.r && got.r.filled ? 1 : 0), 'early=' + (early ? 1 : 0), 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 整页打开取这一页用了多久（排查用：只有路径形态和数）
-    if (got && got.r) noteDoc(session, p + u.search, got.r);
+    if (got && got.r) { noteDoc(session, p + u.search, got.r); noteGiven(session, got.r); }
     if (early) { // 文档里多一行 rbi-real：固定脚本隔一小会儿自己再要一份，那一份才留页
       if (!got.docReal) got.docReal = Buffer.from(documentFor(got.r, 'page', got.r.held, hashOf(got.r.html), null, docNumberOf(session, got.r)), 'utf8');
       return sendHtml(res, req, got.docReal, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docRealGz'));

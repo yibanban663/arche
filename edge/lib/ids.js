@@ -23,17 +23,24 @@ function makeIsId(styles, patterns) {
   const extra = (Array.isArray(patterns) ? patterns : []).map(toPattern).filter(Boolean);
   return (seg) => BASE.test(seg) || (!!styles && MIXED.test(seg) && /[A-Za-z]/.test(seg) && /[0-9]/.test(seg)) || extra.some((r) => r.test(seg));
 }
-// 路径的形态：编号的段落记成 *（/projects/proj_12 → /projects/*）。一段先按解码后的写法看。查询、锚点由调用方先去掉
+// 路径的形态：编号的段落记成 *（/projects/proj_12 → /projects/*）。一段先按解码后的写法看。查询、锚点由调用方先去掉。
+//   只看头一个参数：有的地方拿它当 map 的回调，序号、整个数组会跟着传进来
 function shapeWith(isId) {
-  return (p) => {
-    const out = [];
-    for (const raw of String(p || '/').split('/')) {
-      if (!raw) continue;
-      let seg = raw;
-      try { seg = decodeURIComponent(raw); } catch (e) {}
-      out.push(isId(seg) ? '*' : seg);
-    }
-    return '/' + out.join('/');
-  };
+  return (p) => shaped(isId, p, null);
 }
-module.exports = { makeIsId, shapeWith, toPatterns };
+// 同上，另外把 given（一个集合）里的段落也当编号：这个站自己交给这个人的值（lib/offered.js，RBI_ID_OFFERED）。
+//   单独一个函数，上面那一个一个字不动
+function shapeWithGiven(isId, given) {
+  return (p) => shaped(isId, p, given);
+}
+function shaped(isId, p, given) {
+  const out = [];
+  for (const raw of String(p || '/').split('/')) {
+    if (!raw) continue;
+    let seg = raw;
+    try { seg = decodeURIComponent(raw); } catch (e) {}
+    out.push(isId(seg) || !!(given && typeof given.has === 'function' && given.has(seg)) ? '*' : seg);
+  }
+  return '/' + out.join('/');
+}
+module.exports = { makeIsId, shapeWith, shapeWithGiven, toPatterns };

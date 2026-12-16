@@ -3,7 +3,7 @@
 //   认不出的编号会让带编号的请求看起来像“没学过的接口”被拒（页面收到 403，多半显示成“没有权限”），带编号的页像“没走过的页”打不开。
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { makeIsId, shapeWith } = require('../../edge/lib/ids');
+const { makeIsId, shapeWith, shapeWithGiven } = require('../../edge/lib/ids');
 
 const plain = makeIsId(false);
 const shape = shapeWith(plain);
@@ -44,4 +44,23 @@ test('a named style that is not a usable regular expression is left out; a globa
   assert.equal(isId('projects'), true, 'and again: a g flag is not kept');
   assert.equal(makeIsId(false, 'not a list')('projects'), false, 'not a list: ignored');
   assert.equal(makeIsId(false, undefined)('proj_12'), true);
+});
+
+test('ids the site itself handed this person (RBI_ID_OFFERED, the edge keeps them per person): a shape function made with them counts them and only them; the plain one is untouched', () => {
+  const isId = makeIsId(false), plain = shapeWith(isId);
+  const handed = new Set(['q7Lm2Xy9', 'x-wwww1-zzzzzz-1734567890123']);
+  const shape = shapeWithGiven(isId, handed);
+  assert.equal(shape('/items/q7Lm2Xy9'), '/items/*');
+  assert.equal(shape('/items/x-wwww1-zzzzzz-1734567890123'), '/items/*', 'a style nobody named');
+  assert.equal(shape('/items/q7Lm2Xy9/settings'), '/items/*/settings', 'only that segment');
+  assert.equal(shape('/items/%71%37Lm2Xy9'), '/items/*', 'a segment is read decoded, then looked up');
+  assert.equal(shape('/items/kTmWqzRb'), '/items/kTmWqzRb', 'a value he was not handed');
+  assert.equal(shape('/projects/proj_12'), '/projects/*', 'the three default styles still count');
+  assert.equal(shapeWithGiven(isId, new Set())('/items/q7Lm2Xy9'), '/items/q7Lm2Xy9', 'he was handed nothing');
+  assert.equal(shapeWithGiven(isId, null)('/items/q7Lm2Xy9'), '/items/q7Lm2Xy9', 'no set');
+  // 老的那一个一个字没动：不知道这些值，也不看多传进来的参数（有的地方拿它当 map 的回调，序号、整个数组会跟着传进来）
+  assert.equal(plain('/items/q7Lm2Xy9'), '/items/q7Lm2Xy9', 'the plain one does not know them');
+  assert.deepEqual(['/items/q7Lm2Xy9', '/items/kTmWqzRb', '/items/q7Lm2Xy9'].map(plain), ['/items/q7Lm2Xy9', '/items/kTmWqzRb', '/items/q7Lm2Xy9'], 'through map: the index is not taken for a set');
+  assert.equal(plain('/items/q7Lm2Xy9', 1, ['x']), '/items/q7Lm2Xy9');
+  assert.equal(plain('/items/q7Lm2Xy9', handed), '/items/q7Lm2Xy9', 'a set passed to the plain one changes nothing');
 });
