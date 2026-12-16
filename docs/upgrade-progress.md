@@ -89,7 +89,20 @@
 - 填充路径并发没问题（合成页；真实页更大，预计 2 核下 p50 约 0.5–1s，需真实压测确认）；
 - 按人收的 503 来自**测试台 collector 并发 8 < edge MAX_PAR 14**（collector 满了直接回绝、不排队）——说明一条规则：**edge `MAX_PAR` 必须 ≤ collector `MAX_PAGES`**；186 是 14/16，不会这样；
 - 186 的 80 个按人收：14 并发 × 约 1.4s → 尾部约 8–9s（和 12/13 的 8.8s 对得上）；尾部的队超过 20s 会回 503，而 `RBI_RETRY_PAGE` 没开 → 回一段 JSON。
-- **真实 80 会话压测还没有跑**：`rw_load.sh` 需要 `METIS_USER/METIS_PW`（不落盘）。建议组：`fill20 fill80 hold20 person5 person10 person20 beacon10 type10 type20`。
+- **真实 80 会话压测还没有跑**（新构建）：`rw_load.sh` 需要 `METIS_USER/METIS_PW`（不落盘）。建议组：`fill20 fill80 hold20 person5 person10 person20 beacon10 type10 type20`。
+
+**12/13 旧构建的真实站点基线（同一套压测，fill80 = 80 人同时开 `/projects`）**：
+
+```
+wallMs=8863  n=80  min=498  p50=8811  p90=8828  p99=8839  max=8839
+statuses={200:80}  collects=0  cacheHits=0  busy=0
+edge-load CPU 峰值 185%，内存 569MB；机器可用内存最低 11.7GB
+```
+
+即：旧构建 80 个“人”同时开同一个已填好的列表页，中位 **8.8s**；新构建（预取/先发帧/重排/落盘等）还没在真实站点上测过同一组。**这是当前最重要的待测项。**
+
+**队列推算（186 现配置）**：`MAX_PAR=14`、`MAX_QUEUE=200`、`QUEUE_MAX_MS=20000`、`MAX_PAGES=16`。
+80 个按人收并发 → 14 个在跑，其余排队；按每个 ~1.4s 算，最后一个约等 **8–9s**；若个别页 >20s 会回 503。
 
 ### 4.3 并发风险
 
