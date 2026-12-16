@@ -150,6 +150,7 @@ const PREPARE_PAGE = process.env.RBI_PREPARE_PAGE === '1'; // 落页备真页：
                                                            // 他接下来的点按、输入接着用那一页、不用重新打开（见 preparePage）。缺省关
 const REACH = process.env.RBI_REACH === '1'; // 直达兜底：清单里有、这个角色还没走过的页，直接输地址来时按人收一次（见 pageAllowed）。缺省关
 const MORPH = process.env.RBI_MORPH === '1'; // 原地换：还在这一页的操作回来时，固定脚本不整页换，对着手上的改（见 public/rbi.js 的 swap）。缺省关
+const GO = process.env.RBI_GO === '1'; // 导航学习放宽：固定脚本把手上页面的骨架带回来（任何页都带），点击学习因此也能从按人收的页上发生。缺省关
 const SHAPE_TEXT = process.env.RBI_SHAPE_TEXT === '1'; // 样子里认“页面自己写出来的字”：格式化过的数字、列表行里照一个值写出来的字（见 docs/EDGE.md“页面自己写出来的字”）。缺省关：这些格子照旧留空
 const TEST_SESSIONS = process.env.RBI_TEST_SESSIONS === '1'; // 只在试运行（只绑回环）时有：压测用的会话接口
 const RETRY_PAGE = process.env.RBI_RETRY_PAGE === '1'; // 整页打开取不到这一页（后面的服务没起来、超时、忙）时给访客一页“暂时打不开、稍后重试”，不给一段 JSON（见 retryPage）。缺省关
@@ -582,7 +583,7 @@ function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber 
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -1483,7 +1484,7 @@ const server = http.createServer(async (req, res) => {
       const early = PREFETCH_CAPTURE && p === '/rbi/page' && session && !actions.length && b.refresh !== true && b.back !== true ? warmedReal(session, want) : null; // 他要的这一页正好是先替他收着备用的那一份（见 warmedReal）
       // 他手上是边缘填好的页面时，点之前先对骨架：记下的骨架随请求交给收页任务。
       // 这一页他是从预取来的那一页换上来的，边缘这边没记：他带回来的骨架（skel，只有标签）算
-      const his = PREFETCH && p === '/rbi/act' && typeof b.skel === 'string' && b.skel.length > 0 && b.skel.length <= 256 * 1024 ? b.skel : null;
+      const his = (PREFETCH || GO) && p === '/rbi/act' && typeof b.skel === 'string' && b.skel.length > 0 && b.skel.length <= 256 * 1024 ? b.skel : null; // GO：客户端把任何页的骨架都带回来，按人收的页也能对骨架
       const pre = p === '/rbi/act' && session ? (his || (session.skel ? session.skel.get(want) || null : null)) : null;
       scriptNow(); // 给他的是拼好的文档：脚本文件换了的话，先作废拼好的旧文档
       if (b.back === true) { const left = leftPage(session, want); if (left) return sendBuffer(res, req, 200, left.text, JSON_HEADERS, once(left.holder)); } // 浏览器的前进、后退回到他留着的那一页：上一次那一份原样再给他，不找引擎

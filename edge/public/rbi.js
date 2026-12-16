@@ -13,6 +13,7 @@
   var WARM = META('rbi-prefetch') === '1'; // 预取（docs/EDGE.md“预取”）：边缘开着，鼠标指着站内链接就先把那一页要来留着，点下去直接换上来
   var EAGER = META('rbi-prefetch-eager') === '1'; // 不等鼠标（docs/EDGE.md“预取”）：边缘开着，一页换上来就把这一页上的去处挨个要来备着（见 warmLinks）
   var MORPH = META('rbi-morph') === '1'; // 原地换（docs/EDGE.md“原地换”）：边缘开着，还在这一页的操作回来时不整页换，对着手上的改（见 swap）
+  var GO = META('rbi-go') === '1'; // 导航学习放宽（RBI_GO）：交操作时把手上这一页的骨架带回去（任何页都带，不只填好的页），边缘拿它来对骨架、学“点了只是去另一页”
   var REALDOC = /^1;([A-Za-z0-9]{1,32})$/.exec(META('rbi-real')); // 这一份文档是边缘先替他收着备用的那一页（后面是它的正文指纹）：隔一小会儿自己再要一份（见 refresh）
   var EARLYDOC = /^([A-Za-z0-9]{1,32})$/.exec(META('rbi-early')); // 这一份文档是打开一页先发的那一帧（RBI_EARLY_OPEN，后面是票）：拿着票去要停稳的那一张（见 follow）
   if (EARLYDOC) { var em = document.querySelector('meta[name="rbi-early"]'); if (em && em.parentNode) em.parentNode.removeChild(em); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
@@ -64,6 +65,30 @@
       parts.unshift(i);
     }
     return n === document.body ? parts.join('/') : null;
+  }
+  // 手上这一页的骨架（只有标签，和后端的 skelOfHtml 同一算法）：隐藏 input 不算、连着一样的兄弟只算一个。
+  // 给 RBI_GO 用：按人收的页边缘那边没记骨架，交操作时自己带回去，点击学习才能在那种页上发生
+  function skelEl(el) {
+    var tag = el.tagName.toLowerCase();
+    if (tag === 'input' && /^hidden$/i.test(el.getAttribute('type') || '')) return '';
+    var kids = [], last = '', i, c, s;
+    for (i = 0; i < el.children.length; i++) {
+      c = el.children[i];
+      if (SKIP[c.tagName]) continue;
+      s = skelEl(c);
+      if (s && s !== last) { kids.push(s); last = s; }
+    }
+    return tag + (kids.length ? '(' + kids.join(',') + ')' : '');
+  }
+  function curSkel() {
+    var out = [], last = '', i, c, s;
+    for (i = 0; i < document.body.children.length; i++) {
+      c = document.body.children[i];
+      if (SKIP[c.tagName] || c.hasAttribute('data-rbi-bar') || c.hasAttribute('data-rbi-note')) continue;
+      s = skelEl(c);
+      if (s && s !== last) { out.push(s); last = s; }
+    }
+    return out.join(',');
   }
   function idOf(node) {
     var el = node && node.nodeType === 1 ? node : node && node.parentElement;
@@ -174,7 +199,7 @@
     var actions = pending.map(bare);
     sent = version;
     lastSent = actions.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); });
-    call('/rbi/act', { base: base, actions: actions, skel: mySkel || undefined, doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）
+    call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）
       if (expired(o.status)) return;
       if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
@@ -214,7 +239,7 @@
   //   别的：同一串操作再交一回，说清楚要整份（这一回留着的页上什么都不用重做，只多拍一张）
   function fullCopy(j, actions) {
     var again = function () { // 同一串操作再交一回，说清楚要整份（留着的页上什么都不用重做，只多拍一张）
-      return call('/rbi/act', { base: base, actions: actions, skel: mySkel || undefined, full: true }).then(function (o) {
+      return call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), full: true }).then(function (o) {
         if (expired(o.status)) return;
         if (queued) return;
         if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
