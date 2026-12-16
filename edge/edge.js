@@ -137,6 +137,9 @@ const EARLY_FRAME = process.env.RBI_EARLY_FRAME === '1'; // 页内点按先发�
                                                          // 停稳的那一张随后给（固定脚本拿着 follow 来要，见 follows）。缺省关：等到页面静止、只给那一张
 const EARLY_OPEN = process.env.RBI_EARLY_OPEN === '1'; // 打开一页也先发一帧：他自己要一页、这一页要现收（没有样子可填）的那一回，页面一打开、变了、稳了一小会儿，就先把那一张给他
                                                        // （/rbi/page 的答应里带 early 和 follow；整页打开时文档里多一行 rbi-early 带着票），停稳的那一张随后给。缺省关
+const DELTA = process.env.RBI_DELTA === '1'; // 只发变了的那一块：页内操作回来时（先发的那一帧、停稳的那一张都算），边缘拿访客手上那一份和新的一份比，只发变了的那几处（lib/delta.js、见 deltaOf）。
+                                              // 他手上那份不是这个会话最近发出去的、变得太多太大：照旧发整份。缺省关
+const deltaLib = DELTA ? require('./lib/delta') : null;
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const TYPE_PAUSE_ASKED = whole('RBI_TYPE_PAUSE_MS', 0), TYPE_PAUSE_MS = TYPE_PAUSE_ASKED >= 100 ? Math.min(5000, TYPE_PAUSE_ASKED) : 0; // 输入停顿：访客在框里输字，停了这么久就交给边缘（毫秒，100–5000；小于 100 的当没给）。不给：固定脚本停 0.7 秒才交，和以前一模一样；
                                                                                                                                                // 给了才在文档里写一行 rbi-type-pause，固定脚本照它计时，而且输入法还在组字的时候不计时、组完再计时（见 public/rbi.js 的输入）。缺省关
@@ -161,7 +164,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
@@ -529,6 +532,7 @@ function cachedPage(key, make, ttl, spec) {
   }
   const entry = { at: 0, promise: null, got: null, size: 0, spec: !!spec, waiters: 0 };
   entry.promise = make(entry).then((r) => {
+    if (DELTA && r && typeof r === 'object' && !r.id) r.id = newId(10); // 只发变了的那一块（RBI_DELTA）：发给访客的每一份带着自己的编号（见 noteSent）；写进这一份答复里，和它一起留着
     const text = Buffer.from(JSON.stringify(r));
     if (pageCache.get(key) === entry) { // 收的过程中有过写操作、这一份被作废了：不留下，只给这一次
       entry.at = Date.now();
@@ -564,11 +568,11 @@ function attrText(s) {
 function stylesOf(css) {
   return String(css || '').split('/*__xy_css_segment_v76__*/').map((s) => s.trim()).filter(Boolean).map((s) => '<style data-rbi="1">' + s.replace(/<\/style/gi, '<\\/style') + '</style>').join('\n');
 }
-function documentFor(r, mode, held, real, earlyToken) { // real = 这一页是先替他收着备用的那一份时正文指纹（只有字母数字）：文档里多一行 rbi-real，固定脚本隔一小会儿自己再要一份（见 public/rbi.js 的 refresh）；earlyToken = 这一份是打开一页先发的那一帧（RBI_EARLY_OPEN）：多一行 rbi-early 带着票，固定脚本拿着它去要停稳的那一张
+function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber = 这一份的编号（RBI_DELTA 开着才有）：文档里多一行 rbi-doc，固定脚本交操作时带着它，边缘拿这一份当底（见 deltaOf） // real = 这一页是先替他收着备用的那一份时正文指纹（只有字母数字）：文档里多一行 rbi-real，固定脚本隔一小会儿自己再要一份（见 public/rbi.js 的 refresh）；earlyToken = 这一份是打开一页先发的那一帧（RBI_EARLY_OPEN）：多一行 rbi-early 带着票，固定脚本拿着它去要停稳的那一张
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -783,6 +787,61 @@ function raceFirst(asking, first) {
     asking.then((g) => resolve({ got: g }), reject);
     first.take = (page) => resolve({ first: page });
   });
+}
+// 只发变了的那一块（RBI_DELTA）。发给访客的每一份净化好的页面带着自己的编号（上面的 id）；每个会话最近发出去的几份留在 session.docs 里（编号 → 那一份）。
+//   固定脚本交操作、拿票来要停稳的那一张时带着他手上这一份的编号（请求里的 doc）：边缘就拿它当底，和新的一份比（lib/delta.js）。只对还在同一页、样式没变、不是“给他真实页面”的那一回；
+//   他手上的不是这个会话最近发出去的那几份（整页打开进来的、放得太久、别的会话的）：比不了，照旧发整份。变得太多太大（deltaFull）：也发整份
+const DOC_KEEP = 6;
+// 整页打开给出去的那一份也是能当底的：文档里一行 rbi-doc 带着它的编号（正文原样的指纹）。同一份内容文档只拼一次、谁都一样，所以这个编号不能带着会话：
+//   边缘按“账号 + 编号”记着最近给出去的几份，只认他自己名下的那一份
+const DOC_NUMBER_MAX = 64;
+const docNumbers = new Map();
+function docNumberOf(session, r) {
+  if (!DELTA || !session || !r || typeof r.html !== 'string') return null;
+  const h = crypto.createHash('sha1').update(r.html).digest('hex').slice(0, 16);
+  const k = String(session.owner) + '|' + h;
+  if (!docNumbers.has(k)) { docNumbers.set(k, { r, at: Date.now() }); while (docNumbers.size > DOC_NUMBER_MAX) docNumbers.delete(docNumbers.keys().next().value); }
+  return h;
+}
+function docOf(session, id) { // 他手上这一份的编号 → 边缘手里那一份；不是他的、放得太久的：null
+  const own = session.docs ? session.docs.get(id) : null;
+  if (own) return own;
+  const byNumber = docNumbers.get(String(session.owner) + '|' + id);
+  return byNumber ? byNumber.r : null;
+}
+function noteSent(session, r) { // 这一份发给访客了：记在他的会话里，他下一次可以拿它当底
+  if (!DELTA || !session || !r || typeof r !== 'object' || typeof r.html !== 'string') return;
+  if (!r.id) r.id = newId(10);
+  if (!session.docs) session.docs = new Map();
+  session.docs.delete(r.id);
+  session.docs.set(r.id, r);
+  while (session.docs.size > DOC_KEEP) session.docs.delete(session.docs.keys().next().value);
+}
+// 回 { id, base, ops, bytes, fp }，或者 null（照旧发整份）。b 是这一次的请求体
+function deltaOf(session, page, b) {
+  if (!DELTA || !session || !page || typeof page.html !== 'string' || b.full === true || page.drop === true) return null;
+  // 比不了的原因（排查用，只有代码和数）：no-doc 他没带手上这一份的编号；no-base 边缘手里没有那一份（不是这个会话最近发出去的）；path / held / css / html 不是同一页、样式变了、留着的那一页对不上；big 变得太多太大
+  const mine = typeof b.doc === 'string' && /^[A-Za-z0-9]{1,32}$/.test(b.doc) ? docOf(session, b.doc) : null;
+  const why = typeof b.doc !== 'string' || !/^[A-Za-z0-9]{1,32}$/.test(b.doc) ? 'no-doc' : !mine ? 'no-base' : mine.path !== page.path ? 'path' : mine.held !== page.held ? 'held' : String(mine.css || '') !== String(page.css || '') ? 'css' : typeof mine.html !== 'string' ? 'html' : null;
+  const info = {};
+  const d = why ? null : deltaLib.diff(mine.html, page.html, info);
+  if (!d) {
+    if (!why) stats.deltaFull++;
+    if (process.env.RBI_DEBUG === '1') log('delta-none', String(why || 'big-' + (info.over || '?')), 'was=' + (mine && typeof mine.html === 'string' ? mine.html.length : 0), 'now=' + page.html.length, 'bytes=' + (info.bytes || 0), 'filled=' + (mine && mine.filled ? 1 : 0) + '/' + (page.filled ? 1 : 0), 'held=' + (mine && mine.held ? 1 : 0) + '/' + (page.held ? 1 : 0), 'css=' + String(mine && mine.css || '').length + '/' + String(page.css || '').length);
+    return null;
+  }
+  stats.delta++;
+  if (process.env.RBI_DEBUG === '1') log('delta', 'ops=' + d.ops.length, 'bytes=' + d.bytes, 'was=' + page.html.length); // 排查用：只有数
+  if (!page.id) page.id = newId(10);
+  return { id: page.id, base: b.doc, ops: d.ops, bytes: d.bytes, fp: d.fp };
+}
+// 只发了变了的那几处时的答复：整份的那些照旧（路径、标题、根上的属性、票这些），只是正文换成了这几处。extra：这一回答复里另外要带的
+function deltaJson(page, d, extra) {
+  const out = Object.assign({}, page, extra || {}, { id: d.id, delta: { base: d.base, ops: d.ops, fp: d.fp } });
+  delete out.html;
+  delete out.skel;
+  delete out.css; // 样式也不带：只发那几处时样式没变（变了就发整份），固定脚本不动它。带上就是整份样式白走一趟（真站点上样式比正文还大）
+  return JSON.stringify(out);
 }
 // 访客要某一页（可带一串操作）。session 为空 = 还没登录的人（只有登录页）
 //   没有点击、输入要重放的，走角色样子：样子已经有了就填，不去收页（见 lib/roles.js）
@@ -1376,11 +1435,16 @@ const server = http.createServer(async (req, res) => {
       if (p === '/rbi/act' && session && !pageAllowed(session, want.split(/[?#]/)[0])) return sendJson(res, 404, { ok: false, msg: 'not offered' });
       if (p === '/rbi/page' && typeof b.follow === 'string') { // 停稳的那一张（先发一帧的后半截，见 /rbi/act）：拿着票来要
         const f = session ? follows.get(b.follow.length <= 64 ? b.follow : '') : null;
-        if (!f || f.sid !== session.sid) return sendJson(res, 404, { ok: false, msg: 'no such follow' }); // 不是他的票、用过一回的、过期了的
-        follows.delete(b.follow); // 一张票只用一回
+        if (!f || f.sid !== session.sid || (f.used === true && !(DELTA && b.full === true && f.fullGiven !== true))) return sendJson(res, 404, { ok: false, msg: 'no such follow' }); // 不是他的票、用过一回的、过期了的。例外只有一个：只发变了的那几处那一回之后固定脚本放不上去、要整份（见 deltaOf）
+        if (f.used === true) { f.fullGiven = true; follows.delete(b.follow); } else { f.used = true; if (!DELTA) follows.delete(b.follow); } // 一张票只用一回：给了变了的那几处的那一回，留着再给一回整份（到时间照旧作废）
         const got = await f.asking; // 这一会儿多半还在收：等到它收完（收不成的错照 /rbi/act 一样回）
         // 停稳的和先发的一模一样：不用再换，说一声就是。按正文指纹的规矩比（见 pagePrint）：边缘编的元素编号、时间那一格里的字不算——时钟走了一秒不算变
-        if (got && got.r && pagePrint(got.r.html) === pagePrint(f.page.html) && String(got.r.css || '') === String(f.page.css || '')) { stats.earlySame++; return sendJson(res, 200, { ok: true, same: true }); }
+        const same = !!(got && got.r && pagePrint(got.r.html) === pagePrint(f.page.html) && String(got.r.css || '') === String(f.page.css || ''));
+        if (b.full === true) { // 固定脚本放不上去只发了的那几处、拿票来要整份（见 public/rbi.js 的 fullCopy）：给整份。停稳的和先发的一模一样：就是把先发的那一张整份再给一回，不能只说一声 same
+          if (same) { noteSent(session, f.page); return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(f.page)), JSON_HEADERS, packOf); }
+          if (got && got.r) { noteSent(session, got.r); return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got)); }
+        } else if (same) { stats.earlySame++; return sendJson(res, 200, { ok: true, same: true }); }
+        if (got && got.r) { const d = deltaOf(session, got.r, b); noteSent(session, got.r); if (d) return sendBuffer(res, req, 200, Buffer.from(deltaJson(got.r, d)), JSON_HEADERS, packOf); } // 只发变了的那一块（RBI_DELTA）：停稳的那一张拿先发的那一张当底比，只发变了的那几处
         return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got));
       }
       if (p === '/rbi/page' && b.prepare === true) { // 落页备真页（RBI_PREPARE_PAGE，见 preparePage）。缺省关着：404，什么也不做
@@ -1395,7 +1459,8 @@ const server = http.createServer(async (req, res) => {
         if (process.env.RBI_DEBUG === '1') log('warm', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tWarm), 'eager=' + (b.eager === true ? 1 : 0), 'got=' + (!w ? 'none' : w.got.r.filled ? 'filled' : 'real'), 'fresh=' + (w ? (w.fresh ? 1 : 0) : '-'), 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 预取一次用了多久、给了什么（排查用：只有路径形态和数）
         if (!w) { stats.warmSkip++; return sendEmpty(res); }
         noteDoc(session, want, w.got.r);
-        return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, w.got.r, { ttl: w.ttl, skel: w.got.r.skel, real: w.real ? true : undefined, h: w.real ? hashOf(w.got.r.html) : undefined }))), JSON_HEADERS, null);
+        noteSent(session, w.got.r); // 只发变了的那一块（RBI_DELTA）：预取来的这一份他换上去之后，页内操作拿它当底
+        return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, w.got.r, { ttl: w.ttl, skel: w.got.r.skel, real: w.real ? true : undefined, h: w.real ? hashOf(w.got.r.html) : undefined }))), JSON_HEADERS, packOf); // 压着发（访客收得下压缩的话）：这一份带着整份正文和整份样式，是所有答复里最大的一份
       }
       if (PREFETCH && p === '/rbi/page' && b.refresh === true && session) { const own = 'u:' + session.owner + '|' + want.split('#')[0]; for (const k of [...pageCache.keys()]) if (k === own || k.startsWith(own + '\u0000')) cacheDrop(k); } // 要一份重新取的：他自己短缓存里这一页的那几份丢掉，这一回重新向源站取（“人人相同”的那几份、他别的页备着的不动）
       const early = PREFETCH_CAPTURE && p === '/rbi/page' && session && !actions.length && b.refresh !== true && b.back !== true ? warmedReal(session, want) : null; // 他要的这一页正好是先替他收着备用的那一份（见 warmedReal）
@@ -1419,7 +1484,9 @@ const server = http.createServer(async (req, res) => {
           followNote(session, token, asking, page);
           stats.early++;
           if (process.env.RBI_DEBUG === '1') log('early', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'actions=' + actions.length, 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
-          return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, page, { early: true, follow: token }))), JSON_HEADERS, once({}));
+          if (session) noteSent(session, page);
+          const d = session ? deltaOf(session, page, b) : null; // 只发变了的那一块（RBI_DELTA）：先发的那一帧拿访客点之前手上那一份当底比
+          return sendBuffer(res, req, 200, Buffer.from(d ? deltaJson(page, d, { early: true, follow: token }) : JSON.stringify(Object.assign({}, page, { early: true, follow: token }))), JSON_HEADERS, once({}));
         }
         got = { got: await asking };
       }
@@ -1430,6 +1497,11 @@ const server = http.createServer(async (req, res) => {
         if (p === '/rbi/act' && got.r.filled && got.r.path && got.r.path !== want) { if (session.skel) session.skel.delete(want); noteDoc(session, got.r.path, got.r); } // 只是去另一页的操作：他现在看的是落地那一页（填好的），骨架记在它名下；出发那一页的记号作废（他已经不在那一页上了）
         else noteDoc(session, want, got.r);
       }
+      if (p === '/rbi/act' && session && got && got.r) { // 只发变了的那一块（RBI_DELTA）：操作回来时拿访客手上那一份当底比，只发变了的那几处
+        const d = deltaOf(session, got.r, b);
+        noteSent(session, got.r);
+        if (d) return sendBuffer(res, req, 200, Buffer.from(deltaJson(got.r, d)), JSON_HEADERS, packOf);
+      } else if (session && got && got.r) noteSent(session, got.r);
       return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got));
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { ok: false });
@@ -1467,7 +1539,8 @@ const server = http.createServer(async (req, res) => {
         stats.early++;
         noteDoc(session, p + u.search, page);
         if (process.env.RBI_DEBUG === '1') log('early', shape(p).slice(0, 80), 'ms=' + (Date.now() - tDoc), 'actions=0', 'doc=1', 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
-        const doc = Buffer.from(documentFor(page, 'page', page.held, null, token), 'utf8');
+        if (session) noteSent(session, page);
+        const doc = Buffer.from(documentFor(page, 'page', page.held, null, token, session && page.id), 'utf8');
         return sendHtml(res, req, doc, shape(String(page.path || p).split('?')[0]), onceOn({}, 'docGz'));
       }
       got = { got: await asking };
@@ -1476,10 +1549,10 @@ const server = http.createServer(async (req, res) => {
     if (process.env.RBI_DEBUG === '1') log('doc', shape(p), 'ms=' + (Date.now() - tDoc), 'filled=' + (got && got.r && got.r.filled ? 1 : 0), 'early=' + (early ? 1 : 0), 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 整页打开取这一页用了多久（排查用：只有路径形态和数）
     if (got && got.r) noteDoc(session, p + u.search, got.r);
     if (early) { // 文档里多一行 rbi-real：固定脚本隔一小会儿自己再要一份，那一份才留页
-      if (!got.docReal) got.docReal = Buffer.from(documentFor(got.r, 'page', got.r.held, hashOf(got.r.html)), 'utf8');
+      if (!got.docReal) got.docReal = Buffer.from(documentFor(got.r, 'page', got.r.held, hashOf(got.r.html), null, docNumberOf(session, got.r)), 'utf8');
       return sendHtml(res, req, got.docReal, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docRealGz'));
     }
-    if (!got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held), 'utf8'); // 文档跟着缓存的那一份走：只拼一次、只压一次
+    if (!got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held, null, null, docNumberOf(session, got.r)), 'utf8'); // 文档跟着缓存的那一份走：只拼一次、只压一次。编号是正文原样的指纹（同一份内容谁都一样，见 docNumberOf）
     return sendHtml(res, req, got.doc, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docGz'));
   } catch (e) {
     const status = e instanceof Fail ? e.status : 500;
