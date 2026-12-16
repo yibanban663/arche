@@ -19,6 +19,9 @@
   var PAUSE = /^(\d{2,5})$/.exec(META('rbi-type-pause')); // 输入停顿（docs/EDGE.md“输入停顿”）：边缘说输字停了多久交给它。没有这一行：停 0.7 秒，和以前一样
   var TYPE_PAUSE = PAUSE ? Number(PAUSE[1]) : 700, TYPE_SAFE = !!PAUSE; // TYPE_SAFE：新的做法——输入法还在组字的时候不计时，组完再计时（见输入那一段）
   var PREPARE_ON = META('rbi-prepare') === '1'; // 落页备真页（docs/EDGE.md“落页备真页”）：边缘开着，落在照样子填的一页上之后隔一小会儿，叫边缘替他先收一页留着（见 prepare）
+  var DELTA_ON = META('rbi-delta') === '1'; // 只发变了的那一块（docs/EDGE.md“只发变了的那一块”）：边缘开着，页内操作回来时只发变了的那几处，这里照着放到手上的页面上（见 patched）
+  var DOCDOC = /^([A-Za-z0-9]{8,64})$/.exec(META('rbi-doc')); // 这一份文档的编号（整页打开进来的才有）：交操作时带着，边缘拿这一份当底（见 patched）
+  if (DOCDOC) { var dm = document.querySelector('meta[name="rbi-doc"]'); if (dm && dm.parentNode) dm.parentNode.removeChild(dm); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
   var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
   var pending = []; // 自这一页以来访客做过、还没换成新 DOM 的操作
   var version = 0; // 访客每做一步加一（换 DOM 自己的整理不算）：发出去之后访客又动了，回来要再发一次
@@ -41,6 +44,7 @@
   var WARM_WAIT = 5000, WARM_MAX = 2, WARM_KEEP = 12, WARM_FRESH = 800, DWELL = 50; // WARM_FRESH：预取来的那一页多久之内算“刚取的”，不用再要一份
   var EAGER_MAX = 12, EAGER_GAP = 60, EAGER_AGAIN = 4000, EAGER_IDLE = 15000, EAGER_MISS = 30000, REAL_REFRESH = 400; // 不等鼠标：一回最多要几条去处、换上来之后隔多久要第一回、隔多久再巡一遍、他多久没动就不巡了、说预取不了的多久不再问；真收下来的那一页换上来隔多久再要一份（见 refresh）
   var swaps = 0, morphs = 0, morphFail = 0; // 这一份文档里：body 整个换了几次、原地改了几次、原地改不成退回整页换几次
+  var myDoc = DELTA_ON && DOCDOC ? DOCDOC[1] : null, patches = 0, patchFail = 0, patchBytes = 0; // 只发变了的那一块：手上这一份的编号（边缘给的，整页打开的文档里带着；交操作时带回去让边缘拿它当底）、照着放了几回、放不上去要整份几回、放上去的一共多少字节
 
   // 元素的结构位置：从 body 往下数子元素的序号（与引擎的 pathOf 同一算法）。不用元素编号：编号按出现先后发，
   // 前面多一个少一个元素就整体错位；结构位置只看目标自己这条线上的兄弟次序
@@ -149,7 +153,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -166,11 +170,12 @@
     var actions = pending.map(bare);
     sent = version;
     lastSent = actions.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); });
-    call('/rbi/act', { base: base, actions: actions, skel: mySkel || undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）
+    call('/rbi/act', { base: base, actions: actions, skel: mySkel || undefined, doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）
       if (expired(o.status)) return;
       if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
-      apply(o.j, actions, 'push');
+      var need = apply(o.j, actions, 'push');
+      if (need === 'full') return fullCopy(o.j, actions); // 只发了那几处、放不上去：要整份
       if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, actions); // 边缘先发了一帧（RBI_EARLY_FRAME）：手上先换上这一张，停稳的那一张拿着票去要，要到了才放手（见 follow）
     }).catch(function () { fail(); }).then(next);
   }
@@ -179,10 +184,29 @@
   function follow(token, actions) {
     show(false); // 手上已经是换过的页面：进度条、忙的鼠标都收了（busy 还占着：后面的操作等停稳的那一张到了再发）
     early++;
-    return call('/rbi/page', { follow: token }).then(function (o) {
+    return call('/rbi/page', { follow: token, doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上这一份的编号也带回去：停稳的那一张拿它当底比
       if (expired(o.status) || queued || !o.j || o.j.ok !== true || o.j.same === true) return;
-      try { apply(o.j, actions, 'push'); } catch (e) {}
+      try { if (apply(o.j, actions, 'push') === 'full') return fullCopy(o.j, actions); } catch (e) {} // 放不上去：要整份
     }).catch(function () {});
+  }
+  // 只发了那几处、放不上去（手上这份的结构和边缘想的不一样，见 patched）：要整份。先发的那一帧没放上去：拿票去要停稳的那一张整份；
+  //   别的：同一串操作再交一回，说清楚要整份（这一回留着的页上什么都不用重做，只多拍一张）
+  function fullCopy(j, actions) {
+    var again = function () { // 同一串操作再交一回，说清楚要整份（留着的页上什么都不用重做，只多拍一张）
+      return call('/rbi/act', { base: base, actions: actions, skel: mySkel || undefined, full: true }).then(function (o) {
+        if (expired(o.status)) return;
+        if (queued) return;
+        if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
+        apply(o.j, actions, 'push');
+        if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, actions);
+      }).catch(function () { fail(); });
+    };
+    if (typeof j.follow !== 'string') return again();
+    return call('/rbi/page', { follow: j.follow, full: true }).then(function (o) { // 先发的那一帧没放上去：拿票去要停稳的那一张整份
+      if (expired(o.status) || queued) return;
+      if (!o.j || o.j.ok !== true || typeof o.j.html !== 'string') return again(o); // 票要不到了、给的不是整份：同一串操作再交一回
+      try { apply(o.j, actions, 'push'); } catch (e) {}
+    }).catch(function () { return again(); });
   }
   // back = 浏览器的前进、后退：告诉边缘这是回到刚离开的那一页（边缘手里有他离开时的那一份就原样给他）
   function go(p, nav, back) {
@@ -456,11 +480,76 @@
     if (before && before.nodeType === 3) return; // 挨着的是一个对上了的文字：下一步它就改成新的那一份的字，并到它前头正好，不用插
     p.insertBefore(n, before || null);
   }
+  // 只发变了的那一块（RBI_DELTA，见 docs/EDGE.md）：边缘把“手上这一份”和“新的那一份”比出来的几处，照着放到手上的页面上。
+  //   位置是结构位置（见 byPath）；一个元素里“从第 f 个子节点起的 n 个”换成边缘给的那一段（n 是 0 就是插进去）；属性变了的是整份换（先摘光再按次序放上，写回去和整份换上去的一模一样）。
+  //   固定脚本自己的那两样（进度条、提示条）挂在 body 上：先摘下来，放完放回去（和原地换一样）。同一个元素里的几段从后往前放，前面的序号才不错。
+  //   放完数一遍结构（元素个数、标签次序，见 finger）：和边缘说的不一样（手上的结构和边缘想的不同）就不算数，回 false——要整份（见 fullCopy）
+  function patched(d) {
+    var own = Array.prototype.slice.call(document.body.querySelectorAll('[data-rbi-bar],[data-rbi-note]')), els = [], i, o, el;
+    for (i = 0; i < own.length; i++) own[i].parentNode.removeChild(own[i]);
+    var back = function () { for (i = 0; i < own.length; i++) document.body.appendChild(own[i]); };
+    for (i = 0; i < d.ops.length; i++) { el = d.ops[i].p ? byPath(d.ops[i].p) : document.body; if (!el) { back(); patchFail++; return false; } els.push(el); }
+    for (i = d.ops.length - 1; i >= 0; i--) {
+      o = d.ops[i];
+      if (o.a instanceof Array) setAttrs(els[i], o.a);
+      else if (!putPart(els[i], o)) { back(); patchFail++; return false; }
+    }
+    back();
+    if (d.fp !== undefined && finger() !== String(d.fp)) { patchFail++; return false; }
+    patches++;
+    for (i = 0; i < d.ops.length; i++) patchBytes += (d.ops[i].h || '').length;
+    return true;
+  }
+  function putPart(el, o) { // 这个元素里从第 f 个子节点起的 n 个，换成这一段（照这个元素的规矩解析，和整份换上去的一样）
+    var r;
+    if (!(o.f >= 0) || !(o.n >= 0) || o.f > el.childNodes.length) return false;
+    while (o.n-- > 0) { if (!el.childNodes[o.f]) return false; el.removeChild(el.childNodes[o.f]); }
+    r = document.createRange();
+    r.selectNodeContents(el);
+    r.setStart(el, o.f);
+    r.collapse(true);
+    el.insertBefore(r.createContextualFragment(String(o.h)), el.childNodes[o.f] || null);
+    return true;
+  }
+  function setAttrs(el, list) { // 属性整份换成新的：先摘光，再按新的次序放上；输入控件现在的值、勾没勾照新的那一份（和整份换上去的一样）
+    var i, p, ns, value = null, checked = false;
+    while (el.attributes.length) el.removeAttributeNode(el.attributes[0]);
+    for (i = 0; i < list.length; i++) {
+      p = list[i];
+      if (p[0] === 'value') value = p[1];
+      else if (p[0] === 'checked') checked = true;
+      ns = /^xlink:/i.test(p[0]) ? 'http://www.w3.org/1999/xlink' : /^xml:/i.test(p[0]) ? 'http://www.w3.org/XML/1998/namespace' : null;
+      try { if (ns) el.setAttributeNS(ns, p[0], p[1]); else el.setAttribute(p[0], p[1]); } catch (e) {}
+    }
+    if (el.tagName === 'INPUT' && el.type !== 'file') { if (el.type === 'checkbox' || el.type === 'radio') el.checked = checked; else el.value = value === null ? '' : value; }
+  }
+  // 手上这份的结构压成一行：元素个数、标签的次序（文字、属性不算）。和边缘算新的一份用的是同一个算法（lib/delta.js 的 finger）：数结构位置时跳过的这里也跳过
+  function finger() {
+    var n = 0, h = 9;
+    var walk = function (el) {
+      var k = el.children, i, c, t, x;
+      for (i = 0; i < k.length; i++) {
+        c = k[i];
+        if (SKIP[c.tagName] || c.hasAttribute('data-rbi-bar') || c.hasAttribute('data-rbi-note')) continue;
+        n++;
+        t = c.tagName.toUpperCase();
+        for (x = 0; x < t.length; x++) h = Math.imul(h ^ t.charCodeAt(x), 387420489);
+        h = Math.imul(h ^ 124, 387420489);
+        walk(c);
+      }
+    };
+    walk(document.body);
+    return n + ':' + h;
+  }
   // 换 DOM。actions = 换之前发出去的那串操作：页面没换地方时它们还得留着（下次从这一页重放要带上）。
   // skel = 这一份是预取来的那一页时它的骨架（见 takeWarmed）：手上换成了一份新的，上一份的骨架就不再算
+  // 回 'full'：这一份是只发了变了的那几处、放不上去，要整份（见 fullCopy）
   function apply(j, actions, nav, skel) {
     docGen++; // 换了一次文档（悄悄换上去的那一份要知道这中间换没换过，见 refresh）
     mySkel = typeof skel === 'string' && skel ? skel : null;
+    var delta = DELTA_ON && j.delta && typeof j.delta === 'object' && typeof j.delta.base === 'string' && j.delta.ops instanceof Array ? j.delta : null;
+    if (DELTA_ON && j.delta && !delta) return 'full'; // 不是拿他手上这一份算出来的（编号对不上）：不能照着改
+    if (delta && delta.base !== myDoc) return 'full';
     if (j.wrote === true) { warmed = {}; warmOrder = []; warmNo = {}; } // 这一下是带着写操作的，源站收下了：备着的几页都是写之前要来的，不要了（下一回巡的时候重新要）
     var focusId = null, focusPath = null, caret = null, typed = [], lost = 0;
     var ae = document.activeElement;
@@ -470,10 +559,13 @@
     var keep = same && !j.drop; // 还在这一页、操作也确实重放了：操作留着
     var rest = keep ? pending.slice(actions.length) : []; // 发出去之后访客又做的：换完看一下，目标还在的才接着发
     var y = window.scrollY;
-    setStyles(String(j.css || ''));
+    if (!delta) setStyles(String(j.css || '')); // 只发了那几处（delta）：样式没变（变了边缘就发整份），不动
     setRoot(document.documentElement, 'html', j.docClass, j.docAttrs, j.docStyle);
     setRoot(document.body, 'body', j.bodyClass, j.bodyAttrs, j.bodyStyleAttr);
-    var whole = swap(j.html, same);
+    var whole;
+    if (delta) { whole = false; if (!patched(delta)) return 'full'; } // 照着放（见 patched）；放不上去：要整份。进度条、提示条还在原地
+    else whole = swap(j.html, same);
+    myDoc = DELTA_ON && typeof j.id === 'string' && /^[A-Za-z0-9]{1,32}$/.test(j.id) ? j.id : null; // 手上换成这一份了：记下它的编号，下一次交操作时带回去（整份的、只发了那几处的都带）
     if (whole) { clearTimeout(toastT); toastT = null; bar = null; toast = null; } // 整页换：提示条跟着旧 DOM 一起没了（让它淡出的那一下也不用了）。原地换：它还在原地
     HELD = j.held === true;
     var hm = document.querySelector('meta[name="rbi-held"]'); // 页面上的标记跟着变（外面看得出来这一页只给看）
