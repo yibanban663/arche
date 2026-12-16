@@ -140,6 +140,7 @@ const EARLY_OPEN = process.env.RBI_EARLY_OPEN === '1'; // 打开一页也先发�
 const DELTA = process.env.RBI_DELTA === '1'; // 只发变了的那一块：页内操作回来时（先发的那一帧、停稳的那一张都算），边缘拿访客手上那一份和新的一份比，只发变了的那几处（lib/delta.js、见 deltaOf）。
                                               // 他手上那份不是这个会话最近发出去的、变得太多太大：照旧发整份。缺省关
 const deltaLib = DELTA ? require('./lib/delta') : null;
+const EARLY_HOLD_MS = Math.min(1200, Math.max(30, int('RBI_EARLY_HOLD_MS', 120))); // 先发一帧里页面变了之后稳多久才先发（毫秒，30–1200）。不给就是 120，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const TYPE_PAUSE_ASKED = whole('RBI_TYPE_PAUSE_MS', 0), TYPE_PAUSE_MS = TYPE_PAUSE_ASKED >= 100 ? Math.min(5000, TYPE_PAUSE_ASKED) : 0; // 输入停顿：访客在框里输字，停了这么久就交给边缘（毫秒，100–5000；小于 100 的当没给）。不给：固定脚本停 0.7 秒才交，和以前一模一样；
                                                                                                                                                // 给了才在文档里写一行 rbi-type-pause，固定脚本照它计时，而且输入法还在组字的时候不计时、组完再计时（见 public/rbi.js 的输入）。缺省关
@@ -299,7 +300,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：

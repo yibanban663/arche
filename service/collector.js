@@ -36,7 +36,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -114,12 +114,14 @@ function settingsFromEnv(env) {
   if (quietMs > 60000) throw new TypeError('RBI_QUIET_MS must be a whole number between 0 and 60000 (milliseconds)');
   const quietLongMs = whole('RBI_QUIET_LONG_MS', quietMs); // 往常的数据请求还没到齐时用的长窗口（毫秒）。不带 = 和 RBI_QUIET_MS 一样，就没有长的这回事
   if (quietLongMs > 60000) throw new TypeError('RBI_QUIET_LONG_MS must be a whole number between 0 and 60000 (milliseconds)');
+  const earlyHoldMs = whole('RBI_EARLY_HOLD_MS', 120); // “先发一帧”里页面变了之后稳多久才先发（毫秒）。不带 = 120，和以前一模一样
+  if (earlyHoldMs < 30 || earlyHoldMs > 1200) throw new TypeError('RBI_EARLY_HOLD_MS must be a whole number between 30 and 1200 (milliseconds)');
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs,
+    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs,
   };
 }
 
