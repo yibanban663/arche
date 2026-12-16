@@ -81,6 +81,7 @@ function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, deals
   var content = root.querySelector('.content'), who = root.querySelector('.who');
   var render = function () { content.innerHTML = extra + banner; };
   if (page === '/status') return fetch('/api/anything', { headers: { authorization: 'Bearer ' + tok } }).then(function (r) { extra = '<p class="code">status ' + r.status + '</p>'; render(); }, function () { extra = '<p class="code">no answer</p>'; render(); }); // 这一页只发一个数据请求，把它在页面那边看到的状态码写出来（宿主一直不答是 504、出错是 502、不转是 403）
+  if (page === '/poster') return api('/api/notifications/count').then(function () { return fetch('/api/thing', { method: 'POST', headers: { authorization: 'Bearer ' + tok, 'content-type': 'application/json' }, body: '{}' }).then(function (r) { extra = '<p class="code">post ' + r.status + '</p>'; render(); }, function () { extra = '<p class="code">post failed</p>'; render(); }); }); // 这一页一打开先问一个平常的读接口、再往源站写一下（POST /api/thing）：侦察模式记不记写接口，见“侦察只记读接口”的用例
   var row = function (it) { return '<tr><td>' + esc(it.name) + '</td><td>' + esc(it.status) + '</td><td><a href="/projects/' + it.id + '">Open</a></td><td class="own">Owner: ' + esc(it.owner) + '</td></tr>'; };
   var list = function (offset, limit, first) {
     return api('/api/projects?offset=' + offset + '&limit=' + limit).then(function (r) {
@@ -187,6 +188,7 @@ async function startOrigin(redirect, go) {
         if (u.pathname === '/api/chain') return json(res, 200, { ok: true }); // 点了第一步之后才问的：答复回来，第二步的按钮才画出来（st.slow 可以让它慢）
         const lt = /^\/api\/late\/(\d)$/.exec(u.pathname);
         if (lt) return json(res, 200, { n: Number(lt[1]) }); // 两段式加载的那一页问的五个接口
+        if (u.pathname === '/api/thing') { if (req.method !== 'POST') return json(res, 405, { detail: 'post only' }); st.posts = (st.posts || 0) + 1; return json(res, 200, { ok: true }); } // 写接口：只有 /poster 那一页往这里写（st.posts 记了几回）
         return json(res, 404, { detail: 'not found' });
       }
       const count = hit('page:' + u.pathname);
