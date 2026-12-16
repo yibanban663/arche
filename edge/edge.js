@@ -1201,9 +1201,9 @@ async function answerData(jobId, call) {
   let out = up.body;
   if (job.perturb && /^(GET|HEAD)$/.test(method) && up.status === 200 && !/^(?:image|font|audio|video|model)\//i.test(String(up.headers['content-type'] || ''))) out = job.perturb.body(out); // 换了数据收的那一遍：交给页面的答复换成假数据，源站那边不变
   if (process.env.RBI_DEBUG === '1') { let shapeKeys = ''; try { shapeKeys = up.headers['content-type'].includes('json') ? Object.keys(JSON.parse(up.body.toString('utf8'))).join(',').slice(0, 80) : ''; } catch (e) { shapeKeys = 'non-json'; } log('call', key, up.status, up.body.length, shapeKeys); }
-  if (!job.held && job.rules) job.rules.add(key); // 这一页这一次转过的接口：收页结束时记到页名下（见 recordPageCalls）
+  if (!job.held && job.rules && getish) job.rules.add(key); // 这一页这一次转过的读接口：收页结束时记到页名下（见 recordPageCalls）。写的不记：按页放行本来就只认读的，记下来也只是噪声
   if (OFFERED && job.owner && /^(GET|HEAD)$/.test(method) && up.status === 200 && /json/i.test(String(up.headers['content-type'] || ''))) offered.json(job.owner, out); // 编号不用人写：转给他的答复里像编号的值，是这个站交给他的
-  if (manifest.learn && !job.held) { // 侦察：同时记进全局清单
+  if (manifest.learn && !job.held && getish) { // 侦察：读的同时记进全局清单。写的不记——写操作始终不进自动放行表：侦察时照旧转（见上面“侦察：都放行”），学完以后它不在清单里，照旧不转
     bump(manifest.rules, key, { lastStatus: up.status });
     saveManifest();
   }
