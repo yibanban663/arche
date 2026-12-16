@@ -147,6 +147,7 @@ const EARLY_HOLD_MS = Math.min(1200, Math.max(30, int('RBI_EARLY_HOLD_MS', 120))
 const EARLY_MIN_SHARE = Math.min(90, Math.max(0, int('RBI_TORN_SHARE', 0))); // 先发一帧不先发拆旧的那一下（百分数，0–90）：页面变了之后元素的个数掉到原来的这个比例以下是旧的一块拆了、新的还没画上，这一张不先发（见 lib/capture.js 的 changed）。不给就是 0，不看，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const THAW_VISIBLE = process.env.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）：解冻以后这一页在浏览器那里还是“看不见的”，要量过尺寸、走过动画帧才画出来的东西画不出来。缺省关，解冻和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
+const MORE_FRAMES = Math.min(6, Math.max(0, int('RBI_MORE_FRAMES', 0))); // 接着发：先发一帧以后最多再发几帧（0–6）。页面分几段画出来的，先发的那一帧之后每变一段、稳一会儿，再拍一张发出去，访客手上跟着一段一段出来；不给就是 0，只发头一张，和以前一模一样
 const TYPE_PAUSE_ASKED = whole('RBI_TYPE_PAUSE_MS', 0), TYPE_PAUSE_MS = TYPE_PAUSE_ASKED >= 100 ? Math.min(5000, TYPE_PAUSE_ASKED) : 0; // 输入停顿：访客在框里输字，停了这么久就交给边缘（毫秒，100–5000；小于 100 的当没给）。不给：固定脚本停 0.7 秒才交，和以前一模一样；
                                                                                                                                                // 给了才在文档里写一行 rbi-type-pause，固定脚本照它计时，而且输入法还在组字的时候不计时、组完再计时（见 public/rbi.js 的输入）。缺省关
 const PREPARE_PAGE = process.env.RBI_PREPARE_PAGE === '1'; // 落页备真页：访客落在照样子填的一页上，固定脚本隔一小会儿叫边缘替他先收一页留着（POST /rbi/page { prepare }），
@@ -376,7 +377,7 @@ function collect(job) {
         msgs.push(...one);
       });
       for (const m of msgs) chan.send(m);
-      chan.send({ type: 'collect', id: 1, wait: 0, early: job.onEarly ? true : undefined }); // 操作之后等页面静止再拍：等的还是这一次收页的静止窗口（引擎的 quietMs，或者任务自己带的 quiet）。这一位要先发一帧的（见 collectPage 的 early）：操作之后页面变了就多拍一张、标着 early 先来
+      chan.send({ type: 'collect', id: 1, wait: 0, early: job.onEarly ? true : undefined, more: job.onEarly && MORE_FRAMES > 0 ? MORE_FRAMES : undefined }); // 操作之后等页面静止再拍：等的还是这一次收页的静止窗口（引擎的 quietMs，或者任务自己带的 quiet）。这一位要先发一帧的（见 collectPage 的 early）：操作之后页面变了就多拍一张、标着 early 先来。接着发开着时头一张之后最多再发那么多张（见 onMessage 的 early）
     };
     const onMessage = (m) => {
       if (!m || typeof m !== 'object' || finished) return;
@@ -389,7 +390,13 @@ function collect(job) {
       if (m.type === 'dom-snapshot') {
         if (m.css) css = m.css; // 样式没变时引擎不重发，留最近一份
         if (m.early === true) { // “先发一帧”的那一张（操作之后页面刚变了的样子）：只交给要它的那一位（见 collectPage 的 early），不当结果；停稳的那一张照旧等
-          if (job.onEarly) { job.earlyGiven = true; job.landed = String(m.path || job.page).split('#')[0]; try { job.onEarly(shotOf(m, css)); } catch (e) {} }
+          if (job.onEarly) {
+            job.earlyGiven = true; job.landed = String(m.path || job.page).split('#')[0];
+            const shot = shotOf(m, css);
+            job.earlyN = (job.earlyN || 0) + 1;
+            if (job.earlyN === 1) { try { job.onEarly(shot); } catch (e) {} } // 头一张：交给等它的那一位
+            else if (m.more === true && job.earlyN - 1 <= MORE_FRAMES) { const one = toPage(shot, job.page); one.catch(() => {}); (job.frames = job.frames || []).push(one); wakeFollows(job); } // 接着发（RBI_MORE_FRAMES）：之后的几张排着（净化好了才给；净化不了的跳过），固定脚本拿着票来一张一张要（见 followNext）。没人来要的那一张：它的错不落成没人接的
+          }
           return;
         }
         if (m.kept === true) job.stayed = true; // 这一张就是他留着的那一页，没有重新打开过
@@ -417,7 +424,7 @@ function collect(job) {
     };
     chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage);
     timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
-    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls, early: job.onEarly ? true : undefined } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）；early：打开一页也先发一帧（页面打开之后变了、稳了一会儿就先拍一张标着 early 来，见 service/channel.js 的 hello）
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls, early: job.onEarly ? true : undefined, more: job.onEarly && MORE_FRAMES > 0 ? MORE_FRAMES : undefined } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）；early：打开一页也先发一帧（页面打开之后变了、稳了一会儿就先拍一张标着 early 来，见 service/channel.js 的 hello）；more：接着发最多再发几帧
   });
 }
 
@@ -728,7 +735,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
     job.callsKey = roleOf(session) + '|' + shape(full.split('?')[0]);
     Object.assign(job, callLogLib.plan(callLog, job.callsKey, { long: QUIET_LONG_MS, short: QUIET_SHORT_MS, base: QUIET_MS }));
   }
-  if (early && his) job.onEarly = (shot) => { try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME / RBI_EARLY_OPEN）：操作之后、或者打开之后头一张变了的样子交给要它的那一位（见 /rbi/act、/rbi/page）。净化不了的那一张就算了，照旧等停稳的
+  if (early && his) job.onEarly = (shot) => { early.job = job; try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME / RBI_EARLY_OPEN）：操作之后、或者打开之后头一张变了的样子交给要它的那一位（见 /rbi/act、/rbi/page）。净化不了的那一张就算了，照旧等停稳的。这一次收页记在 early 上：之后接着发的几张都在它名下（见 followNext）
   const mine = his ? keptPage(session) : null; // 他留着的那一页
   if (his) {
     job.keep = true;
@@ -802,15 +809,36 @@ async function preparePage(session, wanted) {
 }
 // 先发一帧的后半截（RBI_EARLY_FRAME，见 collectPage 的 early）：/rbi/act 先发了操作之后头一张变了的样子，停稳的那一张收在 asking 里；
 //   固定脚本拿着票来要（POST /rbi/page { follow }）。一张票只给同一个人、只用一回、FOLLOW_MS 内有效；同一个人手里的票最多 FOLLOW_MAX 张，多了最早的那张作废
-const follows = new Map(); // 票 → { sid, at, asking, page }（page：先发出去的那一页——停稳的那一张和它一样，就只说一声 same）
+const follows = new Map(); // 票 → { sid, at, asking, page, job?, handed? }（page：上一次发出去的那一页——停稳的那一张和它一样，就只说一声 same；job、handed：接着发的那几张是哪一次收页的、给到第几张了，见 followNext）
 const FOLLOW_MAX = 2;
-function followNote(session, token, asking, page) {
+function followNote(session, token, asking, page, job, handed) {
   const now = Date.now();
   for (const [k, f] of follows) if (now - f.at > FOLLOW_MS) follows.delete(k);
   const mine = [...follows].filter(([, f]) => f.sid === session.sid).sort((a, b) => a[1].at - b[1].at);
   while (mine.length >= FOLLOW_MAX) follows.delete(mine.shift()[0]);
-  follows.set(token, { sid: session.sid, at: now, asking, page });
+  follows.set(token, { sid: session.sid, at: now, asking, page, job, handed: handed || 0 });
 }
+// 拿着票来要（接着发开着时才有中间的那几张，RBI_MORE_FRAMES）：这一回收页里他还没拿过的头一帧先给；没有就等——停稳的那一张和下一帧谁先到算谁。
+//   新的帧来了（wakeFollows）等着的各自再看一眼。回 { frame }（中间的一帧，净化好了的）、{ got }（停稳的那一张）或 { err }
+const followWaiters = new Set(); // 正拿着票等下一张的那几个票
+function followNext(f) {
+  return new Promise((resolve) => {
+    let done = false;
+    const give = (v) => { if (done) return; done = true; followWaiters.delete(f); resolve(v); };
+    const look = () => { // 有他还没拿过的：等它净化好给出去（净化不了的跳过，看下一张）
+      if (done) return false;
+      const frames = f.job && f.job.frames;
+      if (!frames || f.handed >= frames.length) return false;
+      frames[f.handed++].then((frame) => give({ frame }), () => look());
+      return true;
+    };
+    f.look = look;
+    followWaiters.add(f);
+    if (look()) { f.asking.catch(() => {}); return; } // 停稳的那一张先到了也不要了：这一张给出去，下一张他拿着新票来要
+    f.asking.then((g) => give({ got: g }), (e) => give({ err: e }));
+  });
+}
+function wakeFollows(job) { for (const f of [...followWaiters]) if (f.job === job && f.look) f.look(); }
 // 先发一帧：停稳的那一张（asking）和操作之后头一张变了的样子（first.take 交来的）谁先到算谁。头一张先到：回 { first: 那一页（净化好了才给）}，停稳的那一张还在 asking 里；
 //   停稳的先到（页面没变、变得晚）：回 { got }
 function raceFirst(asking, first) {
@@ -1471,6 +1499,18 @@ const server = http.createServer(async (req, res) => {
         const f = session ? follows.get(b.follow.length <= 64 ? b.follow : '') : null;
         if (!f || f.sid !== session.sid || (f.used === true && !(DELTA && b.full === true && f.fullGiven !== true))) return sendJson(res, 404, { ok: false, msg: 'no such follow' }); // 不是他的票、用过一回的、过期了的。例外只有一个：只发变了的那几处那一回之后固定脚本放不上去、要整份（见 deltaOf）
         if (f.used === true) { f.fullGiven = true; follows.delete(b.follow); } else { f.used = true; if (!DELTA) follows.delete(b.follow); } // 一张票只用一回：给了变了的那几处的那一回，留着再给一回整份（到时间照旧作废）
+        if (b.full !== true) { // 整份的那一回（见下面 fullCopy）要的是停稳的那一张：中间的帧不插
+          const next = await followNext(f); // 接着发（RBI_MORE_FRAMES）开着时中间的帧先给（见 followNext）；没开时就是等到停稳的那一张。收不成的错照 /rbi/act 一样回
+          if (next.err) throw next.err;
+          if (next.frame) { // 中间的一帧：照头一张的样子给——标着 early、带着新票，后面还有（停稳的那一张，或者再往后的一帧）
+            const frame = next.frame, token = newId(12);
+            followNote(session, token, f.asking, frame, f.job, f.handed);
+            stats.earlyMore = (stats.earlyMore || 0) + 1;
+            noteSent(session, frame);
+            const d = deltaOf(session, frame, b); // 只发变了的那一块（RBI_DELTA）：拿他手上这一帧当底比
+            return sendBuffer(res, req, 200, Buffer.from(d ? deltaJson(frame, d, { early: true, follow: token }) : JSON.stringify(Object.assign({}, frame, { early: true, follow: token }))), JSON_HEADERS, once({}));
+          }
+        }
         const got = await f.asking; // 这一会儿多半还在收：等到它收完（收不成的错照 /rbi/act 一样回）
         // 停稳的和先发的一模一样：不用再换，说一声就是。按正文指纹的规矩比（见 pagePrint）：边缘编的元素编号、时间那一格里的字不算——时钟走了一秒不算变
         const same = !!(got && got.r && pagePrint(got.r.html) === pagePrint(f.page.html) && String(got.r.css || '') === String(f.page.css || ''));
@@ -1538,7 +1578,7 @@ const server = http.createServer(async (req, res) => {
         const page = await got.first.catch(() => null); // 净化好了的那一张（净化不了的不要：照旧等停稳的）
         if (page) {
           const token = newId(12);
-          followNote(session, token, asking, page);
+          followNote(session, token, asking, page, first.job, 0);
           stats.early++;
           if (process.env.RBI_DEBUG === '1') log('early', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'actions=' + actions.length, 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
           if (session) noteSent(session, page);
@@ -1592,7 +1632,7 @@ const server = http.createServer(async (req, res) => {
       const page = await got.first.catch(() => null);
       if (page) {
         const token = newId(12);
-        followNote(session, token, asking, page);
+        followNote(session, token, asking, page, first.job, 0);
         stats.early++;
         noteDoc(session, p + u.search, page);
         if (process.env.RBI_DEBUG === '1') log('early', shape(p).slice(0, 80), 'ms=' + (Date.now() - tDoc), 'actions=0', 'doc=1', 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
