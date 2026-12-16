@@ -1,7 +1,7 @@
 # 通用模式与效果测试
 
 > 2026-12-13。这一份定义“通用”到底保证什么、怎么测、什么算过。
-> 依据：`docs/standing.md`、`docs/role-shape.md`、`docs/ux-two-days.md`，以及 186 上的实测。
+> 依据：`docs/standing.md`、`docs/role-shape.md`、`docs/ux-two-days.md`，以及实验室里的实测。
 
 ## 1. 保证什么，不保证什么
 
@@ -59,19 +59,16 @@
 - 模板账号：按角色一组，只进环境变量，不进仓库；
 - 站点清单：静态/门户、SPA、电商、政务、视频、画布/地图、WebSocket、上传下载，每类 3–4 个。
 
-### 4.2 现场命令（186，经 Termix 跳板）
+### 4.2 现场命令（在实验室那台机器的状态目录里跑；怎么连上去不写在这里）
 
 ```bash
-ssh -J root@10.1.1.35 root@10.1.1.186
-cd /opt/src/rbi-split
-
 bash deploy_roles.sh                     # 语法检查 + 单测 + 只重启边缘
 bash admin.sh state                      # 清单、样子、留空格
 NET=host bash walk_run.sh                # 真实浏览器走查，只出数
 bash accept_run.sh 2 80 one              # 一个人
 bash accept_run.sh 2 80 stub             # 两个人（改名镜）
 bash strict.sh                           # 只凭清单的拒绝面
-python3 scan2.py /projects /reports /users /assistant
+python3 scan2.py <要审的几个页面路径>              # 内容审查
 bash elog.sh 80 300
 ```
 
