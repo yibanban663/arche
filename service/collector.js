@@ -22,6 +22,8 @@
 //                        自己停一会儿（可以比窗口还长），再发几个——窗口不能比这段停顿短。边缘照自己的记录知道“这个人的这一页往常有几个数据请求”，
 //                        学的时候、和还没到这个数的时候，任务上带的就是这个长窗口；到了这个数就不等它了。边缘那边也要带同一个变量才这样带
 //   RBI_QUIET_SHORT_MS   只在边缘上带（见 edge/edge.js）：到了往常那个数之后只等这么久
+//   RBI_TORN_SHARE  “先发一帧”不先发拆旧的那一下（百分数，缺省 0 = 不看）：页面变了之后元素的个数掉到原来的这个比例以下，是旧的一块拆了、新的还没画上，
+//                        这一张不先发（见 lib/capture.js 的 changed）。线上站点上清空搜索框、点进明细页的头一张多半是这样的一张，先发出去访客白闪一屏空白
 const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
@@ -36,7 +38,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -116,12 +118,14 @@ function settingsFromEnv(env) {
   if (quietLongMs > 60000) throw new TypeError('RBI_QUIET_LONG_MS must be a whole number between 0 and 60000 (milliseconds)');
   const earlyHoldMs = whole('RBI_EARLY_HOLD_MS', 120); // “先发一帧”里页面变了之后稳多久才先发（毫秒）。不带 = 120，和以前一模一样
   if (earlyHoldMs < 30 || earlyHoldMs > 1200) throw new TypeError('RBI_EARLY_HOLD_MS must be a whole number between 30 and 1200 (milliseconds)');
+  const tornShare = whole('RBI_TORN_SHARE', 0); // “先发一帧”不先发拆旧的那一下（百分数）。不带 = 0，不看，和以前一模一样
+  if (tornShare < 0 || tornShare > 90) throw new TypeError('RBI_TORN_SHARE must be a whole number between 0 and 90 (percent)');
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs,
+    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare,
   };
 }
 
