@@ -137,6 +137,8 @@ const EARLY_FRAME = process.env.RBI_EARLY_FRAME === '1'; // 页内点按先发�
                                                          // 停稳的那一张随后给（固定脚本拿着 follow 来要，见 follows）。缺省关：等到页面静止、只给那一张
 const EARLY_OPEN = process.env.RBI_EARLY_OPEN === '1'; // 打开一页也先发一帧：他自己要一页、这一页要现收（没有样子可填）的那一回，页面一打开、变了、稳了一小会儿，就先把那一张给他
                                                        // （/rbi/page 的答应里带 early 和 follow；整页打开时文档里多一行 rbi-early 带着票），停稳的那一张随后给。缺省关
+const TYPE_STREAM = process.env.RBI_TYPE_STREAM === '1'; // 输字不等：访客一串字的头一下就交、先发的那一帧换上了就放开忙（见 public/rbi.js 的 armType、followLater）。边缘这边：他又交了新的操作、上一回那一页还在等它静止，
+                                                //   不等了，那一页放开留给他，新的一回接着用（见 collectPage、collect 的 handOver）。缺省关
 const DELTA = process.env.RBI_DELTA === '1'; // 只发变了的那一块：页内操作回来时（先发的那一帧、停稳的那一张都算），边缘拿访客手上那一份和新的一份比，只发变了的那几处（lib/delta.js、见 deltaOf）。
                                               // 他手上那份不是这个会话最近发出去的、变得太多太大：照旧发整份。缺省关
 const deltaLib = DELTA ? require('./lib/delta') : null;
@@ -165,7 +167,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
@@ -332,18 +334,24 @@ function collect(job) {
     if (job.stopped) { reject(new Fail(503, 'stopped')); return; } // 排着队的时候就被叫停了：不开
     jobs.set(id, job);
     let chan = null, timer = null, last = null, css = '', finished = false, checked = !job.precheck;
-    const finish = (err, extra) => {
+    const finish = (err, extra, hand) => {
       if (finished) return;
       finished = true;
+      job.done = true;
       if (timer) clearTimeout(timer);
       jobs.delete(id);
-      const keep = !err && !!job.keep; // 他的页收成了就留一小会儿（见 collectPage）
+      const keep = !!job.keep && (hand === true || !err); // 他的页收成了就留一小会儿（见 collectPage）；放手留给他的下一回（hand）也留
       try { chan.send({ type: 'release', keep }); } catch (e) {} // 放手：这一页关掉，或者留给他
       if (keep) job.keptAsked = true;
       setTimeout(() => { try { chan.kill(); } catch (e) {} }, 150);
       if (err) reject(err); else resolve(Object.assign({}, last, extra || {}));
     };
     job.abort = () => finish(new Fail(503, 'stopped')); // 调用方要它停：按出错收尾，页马上放开
+    job.handOver = () => { // 输字不等（RBI_TYPE_STREAM）：他又交了新的操作，这一页不等它静止了——放开、留给他，新的一回接着用。先发出去的那一帧就是他现在看到的；
+      if (finished) return; //   停稳的那一张不给了（这一回按出错收尾，拿着票来要是 503，固定脚本什么都不换）
+      job.handed = true;
+      finish(new Fail(503, 'superseded'), null, true);
+    };
     const sendActions = () => {
       const todo = job.stayed && job.todo ? job.todo : job.actions; // 接着他留着的那一页做：只做还没做的。那一页已经不在了（那边重新打开过）就是整串
       const msgs = [];
@@ -367,7 +375,7 @@ function collect(job) {
       if (m.type === 'dom-snapshot') {
         if (m.css) css = m.css; // 样式没变时引擎不重发，留最近一份
         if (m.early === true) { // “先发一帧”的那一张（操作之后页面刚变了的样子）：只交给要它的那一位（见 collectPage 的 early），不当结果；停稳的那一张照旧等
-          if (job.onEarly) { try { job.onEarly(shotOf(m, css)); } catch (e) {} }
+          if (job.onEarly) { job.earlyGiven = true; job.landed = String(m.path || job.page).split('#')[0]; try { job.onEarly(shotOf(m, css)); } catch (e) {} }
           return;
         }
         if (m.kept === true) job.stayed = true; // 这一张就是他留着的那一页，没有重新打开过
@@ -418,6 +426,7 @@ async function withSlot(fn, job) {
   try { return await fn(); } finally { const next = queue.shift(); if (next) { clearTimeout(next.timer); next.resolve(true); } else running--; }
 }
 async function render(job) {
+  if (!job.settled) job.settled = new Promise((r) => { job.settleDone = r; });
   if (!job.background && !job.speculative && roles) roles.stopBackground(); // 访客要收页了：后台为抠样子正在收的那一个停下、页马上放开（见 lib/roles.js）。替访客先收着备用的那一次不算访客要：不打断
   stats.renders++;
   const t0 = Date.now();
@@ -437,8 +446,8 @@ async function render(job) {
     learnAssets(r);
     if (process.env.RBI_DEBUG === '1') log('job done', job.page, '->', r.path, (Date.now() - t0) + 'ms');
     return r;
-  } catch (e) { if (job.stopped) { if (job.speculative) stats.warmYield++; else stats.bgStopped++; } else stats.renderFail++; throw e; } // 给访客让路停下的那一次不算收页失败（替访客先收着备用的让路另记一个数）
-  finally { if (job.speculative) speculating.delete(job); }
+  } catch (e) { if (job.stopped) { if (job.speculative) stats.warmYield++; else stats.bgStopped++; } else if (job.handed === true) stats.handOver++; else stats.renderFail++; throw e; } // 给访客让路停下的那一次不算收页失败（替访客先收着备用的让路另记一个数）
+  finally { if (job.speculative) speculating.delete(job); if (job.settleDone) job.settleDone(); } // 这一回收完了（成了、没成成都算）：输字不等时等它（见下面 /rbi/act）
 }
 // 这一页这一次收页转发过哪些接口：记在页名下。侦察模式（manifest.learn）同时记进全局清单。
 // 记在页名下是为了通用：页面自己发起的权限/角色/当前用户接口，第一次收页就自动进这一页的清单，
@@ -573,7 +582,7 @@ function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber 
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -697,6 +706,7 @@ function leftPage(session, wanted) {
 async function collectPage(session, full, anonymous, held, list, rec, pre, why, warm, early) {
   const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   const his = !!session && !warm; // 他自己要的这一页
+  if (his && list.length) session.live = job; // 输字不等：他带着操作的这一回收完之前，又交了新的操作的话这一回要让路（见下面 /rbi/act、collect 的 handOver）
   if (warm) { job.speculative = true; job.entry = warm; }
   job.why = why || 'other'; // 这一次为什么是收的、不是填的（只有叫法，见 pageForBody）
   stats.captured[job.why] = (stats.captured[job.why] || 0) + 1;
@@ -725,13 +735,19 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
   if (rec) rec.job = job;
   let r, kept = null;
   try { r = await render(job); }
-  catch (e) { if (his) session.kept = job.keptAsked ? { path: null, applied: [], at: Date.now() } : null; throw e; } // 留下了却没能发给他：那一页做到哪儿说不准，记成不知道，下一次从头做
+  catch (e) {
+    // 留下了却没能发给他：那一页做到哪儿说不准，记成不知道，下一次从头做。放手留给他的下一回（输字不等）例外：操作都做过了、先发的那一帧也给出去了，就是停在这一页上、做过这一串
+    if (his) session.kept = job.keptAsked ? (job.handed === true ? { path: job.landed || full, applied: list.map((a) => JSON.parse(JSON.stringify(a))), at: Date.now() } : { path: null, applied: [], at: Date.now() }) : null;
+    if (his && session.live === job) session.live = null; // 没登录的人（session 是空的）不走输字不等那一段
+    throw e;
+  }
   if (his) { // 这一下之后他就是留着这一页的人：记下它停在哪儿、替他做过什么
     const landed = String(r.path || full).split('#')[0];
     kept = session.kept = { path: landed, applied: landed !== full || r.drop ? [] : list.map((a) => JSON.parse(JSON.stringify(a))), at: Date.now() };
     if (why === 'prepare') kept.prepared = true; // 这一页是落页备真页替他备下的（见 preparePage）：他手上是填好的页时也接着用它
   }
   if (his && session.skel) session.skel.delete(full); // 他现在看的是真实页面
+  if (session && session.live === job) session.live = null;
   const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {});
   if (job.wrote) page.wrote = true; // 这一下带着写操作、源站收下了：告诉他——固定脚本手里备着的几页都是写之前收的，不要了（见 public/rbi.js 的 apply）
   job.page = page;
@@ -1475,6 +1491,7 @@ const server = http.createServer(async (req, res) => {
       if (session && p === '/rbi/act' && session.preparing && session.preparing.full === want.split('#')[0]) await session.preparing.promise.catch(() => {}); // 正替他备着一页：等它收完，这一下接着用留着的那一页（见 preparePage）
       const openEarly = EARLY_OPEN && p === '/rbi/page' && session && !actions.length && !early && b.warm !== true && b.refresh !== true && b.prepare !== true && b.back !== true && typeof b.follow !== 'string'; // 打开一页也先发一帧（RBI_EARLY_OPEN）：他自己要一页、这一页要现收的那一回（预取来的、刷新、预取都不算）
       const first = (EARLY_FRAME && p === '/rbi/act' && session && actions.length) || openEarly ? { take: null } : null; // 先发一帧的那一位（RBI_EARLY_FRAME / RBI_EARLY_OPEN，见 collectPage）：页内带着操作的、打开一页的
+      if (TYPE_STREAM && session && session.live && session.live.done !== true && session.live.earlyGiven === true) { const live = session.live; live.handOver(); await live.settled; } // 输字不等（RBI_TYPE_STREAM）：上一回先发的那一帧已经换上了、那一页还在等它静止——不等了，放开留给他，这一回接着用
       const asking = pageFor(session, want, actions, pre, first);
       asking.catch(() => {}); // 先发一帧给出去了、停稳的那一张没人来要：它收完、收不成，都不落成没人接的错
       let got = early ? { got: early.got } : first ? await raceFirst(asking, first) : { got: await asking };
