@@ -14,6 +14,7 @@
   var EAGER = META('rbi-prefetch-eager') === '1'; // 不等鼠标（docs/EDGE.md“预取”）：边缘开着，一页换上来就把这一页上的去处挨个要来备着（见 warmLinks）
   var MORPH = META('rbi-morph') === '1'; // 原地换（docs/EDGE.md“原地换”）：边缘开着，还在这一页的操作回来时不整页换，对着手上的改（见 swap）
   var GO = META('rbi-go') === '1'; // 导航学习放宽（RBI_GO）：交操作时把手上这一页的骨架带回去（任何页都带，不只填好的页），边缘拿它来对骨架、学“点了只是去另一页”
+  var ACT_WARM = META('rbi-act-prefetch') === '1'; // 动作预取（RBI_ACT_PREFETCH）：鼠标停在不是链接的可点元素上一小会儿，先让边缘把这一下做掉（warm），真点的时候已经做过、接着用
   var REALDOC = /^1;([A-Za-z0-9]{1,32})$/.exec(META('rbi-real')); // 这一份文档是边缘先替他收着备用的那一页（后面是它的正文指纹）：隔一小会儿自己再要一份（见 refresh）
   var EARLYDOC = /^([A-Za-z0-9]{1,32})$/.exec(META('rbi-early')); // 这一份文档是打开一页先发的那一帧（RBI_EARLY_OPEN，后面是票）：拿着票去要停稳的那一张（见 follow）
   if (EARLYDOC) { var em = document.querySelector('meta[name="rbi-early"]'); if (em && em.parentNode) em.parentNode.removeChild(em); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
@@ -43,6 +44,7 @@
   //   warmReal  预取来、留着的是真收下来的一页（边缘没拿样子填、先替他收了一页备着，real）有几回
   //   lastInput 访客上一次在这份文档上动（动鼠标、点、按键、滚）是什么时候：不等鼠标的那一套只在他动着的这一阵要（见 warmLinks）
   var warmed = {}, warmAt = {}, warmOrder = [], warmKept = 0, warmFail = 0, warming = 0, warmOff = !WARM, dwellT = null, mySkel = null, refreshed = 0, docGen = 0, warmNo = {}, warmReal = 0, lastInput = Date.now(), early = 0, prepared = 0; // prepared：落页备真页叫了几回
+  var actWarmAt = {}, actWarmBusy = false; // 动作预取：这个位置刚预跑过是什么时候、当前有没有一回在跑
   var WARM_WAIT = 5000, WARM_MAX = 2, WARM_KEEP = 12, WARM_FRESH = 800, DWELL = 50; // WARM_FRESH：预取来的那一页多久之内算“刚取的”，不用再要一份
   var EAGER_MAX = 12, EAGER_GAP = 60, EAGER_AGAIN = 4000, EAGER_IDLE = 15000, EAGER_MISS = 30000, REAL_REFRESH = 400; // 不等鼠标：一回最多要几条去处、换上来之后隔多久要第一回、隔多久再巡一遍、他多久没动就不巡了、说预取不了的多久不再问；真收下来的那一页换上来隔多久再要一份（见 refresh）
   var swaps = 0, morphs = 0, morphFail = 0; // 这一份文档里：body 整个换了几次、原地改了几次、原地改不成退回整页换几次
@@ -372,10 +374,28 @@
     }
   }
   // 指着链接一小会儿（鼠标掠过的不算）就去要那一页。要到了留着给他点的那一下；要不到不出声——他真点的时候照常去要
+  // 动作预取（RBI_ACT_PREFETCH）：指着的不是链接、是可点的按钮/tab/行：先让边缘在他留着的那一页上把这一下做掉
   function intent(el) {
-    if (!WARM || warmOff || busy || leaving || HELD || LOGIN || !el.isConnected) return;
-    var p = linkOf(el);
-    if (p) warmPath(p, false, false);
+    if (busy || leaving || HELD || LOGIN || !el.isConnected) return;
+    if (WARM && !warmOff) { var p = linkOf(el); if (p) { warmPath(p, false, false); return; } }
+    if (ACT_WARM) warmAct(el);
+  }
+  // 先在边缘把这一下做掉：交的是“这一页已经做过的（pending）加这一下”，和他真点的时候交的一样；边缘做过的不再做。
+  //   不预跑输入框/表单提交/带值的操作（值可能是他打的内容，也可能触发写）；同时只跑一回；同一个位置 4 秒内不重复跑。
+  function warmAct(el) {
+    if (!ACT_WARM || actWarmBusy || busy || queued || leaving || HELD || LOGIN || version !== sent || !el || !el.isConnected) return;
+    var t = el.closest ? el.closest('button,[role="tab"],[role="button"],[role="menuitem"],[data-xy-id]') : null;
+    if (!t || t === document.body || t.closest('a[href]') || t.closest('form')) return;
+    if (document.activeElement && /^(input|textarea|select)$/i.test(document.activeElement.tagName)) return;
+    var a = clickOf(t);
+    if (a.path === null) return;
+    var list = pending.map(bare).concat([bare(a)]);
+    if (list.length > 12) return; // 一长串不预跑
+    var k = base + '|' + a.path + '|' + a.mark + '|' + pending.length, now = Date.now();
+    if (actWarmAt[k] && now - actWarmAt[k] < 4000) return;
+    actWarmAt[k] = now; actWarmBusy = true;
+    var end = function () { actWarmBusy = false; };
+    call('/rbi/act', { base: base, actions: list, warm: true, skel: mySkel || (GO ? curSkel() : undefined) }).then(end, end);
   }
   // 替他要一页备着（鼠标指上了的，或者不等鼠标自己要的 eager；renew = 手里那一份快到期了、要一份新的）。要到了留着给他点的那一下
   function warmPath(p, eager, renew) {
@@ -737,7 +757,7 @@
   setInterval(function () { if (rels.length && !(relTick++ % 30)) tickRels(); }, 1000);
 
   // 预取：鼠标指着链接（掠过的不算，见 onIntent）、键盘聚焦到链接上、手指按到链接上。只有边缘说了开着（文档里的 rbi-prefetch）才听
-  if (WARM) {
+  if (WARM || ACT_WARM) {
     document.addEventListener('pointerover', onIntent, true);
     document.addEventListener('focusin', onIntent, true);
     document.addEventListener('touchstart', onIntent, true);
