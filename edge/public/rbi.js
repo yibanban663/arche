@@ -20,6 +20,7 @@
   var TYPE_PAUSE = PAUSE ? Number(PAUSE[1]) : 700, TYPE_SAFE = !!PAUSE; // TYPE_SAFE：新的做法——输入法还在组字的时候不计时，组完再计时（见输入那一段）
   var PREPARE_ON = META('rbi-prepare') === '1'; // 落页备真页（docs/EDGE.md“落页备真页”）：边缘开着，落在照样子填的一页上之后隔一小会儿，叫边缘替他先收一页留着（见 prepare）
   var DELTA_ON = META('rbi-delta') === '1'; // 只发变了的那一块（docs/EDGE.md“只发变了的那一块”）：边缘开着，页内操作回来时只发变了的那几处，这里照着放到手上的页面上（见 patched）
+  var STREAM = META('rbi-type-stream') === '1'; // 输字不等（docs/EDGE.md“输字不等”）：边缘开着，一串字的头一下就交、不等停顿；先发的那一帧换上了就放开忙（见 armType、followLater）
   var DOCDOC = /^([A-Za-z0-9]{8,64})$/.exec(META('rbi-doc')); // 这一份文档的编号（整页打开进来的才有）：交操作时带着，边缘拿这一份当底（见 patched）
   if (DOCDOC) { var dm = document.querySelector('meta[name="rbi-doc"]'); if (dm && dm.parentNode) dm.parentNode.removeChild(dm); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
   var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
@@ -44,6 +45,9 @@
   var WARM_WAIT = 5000, WARM_MAX = 2, WARM_KEEP = 12, WARM_FRESH = 800, DWELL = 50; // WARM_FRESH：预取来的那一页多久之内算“刚取的”，不用再要一份
   var EAGER_MAX = 12, EAGER_GAP = 60, EAGER_AGAIN = 4000, EAGER_IDLE = 15000, EAGER_MISS = 30000, REAL_REFRESH = 400; // 不等鼠标：一回最多要几条去处、换上来之后隔多久要第一回、隔多久再巡一遍、他多久没动就不巡了、说预取不了的多久不再问；真收下来的那一页换上来隔多久再要一份（见 refresh）
   var swaps = 0, morphs = 0, morphFail = 0; // 这一份文档里：body 整个换了几次、原地改了几次、原地改不成退回整页换几次
+  var lastTypeSend = 0, settling = null, lateSettled = null; // 输字不等：上一次“马上交”是什么时候（两次之间至少隔 TYPE_GAP）；停稳的那一张还在要的那一回（不占着忙，见 followLater）；
+  //   回来了可手上还有一次没完：先留着，忙完了再放（见 next）
+  var TYPE_GAP = 300;
   var myDoc = DELTA_ON && DOCDOC ? DOCDOC[1] : null, patches = 0, patchFail = 0, patchBytes = 0; // 只发变了的那一块：手上这一份的编号（边缘给的，整页打开的文档里带着；交操作时带回去让边缘拿它当底）、照着放了几回、放不上去要整份几回、放上去的一共多少字节
 
   // 元素的结构位置：从 body 往下数子元素的序号（与引擎的 pathOf 同一算法）。不用元素编号：编号按出现先后发，
@@ -153,7 +157,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -176,8 +180,25 @@
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
       var need = apply(o.j, actions, 'push');
       if (need === 'full') return fullCopy(o.j, actions); // 只发了那几处、放不上去：要整份
+      if (o.j.early === true && typeof o.j.follow === 'string' && STREAM) { show(false); followLater({ token: o.j.follow, actions: actions, gen: docGen, version: version, doc: myDoc }); return; } // 输字不等：先发的那一帧换上了就放开忙（这一条链到此为止，下面 next 就放开），停稳的那一张在后面要（见 followLater）。不把它接在链上：接上链就等于还在忙
       if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, actions); // 边缘先发了一帧（RBI_EARLY_FRAME）：手上先换上这一张，停稳的那一张拿着票去要，要到了才放手（见 follow）
     }).catch(function () { fail(); }).then(next);
+  }
+  // 输字不等：停稳的那一张在后面要，不占着忙（先发的那一帧已经换上了）。要到的时候他已经不在这一帧上了（又交过操作、去过别的页、换过文档）：什么都不换——
+  //   新的那一次自己会带画面来；上一回那一页边缘已经放给了新的一回，这张票多半是要不到的（503）。都不提示
+  function followLater(s) {
+    early++;
+    settling = s;
+    call('/rbi/page', { follow: s.token, doc: DELTA_ON && s.doc ? s.doc : undefined }).then(function (o) {
+      if (settling === s) settling = null;
+      if (expired(o.status) || queued || leaving || !o.j || o.j.ok !== true || o.j.same === true || (typeof o.j.html !== 'string' && !(o.j.delta && typeof o.j.delta === 'object'))) return;
+      if (busy) { s.j = o.j; lateSettled = s; return; } // 手上还有一次没完（他又交了操作，正等着答复）：先留着，忙完了再放（见 next）。不能扔：扔了他就停在这一帧上了
+      settled(s, o.j);
+    }).catch(function () { if (settling === s) settling = null; });
+  }
+  function settled(s, j) { // 停稳的那一张换上去：他还停在这一帧上（没再交过操作、没换过文档）才换
+    if (docGen !== s.gen || version !== s.version) return; // 这中间他动过了：不换他手上的（新的那一次自己会带画面来）
+    try { if (apply(j, s.actions, 'push') === 'full') fullCopy(j, s.actions); } catch (e) {} // 放不上去：要整份
   }
   // 停稳的那一张（边缘先发了一帧：见 flush）：拿着票去要。和先发的一模一样（边缘只说一声 same）、没要到（票过期了、边缘那边收页出了错）：什么都不换，
   //   手上留着先发的那一张，也不提示——他看到的已经是操作之后的样子了。操作那一串照先发的那一回带：页面没换地方时它们还得留着（见 apply）
@@ -232,6 +253,8 @@
     if (leaving) return;
     var q = queued;
     if (q) { queued = null; go(q.p, q.nav, q.back); return; }
+    var late = lateSettled; // 输字不等：方才停稳的那一张回来时手上在忙、先留着的：现在放（见 followLater）。中间换过文档、他又动过了的里面自己就不放
+    if (late) { lateSettled = null; settled(late, late.j); }
     if (version === sent || HELD || !pending.length) show(false); else flush();
   }
   // 预取来的那一页：还在的话拿走（只用一次）。放得太久了（过了边缘说它能用的时间）就不用，照常去要
@@ -737,11 +760,16 @@
   //   停多久：边缘在文档里写了 rbi-type-pause 就是它；没写是 0.7 秒，和以前一样。写了的时候（TYPE_SAFE）输入法还在组字的那一会儿不计时——组到一半时框里的字不是他要交的，
   //   交出去源站照着它筛、回来再把框里的字换掉，他正在组的字就乱了。组完（compositionend）再开始计时。Chrome 里组字时每一下 input 都带 isComposing、最后那一下排在 compositionend 前面，
   //   别的浏览器排在后面：两头都接，以晚的那一下为准
+  var typeGo = function (t) { if (HELD || LOGIN || !t.isConnected) return; collectInputs(); flush(); };
   var armType = function (t) { // 输入停下来，过一会儿交给边缘
     clearTimeout(typeTimer);
+    if (STREAM && !busy && !leaving && Date.now() - lastTypeSend >= TYPE_GAP) { // 输字不等：这一串的头一下就交，不等停顿。离上一次“马上交”不够久的照旧等停顿
+      lastTypeSend = Date.now();
+      typeTimer = setTimeout(function () { typeGo(t); }, 20); // 隔一小会儿：同一瞬间连着来的几下（粘贴、输入法整串上屏）算一下
+      return;
+    }
     typeTimer = setTimeout(function () { // “边输边筛”的框：停顿一会儿交给边缘，才有反应
-      if (HELD || LOGIN || !t.isConnected) return;
-      collectInputs(); flush();
+      typeGo(t);
     }, TYPE_PAUSE);
   };
   document.addEventListener('input', function (e) {
