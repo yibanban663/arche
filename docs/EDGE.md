@@ -459,7 +459,7 @@ RBI_COLLECT_URL=ws://collector:18136/ws node edge/edge.js
 | `RBI_CHROME` / `RBI_NO_SANDBOX` | 无 | 只在 `local` 时：浏览器程序的位置；`RBI_NO_SANDBOX=1` 关掉浏览器沙箱（只在拿不到用户命名空间的环境里用） |
 | `RBI_STATE_DIR` | `/state` | 清单、样子放哪 |
 | `RBI_PORT` / `RBI_BIND` | `18135` / `0.0.0.0` | 监听端口、地址 |
-| `RBI_MAX_PAR` | `6` | 同时在收的页面上限。到了排一小会儿队，队满或等太久回“忙”。不要靠调大它当完成 |
+| `RBI_MAX_PAR` | `6` | 同时在收的页面上限。到了排一小会儿队，队满或等太久回“忙”。不要靠调大它当完成。它和收 DOM 的服务的上限（`RBI_MAX_PAGES`，缺省 16）要配得上：服务到了上限回 `LIMIT`、不排队，排不排队由边缘定；边缘这边的大过它，访客真要的页会被回“忙”，而不是排一会儿队（[PROTOCOL.md](PROTOCOL.md)） |
 | `RBI_MAX_QUEUE` / `RBI_QUEUE_MAX_MS` | `200` / `20000` | 队多长、最多等多久 |
 | `RBI_JOB_TIMEOUT_MS` | `30000` | 一次收页多久算超时 |
 | `RBI_SESSION_TTL_MS` / `RBI_MAX_SESSIONS` | `7200000` / `2000` | 会话多久不用作废、最多留几个 |
