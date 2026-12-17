@@ -26,6 +26,8 @@
 //                        这一张不先发（见 lib/capture.js 的 changed）。线上站点上清空搜索框、点进明细页的头一张多半是这样的一张，先发出去访客白闪一屏空白
 //   RBI_THAW_VISIBLE  1：留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）。不带：解冻和以前一样只做原来的一步，解冻以后这一页在浏览器那里还是“看不见的”，
 //                        要量过尺寸、走过动画帧才画出来的东西画不出来（连线、小地图一类）。引擎开在自己的进程里时边缘读它
+//   RBI_THAW_QUIET    1：藏起来、重新被看见的那两下不让页面知道（见 lib/capture.js 的 quietWake；RBI_THAW_VISIBLE 开着才有这两下）。不带：页面照常收到
+//                        visibilitychange、focus 这些事件，和以前一样。引擎开在自己的进程里时边缘读它
 const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
@@ -40,7 +42,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -123,12 +125,13 @@ function settingsFromEnv(env) {
   const tornShare = whole('RBI_TORN_SHARE', 0); // “先发一帧”不先发拆旧的那一下（百分数）。不带 = 0，不看，和以前一模一样
   if (tornShare < 0 || tornShare > 90) throw new TypeError('RBI_TORN_SHARE must be a whole number between 0 and 90 (percent)');
   const thawVisible = e.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见。不带 = 不做，和以前一模一样
+  const thawQuiet = e.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道。不带 = 不做，和以前一模一样
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible,
+    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet,
   };
 }
 

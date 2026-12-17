@@ -143,10 +143,17 @@ const TYPE_STREAM = process.env.RBI_TYPE_STREAM === '1'; // 输字不等：访�
 const DELTA = process.env.RBI_DELTA === '1'; // 只发变了的那一块：页内操作回来时（先发的那一帧、停稳的那一张都算），边缘拿访客手上那一份和新的一份比，只发变了的那几处（lib/delta.js、见 deltaOf）。
                                               // 他手上那份不是这个会话最近发出去的、变得太多太大：照旧发整份。缺省关
 const deltaLib = DELTA ? require('./lib/delta') : null;
+const DELTA_MAX_OPS = Math.min(20000, Math.max(100, int('RBI_DELTA_MAX_OPS', 400))); // 只发变了的那一块：一份里最多几处（100–20000）。不给就是 400，和以前一模一样。页面一段一段画出来的，后面那一帧比他手上那一帧多出几百上千个小改动（每处都不大），
+                                                                   // 400 处就改成发整份了：访客的浏览器要整份解析、再和手上的比着换页面。只在 RBI_DELTA 开着时有用
+const STATE_ASYNC = process.env.RBI_STATE_ASYNC === '1'; // 状态文件（清单、样子）的写在别的线程上做（lib/statefile.js）：同步写的时候边缘手里的事都停着——样子文件上兆，磁盘慢的时候一回就是两三百毫秒，正好赶在发帧、转接口的那一会儿上。缺省关：当场同步写，和以前一模一样
+const stateFile = STATE_ASYNC ? require('./lib/statefile') : null;
+const FOREGROUND_FIRST = process.env.RBI_FOREGROUND_FIRST === '1'; // 有人正等着收页（交了操作、要一页）的时候，不替他另起预取的收页：两页在同一个浏览器里抢处理器，等着的那一页自己就慢了（见 foregroundQuiet）。缺省关：照旧
+const FOREGROUND_WAIT_MS = int('RBI_FOREGROUND_WAIT_MS', 4000); // 上面那样等他收完，最多等多久（毫秒）；过了照旧
 const EARLY_HOLD_MS = Math.min(1200, Math.max(30, int('RBI_EARLY_HOLD_MS', 120))); // 先发一帧里页面变了之后稳多久才先发（毫秒，30–1200）。不给就是 120，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const EARLY_MIN_SHARE = Math.min(90, Math.max(0, int('RBI_TORN_SHARE', 0))); // 先发一帧不先发拆旧的那一下（百分数，0–90）：页面变了之后元素的个数掉到原来的这个比例以下是旧的一块拆了、新的还没画上，这一张不先发（见 lib/capture.js 的 changed）。不给就是 0，不看，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const THAW_VISIBLE = process.env.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）：解冻以后这一页在浏览器那里还是“看不见的”，要量过尺寸、走过动画帧才画出来的东西画不出来。缺省关，解冻和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
+const THAW_QUIET = process.env.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道（见 lib/capture.js 的 quietWake）：要 THAW_VISIBLE 开着才有这两下。缺省关，页面照常收到 visibilitychange、focus 这些事件。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const MORE_FRAMES = Math.min(6, Math.max(0, int('RBI_MORE_FRAMES', 0))); // 接着发：先发一帧以后最多再发几帧（0–6）。页面分几段画出来的，先发的那一帧之后每变一段、稳一会儿，再拍一张发出去，访客手上跟着一段一段出来；不给就是 0，只发头一张，和以前一模一样
 const TYPE_PAUSE_ASKED = whole('RBI_TYPE_PAUSE_MS', 0), TYPE_PAUSE_MS = TYPE_PAUSE_ASKED >= 100 ? Math.min(5000, TYPE_PAUSE_ASKED) : 0; // 输入停顿：访客在框里输字，停了这么久就交给边缘（毫秒，100–5000；小于 100 的当没给）。不给：固定脚本停 0.7 秒才交，和以前一模一样；
                                                                                                                                                // 给了才在文档里写一行 rbi-type-pause，固定脚本照它计时，而且输入法还在组字的时候不计时、组完再计时（见 public/rbi.js 的输入）。缺省关
@@ -220,6 +227,7 @@ const saveManifest = () => {
   if (saveT) return;
   saveT = setTimeout(() => {
     saveT = null;
+    if (STATE_ASYNC) return stateFile.writeStateFile(STATE, 'manifest.json', () => JSON.stringify(manifest, null, 1), (m) => log('manifest not saved:', m), true); // 写在别的线程上做（RBI_STATE_ASYNC）
     try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(MANIFEST_FILE + '.tmp', JSON.stringify(manifest, null, 1)); fs.renameSync(MANIFEST_FILE + '.tmp', MANIFEST_FILE); } catch (e) { log('manifest not saved:', e.message); }
   }, 500);
 };
@@ -317,7 +325,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -429,8 +437,18 @@ function collect(job) {
 }
 
 let running = 0;
+let fgRunning = 0; // 上面里面有访客正等着的那几个（不是后台的、也不是替访客先收着备用的）。见 foregroundQuiet
+const fgWaiters = [];
 const queue = [];
 const speculating = new Set(); // 正在替访客先收着备用的那几个任务（见 warmPage）
+function wakeForeground() { for (const w of fgWaiters.splice(0)) { clearTimeout(w.timer); w.resolve(); } }
+// 有人正等着收页（交了操作、要一页）的那几个还在收：预取的请求等他们收完再走（RBI_FOREGROUND_FIRST）。两页在同一个浏览器里抢处理器，
+//   等着的那一页自己就慢了——实验室站点上量到：点进一页的同时另起一页预取，点进去的那一页晚画齐将近半秒。
+//   没人等着：马上走。最多等 RBI_FOREGROUND_WAIT_MS，过了照旧（不叫预取一直等不到）。只管后起的：已经在收的那一页照旧收完，不白扔
+function foregroundQuiet() {
+  if (!fgRunning) return Promise.resolve();
+  return new Promise((resolve) => { const w = { resolve }; w.timer = setTimeout(() => { const i = fgWaiters.indexOf(w); if (i >= 0) fgWaiters.splice(i, 1); resolve(); }, FOREGROUND_WAIT_MS); fgWaiters.push(w); });
+}
 function yieldSpeculative() { // 访客真要收页、名额不够：它们停下让路，页马上放开。已经有访客在等它那一份的（同一个人正点了那一页）不停——等的就是它
   for (const j of speculating) { if (j.entry && j.entry.waiters) continue; j.stopped = true; if (j.abort) { try { j.abort(); } catch (e) {} } }
 }
@@ -454,6 +472,8 @@ async function render(job) {
   job.rules = new Set();
   if (process.env.RBI_DEBUG === '1') log('job', job.page, 'held=' + job.held, 'storage=' + Object.keys(job.storage).map((k) => k + ':' + String(job.storage[k]).length).join(','));
   if (job.speculative) speculating.add(job);
+  const fg = !job.background && !job.speculative;
+  if (fg) fgRunning++;
   try {
     let waited = 0; // 排队等了多久（见 withSlot）
     const r = await withSlot(() => { waited = Date.now() - t0; return collect(job); }, job);
@@ -468,7 +488,7 @@ async function render(job) {
     if (process.env.RBI_DEBUG === '1') log('job done', job.page, '->', r.path, (Date.now() - t0) + 'ms');
     return r;
   } catch (e) { if (job.stopped) { if (job.speculative) stats.warmYield++; else stats.bgStopped++; } else if (job.handed === true) stats.handOver++; else stats.renderFail++; throw e; } // 给访客让路停下的那一次不算收页失败（替访客先收着备用的让路另记一个数）
-  finally { if (job.speculative) speculating.delete(job); if (job.settleDone) job.settleDone(); } // 这一回收完了（成了、没成成都算）：输字不等时等它（见下面 /rbi/act）
+  finally { if (job.speculative) speculating.delete(job); if (job.settleDone) job.settleDone(); if (fg) { fgRunning--; wakeForeground(); } } // 这一回收完了（成了、没成成都算）：输字不等时等它（见下面 /rbi/act）；等他收完的预取放行（见 foregroundQuiet）
 }
 // 这一页这一次收页转发过哪些接口：记在页名下。侦察模式（manifest.learn）同时记进全局清单。
 // 记在页名下是为了通用：页面自己发起的权限/角色/当前用户接口，第一次收页就自动进这一页的清单，
@@ -885,7 +905,7 @@ function deltaOf(session, page, b) {
   const mine = typeof b.doc === 'string' && /^[A-Za-z0-9]{1,32}$/.test(b.doc) ? docOf(session, b.doc) : null;
   const why = typeof b.doc !== 'string' || !/^[A-Za-z0-9]{1,32}$/.test(b.doc) ? 'no-doc' : !mine ? 'no-base' : mine.path !== page.path ? 'path' : mine.held !== page.held ? 'held' : String(mine.css || '') !== String(page.css || '') ? 'css' : typeof mine.html !== 'string' ? 'html' : null;
   const info = {};
-  const d = why ? null : deltaLib.diff(mine.html, page.html, info);
+  const d = why ? null : deltaLib.diff(mine.html, page.html, info, DELTA_MAX_OPS);
   if (!d) {
     if (!why) stats.deltaFull++;
     if (process.env.RBI_DEBUG === '1') log('delta-none', String(why || 'big-' + (info.over || '?')), 'was=' + (mine && typeof mine.html === 'string' ? mine.html.length : 0), 'now=' + page.html.length, 'bytes=' + (info.bytes || 0), 'filled=' + (mine && mine.filled ? 1 : 0) + '/' + (page.filled ? 1 : 0), 'held=' + (mine && mine.held ? 1 : 0) + '/' + (page.held ? 1 : 0), 'css=' + String(mine && mine.css || '').length + '/' + String(page.css || '').length);
@@ -1118,6 +1138,7 @@ const saveShapes = () => {
   if (!roles || shapeSaveT) return;
   shapeSaveT = setTimeout(() => {
     shapeSaveT = null;
+    if (STATE_ASYNC) return stateFile.writeStateFile(STATE, 'shapes.json', () => JSON.stringify(roles.dump()), (m) => log('shapes not saved:', m), true); // 写在别的线程上做（RBI_STATE_ASYNC）。内容函数写真要写的时候才调：排着的这一会儿样子又长了，写出的是最新的
     try { fs.mkdirSync(STATE, { recursive: true }); fs.writeFileSync(SHAPE_FILE + '.tmp', JSON.stringify(roles.dump())); fs.renameSync(SHAPE_FILE + '.tmp', SHAPE_FILE); } catch (e) { log('shapes not saved:', e.message); }
   }, 2000);
 };
@@ -1528,6 +1549,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/rbi/page' && b.warm === true) { // 预取（见 warmPage）。缺省关着：回空的，什么也不做
         if (!PREFETCH) return sendEmpty(res);
+        if (FOREGROUND_FIRST) await foregroundQuiet(); // 有人正等着他那一页收完：等他收完再替他先收别的页（见 foregroundQuiet）。等完了短缓存重新看（这一会儿里也许已经填好了）
         const tWarm = Date.now();
         const w = session ? await warmPage(session, want, PREFETCH_EAGER && b.eager === true, b.renew === true) : null;
         if (process.env.RBI_DEBUG === '1') log('warm', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tWarm), 'eager=' + (b.eager === true ? 1 : 0), 'got=' + (!w ? 'none' : w.got.r.filled ? 'filled' : 'real'), 'fresh=' + (w ? (w.fresh ? 1 : 0) : '-'), 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 预取一次用了多久、给了什么（排查用：只有路径形态和数）
