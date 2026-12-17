@@ -18,7 +18,7 @@ const drawnEnough = (again, first) => shapeLib.weight(again.page && again.page.h
 module.exports = function createRoleShapes(deps) {
   const D = deps;
   const retryMs = Number(deps.retryMs) > 0 ? Number(deps.retryMs) : 600000;
-  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reachTry: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set(), reach: new Map(), reachUse: new Map() }; // reach、reachUse：直达兜底试过的（见 mayReach）
+  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, fillFetch: 0, fillBind: 0, fillDoc: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reachTry: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set(), reach: new Map(), reachUse: new Map() }; // reach、reachUse：直达兜底试过的（见 mayReach）
   const key = (role, sp) => String(role || '') + '\u0000' + sp;
   const name = (k) => String(k).replace('\u0000', ' ');
   // 这个人算在哪一组：登录结果里没有角色、按导航的样子分了组的（见 edge.js 的 collectPage），用那个；不然用登录结果里的角色。
@@ -236,10 +236,12 @@ module.exports = function createRoleShapes(deps) {
         json[k] = await D.fetch(actor, url, held);
       }));
     }
-    const page = shapeLib.fillShape(sh, { json, pathSegs, scrub: D.scrub });
+    const tFetch = Date.now(), ms = {};
+    const page = shapeLib.fillShape(sh, { json, pathSegs, scrub: D.scrub, ms });
     if (page.unbound) throw Object.assign(new Error('slots cannot be filled for this person'), { reason: 'unbound' }); // 这个人的数据说不清怎么填进样子：不留一张缺字的页
     S.stats.fill++;
     S.stats.fillMs += Date.now() - t0;
+    S.stats.fillFetch += tFetch - t0; S.stats.fillBind += ms.bind; S.stats.fillDoc += ms.doc; // 填页的时间里取数、绑槽、拼文档各占多少（毫秒，加在一起；压缩在发的那一头，不在这里）。路 B 探路先量这个
     return Object.assign(page, { ok: true, path: full, held: !!held, filled: true });
   }
 
@@ -604,7 +606,7 @@ module.exports = function createRoleShapes(deps) {
     // 存下来的这一份：v 是文件的版本。2：样子里的样式带着样式表正文（1：那时边缘不会去源站取，样式是空的）
     dump: () => ({ v: 2, shell: S.shell, shapes: [...S.shapes].filter(([, v]) => v.ok).map(([k, v]) => [k, v.shape]), links: [...S.links].map(([k, v]) => [k, [...v]]), go: [...S.go].map(([k, v]) => [k, v.to, v.hs]) }),
     state: () => {
-      const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, reachTry: S.stats.reachTry, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell };
+      const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, fillFetch: Math.round(S.stats.fillFetch), fillBind: Math.round(S.stats.fillBind), fillDoc: Math.round(S.stats.fillDoc), built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, reachTry: S.stats.reachTry, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell };
       for (const [role, v] of S.links) out.links[role.slice(0, 40)] = v.size;
       for (const [k, v] of S.shapes) {
         if (v.ok) { out.ok++; out.pages.push({ role: v.shape.role.slice(0, 40), page: v.shape.pathShape, slots: v.shape.stats.slots, lists: v.shape.stats.lists, dropped: v.shape.stats.dropped, nums: v.shape.stats.nums || 0, enums: v.shape.stats.enums || 0, blanked: v.shape.stats.blanked || 0, tables: v.shape.stats.tables || 0, recipes: Object.keys(v.shape.recipes).length, ageMs: Date.now() - v.shape.at }); }
