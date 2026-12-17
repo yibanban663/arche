@@ -35,6 +35,7 @@ const navfp = require('./lib/navfp');
 const { makeIsId, shapeWith, shapeWithGiven, toPatterns } = require('./lib/ids');
 const offeredLib = require('./lib/offered');
 const callLogLib = require('./lib/calls');
+const { startShellCheck } = require('./lib/shellcheck');
 
 // —— 这个站点的几样东西：地址、登录、登录结果里怎么取出角色、空壳路径。在一个配置模块里（RBI_SITE 给它的路径）——
 // 这个文件和 lib/ 里没有站点专名，换站点只换那一个模块
@@ -154,6 +155,7 @@ const EARLY_MIN_SHARE = Math.min(90, Math.max(0, int('RBI_TORN_SHARE', 0))); // 
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const THAW_VISIBLE = process.env.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）：解冻以后这一页在浏览器那里还是“看不见的”，要量过尺寸、走过动画帧才画出来的东西画不出来。缺省关，解冻和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const THAW_QUIET = process.env.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道（见 lib/capture.js 的 quietWake）：要 THAW_VISIBLE 开着才有这两下。缺省关，页面照常收到 visibilitychange、focus 这些事件。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
+const PAGE_WATCH = process.env.RBI_PAGE_WATCH === '1'; // 在页面里看着、看够了当场拍（见 lib/capture.js 的 settleWatch）：缺省关，来回问、另发一条拍，和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const MORE_FRAMES = Math.min(6, Math.max(0, int('RBI_MORE_FRAMES', 0))); // 接着发：先发一帧以后最多再发几帧（0–6）。页面分几段画出来的，先发的那一帧之后每变一段、稳一会儿，再拍一张发出去，访客手上跟着一段一段出来；不给就是 0，只发头一张，和以前一模一样
 const TYPE_PAUSE_ASKED = whole('RBI_TYPE_PAUSE_MS', 0), TYPE_PAUSE_MS = TYPE_PAUSE_ASKED >= 100 ? Math.min(5000, TYPE_PAUSE_ASKED) : 0; // 输入停顿：访客在框里输字，停了这么久就交给边缘（毫秒，100–5000；小于 100 的当没给）。不给：固定脚本停 0.7 秒才交，和以前一模一样；
                                                                                                                                                // 给了才在文档里写一行 rbi-type-pause，固定脚本照它计时，而且输入法还在组字的时候不计时、组完再计时（见 public/rbi.js 的输入）。缺省关
@@ -325,7 +327,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -1690,12 +1692,14 @@ server.listen({ port: Number(process.env.RBI_PORT || 18135), host: process.env.R
 });
 process.on('unhandledRejection', (e) => { log('unhandled rejection:', String(e && e.message || e).slice(0, 160)); });
 // 核源站外壳（文件名里带内容哈希，见 shellFingerprint）：样子对得上才用留下的；往常几个数据请求记到盘上时，那份也连着它
-const shellCheck = async (saved) => { const fp = await shellFingerprint(); if (roles) roles.setShell(fp, saved); if (CALLS_FILE) callLog.setShell(fp); };
+//   起来那一回核不成（源站一时没答）不算事：隔一会儿再核，头一回核成以前盘上那一份一直带着（lib/shellcheck.js）。
+//   以前只核头一回：核不成，样子就一直不读、记到盘上的往常几个也当着换了版本清掉，直到下一次重启
+const SHELL_START_RETRY_MS = int('RBI_SHELL_START_RETRY_MS', 2000), SHELL_START_TRIES = int('RBI_SHELL_START_TRIES', 10);
 if (roles || CALLS_FILE) {
-  (async () => {
-    let saved = null;
-    try { saved = JSON.parse(fs.readFileSync(SHAPE_FILE, 'utf8')); } catch (e) { saved = null; }
-    await shellCheck(saved); // 外壳对得上才用留下来的样子
-  })();
-  setInterval(() => shellCheck(), SHELL_CHECK_MS).unref(); // 文件名变了：所有角色的样子作废，按角色重收；记到盘上的往常几个也重来
+  startShellCheck({
+    readSaved: () => JSON.parse(fs.readFileSync(SHAPE_FILE, 'utf8')),
+    fingerprint: shellFingerprint,
+    apply: (fp, saved) => { if (roles) roles.setShell(fp, saved); if (CALLS_FILE) callLog.setShell(fp); }, // 外壳对得上才用留下来的样子
+    retryMs: SHELL_START_RETRY_MS, tries: SHELL_START_TRIES, intervalMs: SHELL_CHECK_MS,
+  }); // 之后照老样子隔一会儿核一回：文件名变了，所有角色的样子作废，按角色重收；记到盘上的往常几个也重来
 }
