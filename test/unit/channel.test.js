@@ -284,3 +284,66 @@ test('more frames: not named (the default) — only the early one goes out, exac
   assert.deepEqual(r.calls, ['settle', 'snapshot', 'snapshot']);
   assert.equal(r.asked, 1);
 });
+
+// ---------- 对骨架的那一步（collect id 0）：宿主说“拍现在这一张”（now，RBI_PRECHECK_NOW 开着时边缘才这么说；见 edge/edge.js 的 collect）
+//   接着他留着的那一页、那一页从上一张之后动过（多半还在加载）：以前先等它静止再拍一张来对；说了 now：拍现在这一张就回，不等
+async function moved() { // 开一页（已经拍过第一张），然后把“等静止”那一步握住
+  const engine = fake();
+  const ch = new CaptureChannel(engine, async () => null);
+  const got = [], done = [];
+  ch.onmessage = (m) => { got.push(m.type + (m.id === undefined ? '' : ':' + m.id)); if (m.type === 'collect-done') done.push(m); };
+  ch.message(HELLO);
+  await tick(); await tick();
+  const page = engine.pages[0];
+  let letGo;
+  page.still = false; // 上一张之后页面动过
+  page.gates.settle = new Promise((r) => { letGo = r; });
+  const free = () => { page.gates.settle = null; letGo(); return ch.busy; };
+  return { page, ch, got, done, before: page.calls.length, free };
+}
+
+test('checking the skeleton, as before: the page moved since its last picture — the page is waited for, and the picture taken after that goes with it', async () => {
+  const m = await moved();
+  m.ch.message({ type: 'collect', id: 0, wait: 200 });
+  await tick(); await tick();
+  assert.deepEqual(m.got.slice(2), [], 'not answered yet: the page is being waited for');
+  await m.free();
+  assert.deepEqual(m.got.slice(2), ['dom-snapshot', 'collect-done:0']);
+  assert.deepEqual(m.page.calls.slice(m.before), ['settle', 'snapshot']);
+});
+
+test('with now: the page moved since its last picture — a picture is taken right away and goes with it; the page is waited for by nobody, and collect-done says the picture was taken now', async () => {
+  const m = await moved();
+  try {
+    m.ch.message({ type: 'collect', id: 0, wait: 200, now: true });
+    await tick(); await tick(); await tick();
+    assert.deepEqual(m.got.slice(2), ['dom-snapshot', 'collect-done:0'], 'answered right away');
+    assert.equal(m.done.length > 0 ? m.done[0].settled : undefined, 'now');
+    assert.deepEqual(m.page.calls.slice(m.before), ['snapshot'], 'only the picture: waited for by nobody');
+  } finally { await m.free(); }
+});
+
+test('with now: the page did not move since its last picture — as before nothing is taken, only collect-done goes back', async () => {
+  const m = await moved();
+  try {
+    m.page.still = true;
+    m.ch.message({ type: 'collect', id: 0, wait: 200, now: true });
+    await tick(); await tick();
+    assert.deepEqual(m.got.slice(2), ['collect-done:0']);
+    assert.deepEqual(m.page.calls.slice(m.before), []);
+  } finally { await m.free(); }
+});
+
+test('with now: only that picture is taken without waiting — the capture asked for afterwards still waits for the page, as before', async () => {
+  const m = await moved();
+  try {
+    m.ch.message({ type: 'collect', id: 0, wait: 200, now: true });
+    await tick(); await tick(); await tick();
+    assert.deepEqual(m.got.slice(2), ['dom-snapshot', 'collect-done:0']);
+    m.ch.message({ type: 'collect', id: 1, wait: 0 });
+    await tick(); await tick();
+    assert.deepEqual(m.got.slice(4), [], 'the capture waits for the page');
+  } finally { await m.free(); }
+  assert.deepEqual(m.got.slice(4), ['dom-snapshot', 'collect-done:1']);
+  assert.deepEqual(m.page.calls.slice(m.before), ['snapshot', 'settle', 'snapshot']);
+});

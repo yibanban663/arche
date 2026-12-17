@@ -44,7 +44,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch, keepWait: o.keepWait });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -129,12 +129,13 @@ function settingsFromEnv(env) {
   const thawVisible = e.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见。不带 = 不做，和以前一模一样
   const thawQuiet = e.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道。不带 = 不做，和以前一模一样
   const pageWatch = e.RBI_PAGE_WATCH === '1'; // 在页面里看着、看够了当场拍（见 lib/capture.js 的 settleWatch）。不带 = 不做，和以前一模一样
+  const keepWait = e.RBI_KEEP_WAIT === '1'; // 接着用留着的页时，那一页还在冻的路上就等它冻好（见 lib/engine.js 的 takeKept）。不带 = 不等，和以前一模一样
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch,
+    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait,
   };
 }
 

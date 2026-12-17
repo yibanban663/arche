@@ -154,6 +154,8 @@ const EARLY_HOLD_MS = Math.min(1200, Math.max(30, int('RBI_EARLY_HOLD_MS', 120))
 const EARLY_MIN_SHARE = Math.min(90, Math.max(0, int('RBI_TORN_SHARE', 0))); // 先发一帧不先发拆旧的那一下（百分数，0–90）：页面变了之后元素的个数掉到原来的这个比例以下是旧的一块拆了、新的还没画上，这一张不先发（见 lib/capture.js 的 changed）。不给就是 0，不看，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const KEEP_REAL = process.env.RBI_KEEP_REAL === '1'; // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：他手上那一份是边缘发给他的真页（不是照样子填的）、固定脚本又说这一串都是落到这一页以后做的（请求里带 here）时，带着骨架也接着用，不把那一页重新打开。
 //   缺省关：预取、导航学习放宽开着时带着骨架的只有“刚替他备下的”那一页才接着用，别的每一下都重新打开、整串从头做一遍。要 RBI_DELTA 开着（他手上那一份的编号靠它认）。开着时固定脚本也不把带他去别的页的那几步留回手上（见 public/rbi.js 的 apply）
+const KEEP_WAIT = process.env.RBI_KEEP_WAIT === '1'; // 接着用他留着的页时，那一页还在冻的路上就等它冻好（docs/EDGE.md“让路以后接着用他留着的页”）：上一回让路以后马上又来的这一回，来得比“冻住”那一步快时，留着的页白白重开一遍。缺省关：找不着就另开一页，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
+const PRECHECK_NOW = process.env.RBI_PRECHECK_NOW === '1'; // 对骨架那一步拍现在这一张（同一节）：接着用他留着的页、那一页从上一张之后动过时，先拍现在这一张来对，对不上照旧等它静止再对一回。缺省关：先等它静止，和以前一模一样
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const THAW_VISIBLE = process.env.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）：解冻以后这一页在浏览器那里还是“看不见的”，要量过尺寸、走过动画帧才画出来的东西画不出来。缺省关，解冻和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const THAW_QUIET = process.env.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道（见 lib/capture.js 的 quietWake）：要 THAW_VISIBLE 开着才有这两下。缺省关，页面照常收到 visibilitychange、focus 这些事件。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
@@ -184,7 +186,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, precheckNow: 0, precheckAgain: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
@@ -329,7 +331,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -418,15 +420,17 @@ function collect(job) {
       }
       if (m.type === 'sync-ready') {
         if (m.kept === true) job.stayed = true;
-        if (!checked) { chan.send({ type: 'collect', id: 0, wait: 200 }); return; } // 访客手上是填好的页面：先拿他真实的页面对一对骨架再重放（页面没动过，那边不再拍，就是第一张）
+        if (!checked) { chan.send({ type: 'collect', id: 0, wait: 200, now: PRECHECK_NOW ? true : undefined }); return; } // 访客手上是填好的页面：先拿他真实的页面对一对骨架再重放（页面没动过，那边不再拍，就是第一张）。RBI_PRECHECK_NOW 开着：页面动过就拍现在这一张，不等它静止
         if (job.actions.length) sendActions();
         else if (job.settle) chan.send({ type: 'collect', id: 1, wait: job.settle }); // 为抠样子重收的那一对：要求引擎多等一会儿页面静止
         return;
       }
       if (m.type === 'collect-done') {
         if (!checked) {
+          const same = !!last && shapeLib.skelOfHtml(last.html) === job.precheck;
+          if (same) { checked = true; if (PRECHECK_NOW && m.settled === 'now') stats.precheckNow++; if (job.actions.length) sendActions(); return; } // 骨架一样：他点的地方在真实页面上是同一个元素（precheckNow：拿现在这一张对上的——没等它静止）
+          if (PRECHECK_NOW && m.settled === 'now' && !job.rechecked) { job.rechecked = true; stats.precheckAgain++; chan.send({ type: 'collect', id: 0, wait: 200 }); return; } // 拍现在这一张对不上（RBI_PRECHECK_NOW）：照旧等它静止再对一回——规矩不放宽，只是快的那些不用等
           checked = true;
-          if (last && shapeLib.skelOfHtml(last.html) === job.precheck) { if (job.actions.length) sendActions(); return; } // 骨架一样：他点的地方在真实页面上是同一个元素
           stats.precheck++; // 对不上：他的操作不重放，把真实页面给他（固定脚本收到 drop 就丢掉这些操作）
           if (process.env.RBI_DEBUG === '1' && last) { const a = shapeLib.skelOfHtml(last.html), b = String(job.precheck || ''); let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; log('precheck mismatch: real ' + a.length + ' visitor ' + b.length + ' first-diff ' + i + ' | real: ' + a.slice(Math.max(0, i - 40), i + 90) + ' | visitor: ' + b.slice(Math.max(0, i - 40), i + 90)); } // 排查用：只有标签
           return finish(null, { path: last ? last.path : job.page, drop: true });

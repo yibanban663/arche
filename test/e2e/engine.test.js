@@ -435,6 +435,42 @@ test('engine', { timeout: 240000 }, async (t) => {
     assert.deepEqual([engine.stats().refused, engine.stats().active, engine.stats().kept], [0, 1, 0]);
   });
 
+  // ---------- 留着的页还在冻的路上（keepWait，缺省关）：宿主刚放手说留、冻住那一步还没做完，同一个人的下一次收页就来了
+  async function onItsWay(t, extra) { // 开一页、等它静止；宿主放手说留，冻住那一步握住不放；这时同一个人的下一次收页来了，过一会儿冻住那一步才做完
+    const engine = createEngine(opts(mini.url + '/', Object.assign({ keepAliveMs: 10000 }, extra || {})));
+    t.after(() => engine.close());
+    const a = await engine.open({ path: '/page.html', data: async () => null, key: 'alice' });
+    await a.goto();
+    await a.settle();
+    let letGo;
+    const held = new Promise((r) => { letGo = r; });
+    const send = a.cdp.send.bind(a.cdp);
+    a.cdp.send = async (method, params) => { if (method === 'Page.setWebLifecycleState' && params && params.state === 'frozen') await held; return send(method, params); }; // 冻住那一步晚一会儿才做
+    const keeping = a.keep();
+    const opening = engine.open({ path: '/page.html', data: async () => null, key: 'alice', again: true });
+    await new Promise((r) => setTimeout(r, 150));
+    letGo();
+    const b = await opening;
+    await keeping;
+    return { engine, a, b };
+  }
+
+  await t.test('off (the default): his next capture does not find the page that is still on its way to being kept — a new page is opened, as before', async (t) => {
+    const r = await onItsWay(t);
+    assert.notEqual(r.b, r.a, 'a new page');
+    assert.equal(r.b.reused, false);
+  });
+
+  await t.test('on: his next capture waits for that moment and gets the very page that was on its way to being kept — nothing is opened, and it is not opened on its path again', async (t) => {
+    const r = await onItsWay(t, { keepWait: true });
+    assert.equal(r.b, r.a, 'the same page');
+    assert.equal(r.b.reused, true);
+    assert.equal(r.b.at('/page.html'), true, 'still where it was: not opened again');
+    assert.equal(r.engine.stats().opened, 1, 'nothing was opened');
+    assert.equal(r.engine.stats().keptWait, 1, 'it waited once');
+    assert.equal(await r.b.keep(), true, 'and it can be kept again');
+  });
+
   await t.test('used again on another path, the kept page is opened there', async (t) => {
     const engine = createEngine(opts(mini.url + '/', { keepAliveMs: 10000 }));
     t.after(() => engine.close());
