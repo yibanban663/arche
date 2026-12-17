@@ -64,7 +64,7 @@ function finger(nodes) {
 // 回 { ops, bytes, fp }，或者 null（变得太多太大）。ops 按手上的那一份数结构位置（和点击的位置同一种写法；空的是 body 自己），从浅到深：
 //   { p: 位置, a: [[名字, 值], …] }            这个元素的属性整份换成这些
 //   { p: 位置, f: 第几个子节点起, n: 几个, h: 新的那一段 }   这个元素里从第 f 个子节点起的 n 个，换成这一段（n 是 0 就是插进去）
-function diffInner(baseText, nextText) {
+function diffInner(baseText, nextText, maxOps) {
   const next = String(nextText || '');
   let A, B;
   try { A = html.parse(String(baseText || '')); B = html.parse(next); } catch (e) { return null; }
@@ -72,7 +72,7 @@ function diffInner(baseText, nextText) {
   let bytes = 0, over = false;
   const budget = Math.max(4096, Math.round(next.length * 0.3)); // 变了的加起来超过新的一份的三成：不值得，整份
   const words = wordsOf();
-  const tooMuch = (size) => { bytes += size; if (ops.length > MAX_OPS || bytes > budget) over = true; return over; };
+  const tooMuch = (size) => { bytes += size; if (ops.length > maxOps || bytes > budget) over = true; return over; };
   const region = (path, f, n, oldNodes, newNodes) => {
     const a = html.serialize(oldNodes), b = html.serialize(newNodes);
     if (a === b) return;
@@ -103,13 +103,15 @@ function diffInner(baseText, nextText) {
     if (!over) region(path, pa + 1, ca.length - pa - 1, ca.slice(pa + 1), cb.slice(pb + 1)); // 最后一个对上了的元素后面的一段
   };
   kids({ tag: '#', a: [], c: A }, { tag: '#', a: [], c: B }, '');
-  return over ? { ops: [], bytes: bytes, over: bytes > budget ? 'bytes' : ops.length > MAX_OPS ? 'ops' : 'cells' } : { ops, bytes, fp: finger(B) };
+  return over ? { ops: [], bytes: bytes, over: bytes > budget ? 'bytes' : ops.length > maxOps ? 'ops' : 'cells' } : { ops, bytes, fp: finger(B) };
 }
 
 // 变得太多太大（变的加起来超过新的一份的三成、处数太多、比的工作量太大）：不算，回 null，调用方照旧发整份。
 //   info 给了的话，把是哪一样（over）、加起来多少字节（bytes）记在它上面，给排查用（只有代码和数）
-function diff(baseText, nextText, info) {
-  const out = diffInner(baseText, nextText);
+//   maxOps：一份里最多几处，不给就是 MAX_OPS（400）。宿主可以给大的（edge/edge.js 的 RBI_DELTA_MAX_OPS）：页面一段一段画出来的，
+//   后面那一帧比他手上那一帧多出几百上千个小改动，每处都不大——按 400 就改成发整份了，访客要整份解析、再换页面
+function diff(baseText, nextText, info, maxOps) {
+  const out = diffInner(baseText, nextText, Number.isInteger(maxOps) && maxOps > 0 ? maxOps : MAX_OPS);
   if (!out) return null;
   if (out.over) { if (info) { info.over = out.over; info.bytes = out.bytes; } return null; }
   return out;
