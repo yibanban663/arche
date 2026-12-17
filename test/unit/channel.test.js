@@ -231,3 +231,56 @@ test('an early frame: collect { early } sends a picture marked early as soon as 
     assert.equal(asked, ask ? 1 : 0, 'the page is asked whether it changed only when the early frame was asked for');
   }
 });
+
+// 接着发（collect 带 more；不带 = 0）：先发了一帧以后页面又变了、又稳了一会儿，再拍一张、再发（标着 early、more），直到停稳的那一张要来了；最多再发 more 张。
+//   不带 more 时只发头一张，和以前一样
+// moves：页面每一回有没有再变（第一回是先发的那一帧）
+async function moreRun(more, moves) {
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+  const engine = fake();
+  const ch = new CaptureChannel(engine, async () => null);
+  const got = [];
+  ch.onmessage = (m) => got.push(m.type + (m.early === true ? ':early' : '') + (m.more === true ? ':more' : '') + (m.id === undefined ? '' : ':' + m.id));
+  ch.message(HELLO);
+  await tick(); await tick();
+  const page = engine.pages[0];
+  page.settle = async function () { this.calls.push('settle'); await nap(300); return 'quiet'; }; // 页面还在动：静止要过一会儿才等到
+  let asked = 0;
+  page.changed = async (maxMs) => { asked++; const moved = moves[Math.min(asked - 1, moves.length - 1)]; if (moved) await nap(20); return moved; };
+  ch.message({ type: 'dom', kind: 'click', path: '0/1' });
+  await tick();
+  got.length = 0;
+  const before = page.calls.length;
+  ch.message(Object.assign({ type: 'collect', id: 1, wait: 0, early: true }, more === undefined ? {} : { more }));
+  await nap(380);
+  const extra = Math.max(0, Math.min(more || 0, moves.filter(Boolean).length - 1)); // 再发的几张：页面又变了几回、最多 more
+  return { got, asked, calls: page.calls.slice(before), extra };
+}
+const MORE_WANT = (extra) => ['dom-snapshot:early'].concat(Array(extra).fill('dom-snapshot:early:more'), ['dom-snapshot', 'collect-done:1']);
+
+test('more frames: the page goes on changing twice after the early one and more is 2 — both further pictures go out, each marked early and more, then the settled one', async () => {
+  const r = await moreRun(2, [true, true, true]);
+  assert.deepEqual(r.got, MORE_WANT(2));
+  assert.deepEqual(r.calls, ['settle', 'snapshot', 'snapshot', 'snapshot', 'snapshot'], 'one picture per frame and then the settled one');
+  assert.equal(r.asked, 3, 'looked for a change three times: the early one and both further ones');
+});
+
+test('more frames: more is 1 — only the first further picture goes out, then the settled one', async () => {
+  const r = await moreRun(1, [true, true, true]);
+  assert.deepEqual(r.got, MORE_WANT(1));
+  assert.equal(r.asked, 2);
+});
+
+test('more frames: the page does not change again after the early one — nothing more goes out and nothing is held up', async () => {
+  const r = await moreRun(2, [true, false]);
+  assert.deepEqual(r.got, MORE_WANT(0));
+  assert.deepEqual(r.calls, ['settle', 'snapshot', 'snapshot'], 'only the early one and the settled one');
+  assert.equal(r.asked, 2, 'it looked once more and saw no change');
+});
+
+test('more frames: not named (the default) — only the early one goes out, exactly as before; the page is not asked again', async () => {
+  const r = await moreRun(undefined, [true, true, true]);
+  assert.deepEqual(r.got, MORE_WANT(0));
+  assert.deepEqual(r.calls, ['settle', 'snapshot', 'snapshot']);
+  assert.equal(r.asked, 1);
+});

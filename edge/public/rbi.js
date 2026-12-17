@@ -220,12 +220,19 @@
       if (settling === s) settling = null;
       if (expired(o.status) || queued || leaving || !o.j || o.j.ok !== true || o.j.same === true || (typeof o.j.html !== 'string' && !(o.j.delta && typeof o.j.delta === 'object'))) return;
       if (busy) { s.j = o.j; lateSettled = s; return; } // 手上还有一次没完（他又交了操作，正等着答复）：先留着，忙完了再放（见 next）。不能扔：扔了他就停在这一帧上了
-      settled(s, o.j);
+      settleFrame(s, o.j);
     }).catch(function () { if (settling === s) settling = null; });
   }
-  function settled(s, j) { // 停稳的那一张换上去：他还停在这一帧上（没再交过操作、没换过文档）才换
+  var moreOf = function (j) { return !!(j && j.early === true && typeof j.follow === 'string'); }; // 边缘接着发的一帧：标着 early、带着票——它后面还有（停稳的那一张，或者再往后的一帧），不能当成结果
+  // 停稳的那一张（或者接着发的中间一帧）换上去：他还停在这一帧上（没再交过操作、没换过文档）才换。换上的是中间的一帧：后面还有，
+  //   不占着忙，接着在后面要（见 followLater）。要整份的那一回自己会把停稳的那一张要来，这条链到此为止
+  function settleFrame(s, j) {
     if (docGen !== s.gen || version !== s.version) return; // 这中间他动过了：不换他手上的（新的那一次自己会带画面来）
-    try { if (apply(j, s.actions, 'push') === 'full') fullCopy(j, s.actions); } catch (e) {} // 放不上去：要整份
+    var more = moreOf(j), how = null;
+    try { how = apply(j, s.actions, 'push'); } catch (e) {} // 放不上去：要整份
+    if (how === 'full') { fullCopy(j, s.actions); return; }
+    if (!more) return;
+    followLater({ token: j.follow, actions: s.actions, gen: docGen, version: version, doc: myDoc }); // gen 是换过以后的（见 apply 开头）：下一张拿它比
   }
   // 停稳的那一张（边缘先发了一帧：见 flush）：拿着票去要。和先发的一模一样（边缘只说一声 same）、没要到（票过期了、边缘那边收页出了错）：什么都不换，
   //   手上留着先发的那一张，也不提示——他看到的已经是操作之后的样子了。操作那一串照先发的那一回带：页面没换地方时它们还得留着（见 apply）
@@ -234,7 +241,9 @@
     early++;
     return call('/rbi/page', { follow: token, doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上这一份的编号也带回去：停稳的那一张拿它当底比
       if (expired(o.status) || queued || !o.j || o.j.ok !== true || o.j.same === true) return;
+      var again = moreOf(o.j); // 接着发（RBI_MORE_FRAMES）：这是中间的一帧，后面还有——换了以后拿着新票接着要
       try { if (apply(o.j, actions, 'push') === 'full') return fullCopy(o.j, actions); } catch (e) {} // 放不上去：要整份
+      if (again) return follow(o.j.follow, actions);
     }).catch(function () {});
   }
   // 只发了那几处、放不上去（手上这份的结构和边缘想的不一样，见 patched）：要整份。先发的那一帧没放上去：拿票去要停稳的那一张整份；
@@ -281,7 +290,7 @@
     var q = queued;
     if (q) { queued = null; go(q.p, q.nav, q.back); return; }
     var late = lateSettled; // 输字不等：方才停稳的那一张回来时手上在忙、先留着的：现在放（见 followLater）。中间换过文档、他又动过了的里面自己就不放
-    if (late) { lateSettled = null; settled(late, late.j); }
+    if (late) { lateSettled = null; settleFrame(late, late.j); } // 放的是停稳的那一张或者中间的一帧：换上的是中间的一帧，后面接着在后面要（见 settleFrame）
     if (version === sent || HELD || !pending.length) show(false); else flush();
   }
   // 预取来的那一页：还在的话拿走（只用一次）。放得太久了（过了边缘说它能用的时间）就不用，照常去要
