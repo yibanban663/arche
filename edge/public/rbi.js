@@ -23,6 +23,7 @@
   var PREPARE_ON = META('rbi-prepare') === '1'; // 落页备真页（docs/EDGE.md“落页备真页”）：边缘开着，落在照样子填的一页上之后隔一小会儿，叫边缘替他先收一页留着（见 prepare）
   var DELTA_ON = META('rbi-delta') === '1'; // 只发变了的那一块（docs/EDGE.md“只发变了的那一块”）：边缘开着，页内操作回来时只发变了的那几处，这里照着放到手上的页面上（见 patched）
   var STREAM = META('rbi-type-stream') === '1'; // 输字不等（docs/EDGE.md“输字不等”）：边缘开着，一串字的头一下就交、不等停顿；先发的那一帧换上了就放开忙（见 armType、followLater）
+  var KEEP_REAL = META('rbi-keep-real') === '1'; // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：边缘开着，手上留着的、交回去的一串只有落到这一页以后做的——带他去别的页的那几步不留回手上（见 apply 的 onPage）
   var DOCDOC = /^([A-Za-z0-9]{8,64})$/.exec(META('rbi-doc')); // 这一份文档的编号（整页打开进来的才有）：交操作时带着，边缘拿这一份当底（见 patched）
   if (DOCDOC) { var dm = document.querySelector('meta[name="rbi-doc"]'); if (dm && dm.parentNode) dm.parentNode.removeChild(dm); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
   var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
@@ -198,17 +199,19 @@
   function flush() {
     if (busy || leaving || HELD || !pending.length) return;
     busy = true; show(true);
+    var from = base; // 这串操作是在哪一页上做的（输字不等、接着用他留着的真页时后面换上来的帧要知道，见 settleFrame）
     var actions = pending.map(bare);
     sent = version;
     lastSent = actions.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); });
-    call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）
+    call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), doc: DELTA_ON && myDoc ? myDoc : undefined, here: KEEP_REAL ? true : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）。
+      //   here：这一串都是落到这一页以后做的（接着用他留着的真页开着时才说，见 apply）——边缘就着他留着的真页只做还没做的
       if (expired(o.status)) return;
       if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
-      var need = apply(o.j, actions, 'push');
-      if (need === 'full') return fullCopy(o.j, actions); // 只发了那几处、放不上去：要整份
-      if (o.j.early === true && typeof o.j.follow === 'string' && STREAM) { show(false); followLater({ token: o.j.follow, actions: actions, gen: docGen, version: version, doc: myDoc }); return; } // 输字不等：先发的那一帧换上了就放开忙（这一条链到此为止，下面 next 就放开），停稳的那一张在后面要（见 followLater）。不把它接在链上：接上链就等于还在忙
-      if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, actions); // 边缘先发了一帧（RBI_EARLY_FRAME）：手上先换上这一张，停稳的那一张拿着票去要，要到了才放手（见 follow）
+      var need = apply(o.j, actions, 'push', undefined, from);
+      if (need === 'full') return fullCopy(o.j, actions, from); // 只发了那几处、放不上去：要整份
+      if (o.j.early === true && typeof o.j.follow === 'string' && STREAM) { show(false); followLater({ token: o.j.follow, actions: actions, gen: docGen, version: version, doc: myDoc, from: from }); return; } // 输字不等：先发的那一帧换上了就放开忙（这一条链到此为止，下面 next 就放开），停稳的那一张在后面要（见 followLater）。不把它接在链上：接上链就等于还在忙
+      if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, actions, from); // 边缘先发了一帧（RBI_EARLY_FRAME）：手上先换上这一张，停稳的那一张拿着票去要，要到了才放手（见 follow）
     }).catch(function () { fail(); }).then(next);
   }
   // 输字不等：停稳的那一张在后面要，不占着忙（先发的那一帧已经换上了）。要到的时候他已经不在这一帧上了（又交过操作、去过别的页、换过文档）：什么都不换——
@@ -229,40 +232,41 @@
   function settleFrame(s, j) {
     if (docGen !== s.gen || version !== s.version) return; // 这中间他动过了：不换他手上的（新的那一次自己会带画面来）
     var more = moreOf(j), how = null;
-    try { how = apply(j, s.actions, 'push'); } catch (e) {} // 放不上去：要整份
-    if (how === 'full') { fullCopy(j, s.actions); return; }
+    try { how = apply(j, s.actions, 'push', undefined, s.from); } catch (e) {} // s.from：这几步是在哪一页上做的（接着用他留着的真页开着时，带他去别的页的那几步不留回手上，见 apply）。放不上去：要整份
+    if (how === 'full') { fullCopy(j, s.actions, s.from); return; }
     if (!more) return;
-    followLater({ token: j.follow, actions: s.actions, gen: docGen, version: version, doc: myDoc }); // gen 是换过以后的（见 apply 开头）：下一张拿它比
+    followLater({ token: j.follow, actions: s.actions, gen: docGen, version: version, doc: myDoc, from: s.from }); // gen 是换过以后的（见 apply 开头）：下一张拿它比
   }
   // 停稳的那一张（边缘先发了一帧：见 flush）：拿着票去要。和先发的一模一样（边缘只说一声 same）、没要到（票过期了、边缘那边收页出了错）：什么都不换，
   //   手上留着先发的那一张，也不提示——他看到的已经是操作之后的样子了。操作那一串照先发的那一回带：页面没换地方时它们还得留着（见 apply）
-  function follow(token, actions) {
+  function follow(token, actions, from) {
     show(false); // 手上已经是换过的页面：进度条、忙的鼠标都收了（busy 还占着：后面的操作等停稳的那一张到了再发）
     early++;
     return call('/rbi/page', { follow: token, doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上这一份的编号也带回去：停稳的那一张拿它当底比
       if (expired(o.status) || queued || !o.j || o.j.ok !== true || o.j.same === true) return;
       var again = moreOf(o.j); // 接着发（RBI_MORE_FRAMES）：这是中间的一帧，后面还有——换了以后拿着新票接着要
-      try { if (apply(o.j, actions, 'push') === 'full') return fullCopy(o.j, actions); } catch (e) {} // 放不上去：要整份
-      if (again) return follow(o.j.follow, actions);
+      try { if (apply(o.j, actions, 'push', undefined, from) === 'full') return fullCopy(o.j, actions, from); } catch (e) {} // 放不上去：要整份
+      if (again) return follow(o.j.follow, actions, from);
     }).catch(function () {});
   }
   // 只发了那几处、放不上去（手上这份的结构和边缘想的不一样，见 patched）：要整份。先发的那一帧没放上去：拿票去要停稳的那一张整份；
   //   别的：同一串操作再交一回，说清楚要整份（这一回留着的页上什么都不用重做，只多拍一张）
-  function fullCopy(j, actions) {
-    var again = function () { // 同一串操作再交一回，说清楚要整份（留着的页上什么都不用重做，只多拍一张）
-      return call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), full: true }).then(function (o) {
+  function fullCopy(j, actions, from) {
+    var again = function () { // 同一串操作再交一回，说清楚要整份（留着的页上什么都不用重做，只多拍一张）。这几步不是在这一页上做的（见 apply 的 onPage）：不交了，只说要整份
+      var list = KEEP_REAL && from && from !== base ? [] : actions;
+      return call('/rbi/act', { base: base, actions: list, skel: mySkel || (GO ? curSkel() : undefined), full: true }).then(function (o) {
         if (expired(o.status)) return;
         if (queued) return;
         if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
-        apply(o.j, actions, 'push');
-        if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, actions);
+        apply(o.j, list, 'push', undefined, from);
+        if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, list, from);
       }).catch(function () { fail(); });
     };
     if (typeof j.follow !== 'string') return again();
     return call('/rbi/page', { follow: j.follow, full: true }).then(function (o) { // 先发的那一帧没放上去：拿票去要停稳的那一张整份
       if (expired(o.status) || queued) return;
       if (!o.j || o.j.ok !== true || typeof o.j.html !== 'string') return again(o); // 票要不到了、给的不是整份：同一串操作再交一回
-      try { apply(o.j, actions, 'push'); } catch (e) {}
+      try { apply(o.j, actions, 'push', undefined, from); } catch (e) {}
     }).catch(function () { return again(); });
   }
   // back = 浏览器的前进、后退：告诉边缘这是回到刚离开的那一页（边缘手里有他离开时的那一份就原样给他）
@@ -620,8 +624,9 @@
   }
   // 换 DOM。actions = 换之前发出去的那串操作：页面没换地方时它们还得留着（下次从这一页重放要带上）。
   // skel = 这一份是预取来的那一页时它的骨架（见 takeWarmed）：手上换成了一份新的，上一份的骨架就不再算
+  // from = 做 actions 那几步时他所在的页（见 flush）：后面换上来的帧换上来时人可能已经在别的页上了（见 onPage）
   // 回 'full'：这一份是只发了变了的那几处、放不上去，要整份（见 fullCopy）
-  function apply(j, actions, nav, skel) {
+  function apply(j, actions, nav, skel, from) {
     docGen++; // 换了一次文档（悄悄换上去的那一份要知道这中间换没换过，见 refresh）
     mySkel = typeof skel === 'string' && skel ? skel : null;
     var delta = DELTA_ON && j.delta && typeof j.delta === 'object' && typeof j.delta.base === 'string' && j.delta.ops instanceof Array ? j.delta : null;
@@ -634,7 +639,11 @@
     dirty().forEach(function (el) { if (el.getAttribute('data-xy-id')) typed.push({ id: el.getAttribute('data-xy-id'), path: pathOf(el), value: el.value }); }); // 还没发出去的输入：换完放回去，别丢
     var same = String(j.path || base).split('#')[0] === base;
     var keep = same && !j.drop; // 还在这一页、操作也确实重放了：操作留着
-    var rest = keep ? pending.slice(actions.length) : []; // 发出去之后访客又做的：换完看一下，目标还在的才接着发
+    // 这几步是在这一页上做的才留（from；下面叫 onPage）。接着用他留着的真页（RBI_KEEP_REAL，docs/EDGE.md）开着时才有这一条：带他去别的页的那几步是上一页上的元素，留在手上
+    //   下一回交回去在这一页上也对不上——不留。头一张换上去时那一回就已经放下了（去了别的页，keep 本来就是“不留”）；后面换上来的帧（见 settleFrame、follow）
+    //   换上来时人已经在新的页上，靠 from 分清。他自己后来做的（手上新添的）照旧留着。关着时照旧：后面换上来的帧把那几步又留回手上
+    var onPage = keep && !(KEEP_REAL && from && from !== base), front = onPage ? actions.length : 0; // front：手上这一串的开头几步是发出去过的
+    var rest = keep ? pending.slice(front) : []; // 发出去之后访客又做的：换完看一下，目标还在的才接着发
     var y = window.scrollY;
     if (!delta) setStyles(String(j.css || '')); // 只发了那几处（delta）：样式没变（变了边缘就发整份），不动
     setRoot(document.documentElement, 'html', j.docClass, j.docAttrs, j.docStyle);
@@ -657,13 +666,13 @@
     document.title = j.title || document.title;
     armClocks();
     if (EAGER) setTimeout(warmLinks, EAGER_GAP); // 不等鼠标：这一页换上来了，过一小会儿把这一页上的去处挨个要来备着（见 warmLinks）
-    pending = keep ? actions.slice() : []; // 这里的整理不算访客的新动作：version 不动。边缘说这些操作没有重放（给的是真实页面）：丢掉
+    pending = onPage ? actions.slice() : []; // 这里的整理不算访客的新动作：version 不动。边缘说这些操作没有重放（给的是真实页面）：丢掉。这几步不是在这一页上做的：也不留（见 onPage）
     rest.forEach(function (a) {
       var el = a.kind === 'click' ? byPath(a.path) : null; // 页面重新画过：老位置上还得是他点的那个元素（标签、文字都一样）才接着点，不然不替他点
       if (a.kind === 'click' && (!el || clickOf(el).mark !== a.mark)) { lost++; return; }
       pending.push(a.kind === 'click' ? clickOf(el) : a);
     });
-    if (!keep || pending.length === actions.length) sent = version; // 没留下什么新的：不用再发一次
+    if (!keep || pending.length === front) sent = version; // 没留下什么新的：不用再发一次
     if (lost) note('页面变了，请再点一下');
     if (!same) return; // 去了别的页：上一页没发出去的输入不跟过去（编号是各页自己编的，跟过去就写到别的控件里了）
     typed.forEach(function (t) {
