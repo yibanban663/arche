@@ -27,9 +27,13 @@
 //   RBI_THAW_VISIBLE  1：留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）。不带：解冻和以前一样只做原来的一步，解冻以后这一页在浏览器那里还是“看不见的”，
 //                        要量过尺寸、走过动画帧才画出来的东西画不出来（连线、小地图一类）。引擎开在自己的进程里时边缘读它
 //   RBI_THAW_QUIET    1：藏起来、重新被看见的那两下不让页面知道（见 lib/capture.js 的 quietWake；RBI_THAW_VISIBLE 开着才有这两下）。不带：页面照常收到
+//                        visibilitychange、focus 这些事件，和以前一样。引擎开在自己的进程里时边缘读它
 //   RBI_PAGE_WATCH    1：等页面静止、看它变没变、拍一张都在页面里的同一回做（见 lib/capture.js 的 settleWatch / changedWatch）：页面正忙的时候不用排在它的任务后面等，
 //                     一帧早到（量出来的数见 CHANGELOG）。不带 = 宿主那边来回问、另发一条拍，和以前一模一样
-//                        visibilitychange、focus 这些事件，和以前一样。引擎开在自己的进程里时边缘读它
+//   RBI_CANVAS_BITMAP 1：收下来的文档带着画布上画好的画（画布换成一张图片，见 lib/page-helpers.js）。不带 = 画布照旧只留一个空的 <canvas>，和以前一模一样。
+//                     引擎开在自己的进程里时边缘读它
+//   RBI_STYLE_URLS   1：正文里的样式块（<style>）里的地址照样式正文那一份的规矩改写（见 lib/page-helpers.js 的 sanitizeClone）。不带 = 原样带走，和以前一模一样。
+//                     引擎开在自己的进程里时边缘读它
 const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
@@ -44,7 +48,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch, keepWait: o.keepWait });
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch, keepWait: o.keepWait, canvasBitmap: o.canvasBitmap, styleUrls: o.styleUrls });
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -130,12 +134,14 @@ function settingsFromEnv(env) {
   const thawQuiet = e.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道。不带 = 不做，和以前一模一样
   const pageWatch = e.RBI_PAGE_WATCH === '1'; // 在页面里看着、看够了当场拍（见 lib/capture.js 的 settleWatch）。不带 = 不做，和以前一模一样
   const keepWait = e.RBI_KEEP_WAIT === '1'; // 接着用留着的页时，那一页还在冻的路上就等它冻好（见 lib/engine.js 的 takeKept）。不带 = 不等，和以前一模一样
+  const canvasBitmap = e.RBI_CANVAS_BITMAP === '1'; // 收下来的文档带着画布上画好的画（画布换成一张图片）。不带 = 画布照旧留空的，和以前一模一样
+  const styleUrls = e.RBI_STYLE_URLS === '1'; // 正文里的样式块里的地址改写。不带 = 原样带走，和以前一模一样
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait,
+    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait, canvasBitmap, styleUrls,
   };
 }
 

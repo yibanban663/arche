@@ -72,7 +72,9 @@ test('in a real browser: the picture, the icon of the icon file and the font of 
   assert.deepEqual(seen.notpic, { complete: true, w: 0 }, 'the origin gives a page behind that name: it stays a broken picture');
   const drawn = await until(async () => { const v = await page.evaluate(() => ['#ic-a', '#ic-b'].map((sel) => { const b = document.querySelector(sel).getBBox(); return { w: b.width, h: b.height }; })); return v.every((b) => b.w > 0) ? v : null; }, 30000, 100); // 图标文件是另取的：取回来才画得出来
   assert.deepEqual(drawn, [{ w: 8, h: 8 }, { w: 8, h: 8 }], 'both icons are taken out of the icon file and drawn (a box of 8×8, not nothing)');
-  for (const [p, s] of [['/m/img/q.png', 200], ['/m/icons.svg', 200], ['/m/fonts/f.woff2', 200], ['/m/img/page.png', 404]]) assert.ok(asked.includes(p + ' ' + s), p + ' ' + s + ' was asked — ' + asked.join(', '));
+  // 字体：样式正文那一份（改写过的写法）和正文里带的那一份 <style>（缺省原样带走）是同一条 @font-face 的两份，先后生效——按改写过的写法去要的那一回什么时候来，看机器忙不忙。等它
+  const fontAsked = await until(async () => (asked.includes('/m/fonts/f.woff2 200') ? true : null), 15000, 100);
+  for (const [p, s] of [['/m/img/q.png', 200], ['/m/icons.svg', 200], ['/m/fonts/f.woff2', 200], ['/m/img/page.png', 404]]) assert.ok(fontAsked && asked.includes(p + ' ' + s), p + ' ' + s + ' was asked — ' + asked.join(', '));
   assert.ok(!asked.some((a) => a.startsWith('/m/img/other.png')), 'the file no page refers to was not asked for');
   assert.ok(asked.filter((a) => /\.js /.test(a)).every((a) => /^\/rbi(?:-[0-9a-f]{12})?\.js /.test(a)), 'the only script asked for is the edge’s own: ' + asked.join(', '));
 });
