@@ -327,6 +327,7 @@ async function startStack(opts) {
   if (!o.idStyles) delete env.RBI_ID_STYLES;
   if (!o.idOffered) delete env.RBI_ID_OFFERED; // o.idOffered 编号不用人写（RBI_ID_OFFERED，缺省关）：这个站交给这个人的像编号的那几段也算编号
   if (o.keepReal) env.RBI_KEEP_REAL = '1'; // o.keepReal 接着用他留着的真页（RBI_KEEP_REAL，缺省关）：他手上是边缘发给他的真页、固定脚本又说这一串都是落到这一页以后做的时，带着骨架也接着用他留着的页；要 o.delta（他手上那一份的编号靠它认）
+  if (o.cssOnce) env.RBI_CSS_ONCE = '1'; else delete env.RBI_CSS_ONCE; // o.cssOnce 样式只走一趟（RBI_CSS_ONCE，缺省关）：页内换上来的整份答复，他手上已有这一份样式时不再带样式正文
   if (!o.goLearn) delete env.RBI_GO; // o.goLearn 导航学习放宽（RBI_GO，缺省关）：任何页都把骨架带回，按人收的页也能学“点了只是去另一页”
   if (!o.actWarm) delete env.RBI_ACT_PREFETCH; // o.actWarm 动作预取（RBI_ACT_PREFETCH，缺省关）：鼠标停在可点元素上先预跑这一下
   if (!o.siteIds) delete env.SITE_IDS;

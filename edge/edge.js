@@ -588,7 +588,7 @@ function cachedPage(key, make, ttl, spec) {
   const entry = { at: 0, promise: null, got: null, size: 0, spec: !!spec, waiters: 0 };
   entry.promise = make(entry).then((r) => {
     if (DELTA && r && typeof r === 'object' && !r.id) r.id = newId(10); // 只发变了的那一块（RBI_DELTA）：发给访客的每一份带着自己的编号（见 noteSent）；写进这一份答复里，和它一起留着
-    const text = Buffer.from(JSON.stringify(r));
+    const text = pageBuf(null, null, r);
     if (pageCache.get(key) === entry) { // 收的过程中有过写操作、这一份被作废了：不留下，只给这一次
       entry.at = Date.now();
       entry.got = { r, text, gz: null, at: entry.at, spec: entry.spec };
@@ -623,11 +623,23 @@ function attrText(s) {
 function stylesOf(css) {
   return String(css || '').split('/*__xy_css_segment_v76__*/').map((s) => s.trim()).filter(Boolean).map((s) => '<style data-rbi="1">' + s.replace(/<\/style/gi, '<\\/style') + '</style>').join('\n');
 }
+// 样式只走一趟（RBI_CSS_ONCE，缺省关）：页内换上来的整份答复里，样式正文只在他手上还没有的时候带（见 lib/cssonce.js）。
+//   固定脚本每次请求说一句 cssh（手上装的样式的记号）。关着时每一份都带着样式正文，和以前一模一样
+const CSS_ONCE = process.env.RBI_CSS_ONCE === '1';
+if (CSS_ONCE) stats.cssOnce = 0; // 计数：有多少份整页答复没带样式正文（关着时没有这一项，和以前一模一样）
+const { cssHash, asked, wirePage } = require('./lib/cssonce');
+const forScript = (b, u, page, extra) => { // 发给固定脚本的一份整页（写成 JSON 用）。计数 cssOnce：有多少份没带样式正文
+  if (!CSS_ONCE) return extra ? Object.assign({}, page, extra) : page;
+  const h = asked(b, u);
+  if (h && cssHash(page) === h) stats.cssOnce++;
+  return wirePage(page, h, extra);
+};
+const pageBuf = (b, u, page, extra) => Buffer.from(JSON.stringify(forScript(b, u, page, extra)));
 function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber = 这一份的编号（RBI_DELTA 开着才有）：文档里多一行 rbi-doc，固定脚本交操作时带着它，边缘拿这一份当底（见 deltaOf） // real = 这一页是先替他收着备用的那一份时正文指纹（只有字母数字）：文档里多一行 rbi-real，固定脚本隔一小会儿自己再要一份（见 public/rbi.js 的 refresh）；earlyToken = 这一份是打开一页先发的那一帧（RBI_EARLY_OPEN）：多一行 rbi-early 带着票，固定脚本拿着它去要停稳的那一张
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -725,7 +737,7 @@ function leftPage(session, wanted) {
   if (!left || !left.page || left.applied.length || left.path !== p.split('#')[0] || !pageAllowed(session, left.path.split('?')[0])) return null;
   stats.leftHit++;
   if (!left.holder) left.holder = { gz: null };
-  return { text: Buffer.from(JSON.stringify(left.page)), holder: left.holder };
+  return { text: pageBuf(null, null, left.page), holder: left.holder };
 }
 // 接着用他留着的真页（RBI_KEEP_REAL）：他手上那一份是不是边缘发给他的真页——请求里带着编号（doc），这个编号是他名下边缘最近发出去的几份里的（见 docOf），
 //   不是照样子填的，就是这条路径上的。没开 RBI_DELTA 时没有编号，一律不算。
@@ -968,7 +980,7 @@ async function pageForBody(session, full, sp, held, list, pre, visitor, early, r
   if (!roles) return perPerson(undefined, 'noShapes');
   if (isShared(sp)) return perPerson(undefined, 'shared'); // 操作员标了“人人相同”的照旧
   if (perPersonOnly(sp)) return perPerson(undefined, 'person'); // 标了“按人收”的不用样子
-  const direct = async (code) => { why = code || 'unbound'; const r = await collectPage(session, full, anonymous, held, [], null, pre, why); return { r, text: Buffer.from(JSON.stringify(r)), gz: null }; }; // 不进缓存直接收：正在填的那一份占着缓存里的位置
+  const direct = async (code) => { why = code || 'unbound'; const r = await collectPage(session, full, anonymous, held, [], null, pre, why); return { r, text: pageBuf(null, null, r), gz: null }; }; // 不进缓存直接收：正在填的那一份占着缓存里的位置
   return roles.page(session, full, held, { perPerson, direct, filled: (make) => cachedPage(key, async () => polish(await make())) }, visitor);
 }
 
@@ -1374,6 +1386,14 @@ function sendBuffer(res, req, status, body, headers, gz) {
   res.end(head ? undefined : body);
 }
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+// 缓存着的那一份（见 cachedPage）：带着样式正文的那一份只拼了一回；他要的是不带样式的那一份，头一回要时现拼、跟着缓存留着（样式只走一趟，见 lib/cssonce.js）
+function textFor(b, u, got) {
+  const h = CSS_ONCE ? asked(b, u) : '';
+  if (!h || !got || !got.r || cssHash(got.r) !== h) return { body: got.text, gz: once(got) };
+  if (!got.plain) got.plain = { text: Buffer.from(JSON.stringify(wirePage(got.r, h))), gz: null };
+  stats.cssOnce++;
+  return { body: got.plain.text, gz: once(got.plain) };
+}
 function sendJson(res, status, obj) {
   const body = Buffer.from(JSON.stringify(obj));
   res.writeHead(status, { ...JSON_HEADERS, 'content-length': body.length });
@@ -1538,18 +1558,18 @@ const server = http.createServer(async (req, res) => {
             stats.earlyMore = (stats.earlyMore || 0) + 1;
             noteSent(session, frame);
             const d = deltaOf(session, frame, b); // 只发变了的那一块（RBI_DELTA）：拿他手上这一帧当底比
-            return sendBuffer(res, req, 200, Buffer.from(d ? deltaJson(frame, d, { early: true, follow: token }) : JSON.stringify(Object.assign({}, frame, { early: true, follow: token }))), JSON_HEADERS, once({}));
+            return sendBuffer(res, req, 200, d ? Buffer.from(deltaJson(frame, d, { early: true, follow: token })) : pageBuf(b, u, frame, { early: true, follow: token }), JSON_HEADERS, once({}));
           }
         }
         const got = await f.asking; // 这一会儿多半还在收：等到它收完（收不成的错照 /rbi/act 一样回）
         // 停稳的和先发的一模一样：不用再换，说一声就是。按正文指纹的规矩比（见 pagePrint）：边缘编的元素编号、时间那一格里的字不算——时钟走了一秒不算变
         const same = !!(got && got.r && pagePrint(got.r.html) === pagePrint(f.page.html) && String(got.r.css || '') === String(f.page.css || ''));
         if (b.full === true) { // 固定脚本放不上去只发了的那几处、拿票来要整份（见 public/rbi.js 的 fullCopy）：给整份。停稳的和先发的一模一样：就是把先发的那一张整份再给一回，不能只说一声 same
-          if (same) { noteSent(session, f.page); return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(f.page)), JSON_HEADERS, packOf); }
-          if (got && got.r) { noteSent(session, got.r); return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got)); }
+          if (same) { noteSent(session, f.page); return sendBuffer(res, req, 200, pageBuf(b, u, f.page), JSON_HEADERS, packOf); }
+          if (got && got.r) { noteSent(session, got.r); const t = textFor(b, u, got); return sendBuffer(res, req, 200, t.body, JSON_HEADERS, t.gz); }
         } else if (same) { stats.earlySame++; return sendJson(res, 200, { ok: true, same: true }); }
         if (got && got.r) { const d = deltaOf(session, got.r, b); noteSent(session, got.r); if (d) return sendBuffer(res, req, 200, Buffer.from(deltaJson(got.r, d)), JSON_HEADERS, packOf); } // 只发变了的那一块（RBI_DELTA）：停稳的那一张拿先发的那一张当底比，只发变了的那几处
-        return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got));
+        const full = textFor(b, u, got); return sendBuffer(res, req, 200, full.body, JSON_HEADERS, full.gz);
       }
       if (p === '/rbi/page' && b.prepare === true) { // 落页备真页（RBI_PREPARE_PAGE，见 preparePage）。缺省关着：404，什么也不做
         if (!PREPARE_PAGE || !session) return sendJson(res, session ? 404 : 401, { ok: false });
@@ -1565,7 +1585,7 @@ const server = http.createServer(async (req, res) => {
         if (!w) { stats.warmSkip++; return sendEmpty(res); }
         noteDoc(session, want, w.got.r);
         noteSent(session, w.got.r); // 只发变了的那一块（RBI_DELTA）：预取来的这一份他换上去之后，页内操作拿它当底
-        return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, w.got.r, { ttl: w.ttl, skel: w.got.r.skel, real: w.real ? true : undefined, h: w.real ? hashOf(w.got.r.html) : undefined }))), JSON_HEADERS, packOf); // 压着发（访客收得下压缩的话）：这一份带着整份正文和整份样式，是所有答复里最大的一份
+        return sendBuffer(res, req, 200, pageBuf(b, u, w.got.r, { ttl: w.ttl, skel: w.got.r.skel, real: w.real ? true : undefined, h: w.real ? hashOf(w.got.r.html) : undefined }), JSON_HEADERS, packOf); // 压着发（访客收得下压缩的话）：这一份带着整份正文，是所有答复里最大的一份（样式正文只走一趟开着时，他手上已有这一份样式就不带）
       }
       if (PREFETCH && p === '/rbi/page' && b.refresh === true && session) { const own = 'u:' + session.owner + '|' + want.split('#')[0]; for (const k of [...pageCache.keys()]) if (k === own || k.startsWith(own + '\u0000')) cacheDrop(k); } // 要一份重新取的：他自己短缓存里这一页的那几份丢掉，这一回重新向源站取（“人人相同”的那几份、他别的页备着的不动）
       const early = PREFETCH_CAPTURE && p === '/rbi/page' && session && !actions.length && b.refresh !== true && b.back !== true ? warmedReal(session, want) : null; // 他要的这一页正好是先替他收着备用的那一份（见 warmedReal）
@@ -1615,13 +1635,13 @@ const server = http.createServer(async (req, res) => {
           if (process.env.RBI_DEBUG === '1') log('early', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'actions=' + actions.length, 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
           if (session) noteSent(session, page);
           const d = session ? deltaOf(session, page, b) : null; // 只发变了的那一块（RBI_DELTA）：先发的那一帧拿访客点之前手上那一份当底比
-          return sendBuffer(res, req, 200, Buffer.from(d ? deltaJson(page, d, { early: true, follow: token }) : JSON.stringify(Object.assign({}, page, { early: true, follow: token }))), JSON_HEADERS, once({}));
+          return sendBuffer(res, req, 200, d ? Buffer.from(deltaJson(page, d, { early: true, follow: token })) : pageBuf(b, u, page, { early: true, follow: token }), JSON_HEADERS, once({}));
         }
         got = { got: await asking };
       }
       got = got.got;
       if (process.env.RBI_DEBUG === '1') log('req', p === '/rbi/act' ? 'act' : 'page', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'filled=' + (got && got.r && got.r.filled ? 1 : 0), 'actions=' + actions.length, 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 固定脚本要一页、交操作用了多久（排查用：只有路径形态和数）
-      if (p === '/rbi/page' && !actions.length && PREFETCH_CAPTURE && (got.spec || (b.refresh === true && b.real === true))) return sendBuffer(res, req, 200, Buffer.from(JSON.stringify(Object.assign({}, got.r, got.spec && !got.r.filled ? { real: true, h: hashOf(got.r.html) } : {}, b.refresh === true && b.real === true ? { h: hashOf(got.r.html) } : {}))), JSON_HEADERS, once({})); // 他要的这一页是先替他收着备用的那一次收的：多带一样 real 和正文指纹——他换上去之后悄悄再要一份，那一份才留页。那一份（带着 real 来要的）多带正文指纹
+      if (p === '/rbi/page' && !actions.length && PREFETCH_CAPTURE && (got.spec || (b.refresh === true && b.real === true))) return sendBuffer(res, req, 200, pageBuf(b, u, got.r, Object.assign(got.spec && !got.r.filled ? { real: true, h: hashOf(got.r.html) } : {}, b.refresh === true && b.real === true ? { h: hashOf(got.r.html) } : {})), JSON_HEADERS, once({})); // 他要的这一页是先替他收着备用的那一次收的：多带一样 real 和正文指纹——他换上去之后悄悄再要一份，那一份才留页。那一份（带着 real 来要的）多带正文指纹
       if (session && got && got.r) {
         if (p === '/rbi/act' && got.r.filled && got.r.path && got.r.path !== want) { if (session.skel) session.skel.delete(want); noteDoc(session, got.r.path, got.r); } // 只是去另一页的操作：他现在看的是落地那一页（填好的），骨架记在它名下；出发那一页的记号作废（他已经不在那一页上了）
         else noteDoc(session, want, got.r);
@@ -1631,7 +1651,7 @@ const server = http.createServer(async (req, res) => {
         noteSent(session, got.r);
         if (d) return sendBuffer(res, req, 200, Buffer.from(deltaJson(got.r, d)), JSON_HEADERS, packOf);
       } else if (session && got && got.r) noteSent(session, got.r);
-      return sendBuffer(res, req, 200, got.text, JSON_HEADERS, once(got));
+      const full = textFor(b, u, got); return sendBuffer(res, req, 200, full.body, JSON_HEADERS, full.gz);
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { ok: false });
     if (p === '/favicon.ico') { res.writeHead(204, { 'cache-control': 'public, max-age=604800' }); return res.end(); } // 没有图标：让浏览器记着一个星期，别每次整页打开都来问
