@@ -24,6 +24,8 @@
   var DELTA_ON = META('rbi-delta') === '1'; // 只发变了的那一块（docs/EDGE.md“只发变了的那一块”）：边缘开着，页内操作回来时只发变了的那几处，这里照着放到手上的页面上（见 patched）
   var STREAM = META('rbi-type-stream') === '1'; // 输字不等（docs/EDGE.md“输字不等”）：边缘开着，一串字的头一下就交、不等停顿；先发的那一帧换上了就放开忙（见 armType、followLater）
   var KEEP_REAL = META('rbi-keep-real') === '1'; // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：边缘开着，手上留着的、交回去的一串只有落到这一页以后做的——带他去别的页的那几步不留回手上（见 apply 的 onPage）
+  var CSS_ONCE = META('rbi-css-once') === '1'; // 样式只走一趟（docs/EDGE.md“样式只走一趟”）：边缘开着，每次请求带上手上样式的记号（cssh）；记号一样的答复不带样式正文（见 call、apply）
+  var myCssHash = CSS_ONCE ? (META('rbi-css') || null) : null; // 手上装的样式的记号：整页打开进来的文档里带着；页内换上来的答复带着样式正文时换成它的
   var DOCDOC = /^([A-Za-z0-9]{8,64})$/.exec(META('rbi-doc')); // 这一份文档的编号（整页打开进来的才有）：交操作时带着，边缘拿这一份当底（见 patched）
   if (DOCDOC) { var dm = document.querySelector('meta[name="rbi-doc"]'); if (dm && dm.parentNode) dm.parentNode.removeChild(dm); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
   var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
@@ -181,11 +183,12 @@
     dirty().forEach(function (el) { if (el.getAttribute('data-xy-id')) put({ kind: el.tagName === 'SELECT' ? 'change' : 'input', id: el.getAttribute('data-xy-id'), path: pathOf(el), value: el.value }); });
   }
   function call(url, body) {
+    if (CSS_ONCE && myCssHash) { if (body) body.cssh = myCssHash; else url += (url.indexOf('?') < 0 ? '?' : '&') + 'cssh=' + myCssHash; } // 样式只走一趟：说一句手上样式的记号（只有字母数字），边缘照它决定带不带样式正文
     return fetch(url, { method: body ? 'POST' : 'GET', credentials: 'same-origin', headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined })
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -275,13 +278,14 @@
     if (busy) { queued = { p: p, nav: nav, back: back }; return; } // 手上这一次还没完：记下，完了就去（以前直接丢掉：点了没反应）
     if (leaving) return;
     var kept = back ? null : takeWarmed(p); // 预取来的那一页还在、还能用：就是它，不用再要（浏览器的前进、后退不算：那是要回到刚离开的那一页）
+    if (kept && CSS_ONCE && typeof kept.j.css !== 'string' && kept.j.cssh !== myCssHash) kept = null; // 样式只走一趟开着时：预取来的那一页没带样式正文，取它以后他去过样式不一样的别的页——放不上去，照常去要
     if (kept) { apply(kept.j, [], nav, kept.j.skel); refresh(p, kept); if (PREPARE_ON && kept.j.real !== true) prepare(p); return; }
     busy = true; show(true);
     call('/rbi/page?path=' + encodeURIComponent(p) + (back ? '&back=1' : '')).then(function (o) {
       if (expired(o.status)) return;
       if (queued) return; // 他又要去别处了：这一页换上来马上就得换掉，不换了
       if (!o.j || o.j.ok !== true) { fail(o.j && o.j.msg, o.status); return; }
-      apply(o.j, [], nav);
+      if (apply(o.j, [], nav) === 'full') return go(p, nav, back); // 放不上去（样式只走一趟开着时记号对不上，手上的记号已经作废）：排着再去要一回，要来的是带着样式正文的整份
       if (o.j.early === true && typeof o.j.follow === 'string') return follow(o.j.follow, []); // 打开一页也先发一帧（RBI_EARLY_OPEN）：手上先换上这一张，停稳的那一张拿着票去要（见 follow）
       if (o.j.real === true) refresh(p, { at: Date.now(), j: o.j }); // 这一份是边缘先替他收着备用的（真收下来的，没拿样子填）：换上去之后悄悄再要一份（见 refresh）
       else if (PREPARE_ON) prepare(p); // 照样子填的：隔一小会儿叫边缘替他先备一页真页留着（见 prepare）
@@ -337,7 +341,7 @@
         if (leaving || o.status !== 200 || !o.j || o.j.ok !== true || typeof o.j.html !== 'string') return;
         if (real ? !!(o.j.h && kept.j.h && o.j.h === kept.j.h) : samePage(o.j.html, kept.j.html)) return; // 和手上这一份一样：什么都不动
         if (!idle()) return; // 这中间换过文档（他点过了、去别处又回来了）、手上有事在忙、有没发出去的输入：不换他手里的
-        apply(o.j, [], 'replace');
+        if (apply(o.j, [], 'replace') === 'full') return; // 放不上去（样式只走一趟开着时记号对不上）：手上的记号已经作废，下一回要来的是整份
         refreshed++;
       }, function () {});
     };
@@ -632,6 +636,10 @@
     var delta = DELTA_ON && j.delta && typeof j.delta === 'object' && typeof j.delta.base === 'string' && j.delta.ops instanceof Array ? j.delta : null;
     if (DELTA_ON && j.delta && !delta) return 'full'; // 不是拿他手上这一份算出来的（编号对不上）：不能照着改
     if (delta && delta.base !== myDoc) return 'full';
+    // 这一份的样式（样式只走一趟，docs/EDGE.md）：带着正文（text），换完装上、记下它的记号；只带着记号、和手上的一样（same），不动；没有样式（none）。
+    //   开着时别的样子——没有正文、记号也对不上——放不上去，要整份。关着时照旧：没带正文就是没有样式
+    var styles = delta ? null : typeof j.css === 'string' ? 'text' : CSS_ONCE ? (typeof j.cssh === 'string' && j.cssh === myCssHash ? 'same' : null) : 'none';
+    if (!delta && styles === null) { myCssHash = null; return 'full'; } // 记号对不上：手上的记号作废，下一回不说它，要来的是带着样式正文的整份
     if (j.wrote === true) { warmed = {}; warmOrder = []; warmNo = {}; } // 这一下是带着写操作的，源站收下了：备着的几页都是写之前要来的，不要了（下一回巡的时候重新要）
     var focusId = null, focusPath = null, caret = null, typed = [], lost = 0;
     var ae = document.activeElement;
@@ -645,7 +653,8 @@
     var onPage = keep && !(KEEP_REAL && from && from !== base), front = onPage ? actions.length : 0; // front：手上这一串的开头几步是发出去过的
     var rest = keep ? pending.slice(front) : []; // 发出去之后访客又做的：换完看一下，目标还在的才接着发
     var y = window.scrollY;
-    if (!delta) setStyles(String(j.css || '')); // 只发了那几处（delta）：样式没变（变了边缘就发整份），不动
+    if (styles === 'text') { setStyles(j.css); myCssHash = typeof j.cssh === 'string' ? j.cssh : null; } // 带着正文：装上，记下它的记号（只发那几处的那一份不带样式：样式没变，不动）
+    else if (styles === 'none') setStyles('');
     setRoot(document.documentElement, 'html', j.docClass, j.docAttrs, j.docStyle);
     setRoot(document.body, 'body', j.bodyClass, j.bodyAttrs, j.bodyStyleAttr);
     var whole;
