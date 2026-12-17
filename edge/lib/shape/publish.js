@@ -224,9 +224,12 @@ const skelOfShape = (shape) => { const b = shape.doc.c.find((n) => n.e === '#bod
 // ---------- 填 ----------
 // json[k] = 这个访客自己的凭证取回的第 k 个接口答复。缺的槽留空，不留任何旧账号的原文。
 // 填出来的每个元素带着边缘自己编的元素编号（data-xy-id="r序号"）：访客的固定脚本靠它认元素；操作按结构位置重放，不用这个号
-function fillShape(shape, { json, pathSegs, scrub }) {
+// ms（要量才给）= 一个空对象：回来时 ms.bind 是绑槽、校验、排列表用的毫秒数，ms.doc 是拼整份文档（序列化）用的——路 B 探路先量填页的时间里各段占多少
+function fillShape(shape, { json, pathSegs, scrub, ms }) {
   const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' && isFinite(v) ? String(v) : typeof v === 'boolean' ? String(v) : '');
   let unbound = 0, seq = 0;
+  const now = () => (typeof performance !== 'undefined' && performance && typeof performance.now === 'function' ? performance.now() : Date.now());
+  const t1 = ms ? now() : 0;
   const tz = shape.tz || 0; // 页面自己的时区：时间槽照它写
   const zoneOf = (q) => ops.zoneValue(json[q.zone[0]], q); // 这个人的时区设置
   const slotVal = (s, rel) => { const v = ops.slotGet(s, json, rel, tz, zoneOf); if (v === ops.CLASH) { unbound++; return ''; } return str(v); };
@@ -276,12 +279,14 @@ function fillShape(shape, { json, pathSegs, scrub }) {
     return el;
   };
   const root = inst(shape.doc, null);
+  if (ms) ms.bind = now() - t1;
   const pick = (el) => { const attrs = [], cls = [], style = []; for (const [k, v] of el.a) { if (k === 'class') cls.push(v); else if (k === 'style') style.push(v); else attrs.push(k + '="' + html.escAttr(v) + '"'); } return { attrs: attrs.join(' '), cls: cls.join(' '), style: style.join(' ') }; };
   const find = (tag) => root.c.find((n) => n.tag === tag) || { a: [], c: [] };
   const H = pick(find('#html')), B = pick(find('#body'));
   const title = find('#title').c.map((n) => (n.t === 'text' ? n.v : '')).join('');
   const page = { title: scrub ? scrub(title) : title, html: html.serialize(find('#body').c), css: shape.css, docType: shape.docType, docAttrs: H.attrs, docClass: H.cls, docStyle: H.style, bodyAttrs: B.attrs, bodyClass: B.cls, bodyStyleAttr: B.style };
   if (unbound) page.unbound = unbound; // 有说不清怎么填的槽：调用方照常为这个人收一页
+  if (ms) ms.doc = now() - t1 - ms.bind;
   return page;
 }
 // 接口地址：样子里的模板 + 访客这次地址里的各段 + 前面已取到的答复。取不到的回 null（这个接口不取）

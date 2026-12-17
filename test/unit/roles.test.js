@@ -384,6 +384,10 @@ test('shapes saved by an older version are not loaded — they are collected aga
   assert.ok(his.filled && his.html.includes('Zeta'), 'filled for him from the loaded shape' + third.lines.join('\n'));
   assert.equal(third.roles.state().fillCalls, third.state.fetched, 'one count for every fetch made to fill');
   assert.ok(third.state.fetched >= 1);
+  // 填页的时间里各段占多少（取数、绑槽、拼文档；毫秒，加在一起）：取数那段是数，绑槽和拼文档那段加起来不超过整回
+  const spent = third.roles.state();
+  assert.equal(typeof spent.fillFetch, 'number', 'the fetching part is counted');
+  assert.ok(spent.fillBind + spent.fillDoc <= spent.fillMs + 2, 'binding and building the document are part of the whole: ' + JSON.stringify([spent.fillFetch, spent.fillBind, spent.fillDoc, spent.fillMs]));
 });
 
 // ---------- 后台收样子给访客让路 ----------
