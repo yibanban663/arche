@@ -7,7 +7,7 @@
 //   边缘 → 这里   hello { dpr, w, h, path, lang, langs, tz, collector: { sid, job, storage, again?, fresh?, quiet?, expectCalls?, early?, more? } }   开一页。storage 是宿主给的本地存储（里面是替身凭证）；quiet 是这一次的静止窗口（毫秒），不给就是引擎自己的；
 //                                                                                          expectCalls 是这一页往常有几个数据请求，到了这个数静止窗口换成短的（引擎的 quietShortMs）；early / more：打开一页也先发一帧、先发以后最多再发几帧
 //                 dom { kind, path | id, value, more? } / key { key, text, action, more? }                      一次操作。more: true = 后面还有一步：这一步带出来的数据请求都回来了，那一步才做
-//                 collect { id, wait, early?, more? }                                           等页面静止（不少于 wait 毫秒，也不少于这一次的静止窗口）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done
+//                 collect { id, wait, early?, more?, now? }                                   等页面静止（不少于 wait 毫秒，也不少于这一次的静止窗口）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done；now: true（id 0）= 页面动过也不等，拍现在这一张就回
 //                                                                                          early: true（id 不是 0）= 先发一帧：操作之后页面头一回变了就先拍一张、标着 early 发出去，然后再照常等静止、拍停稳的那一张
 //                                                                                          more: 先发了一帧以后最多再发几帧（见 moreFrames）：这一张之后页面又变了、又稳了一会儿，再拍一张、再发。不给就是 0，只发头一张
 //                 release { keep? }                                                           放手；keep: true 这一页留给同一个人的下一次收页
@@ -117,6 +117,13 @@ class CaptureChannel {
     if (m.id === 0 && await this.sess.unchangedSinceShot()) {
       if (this.closed) return;
       this.emit({ type: 'collect-done', id: m.id, ok: true, settled: 'quiet', path: this.sess.shotPath });
+      return;
+    }
+    if (m.id === 0 && m.now === true) { // 宿主说拍现在这一张（RBI_PRECHECK_NOW 开着时才说，见 edge/edge.js 的 collect）：页面动过也不等它静止，拍了就回。宿主拿它对骨架；对不上会照旧再要一次等静止的
+      const shot = await this.sess.snapshot();
+      if (this.closed) return;
+      this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));
+      this.emit({ type: 'collect-done', id: m.id, ok: true, settled: 'now', path: shot.path });
       return;
     }
     // 先发一帧（宿主要了才做：collect 带 early，见文件开头）：和等着页面静止同时看——操作之后页面头一回变了、又稳了一会儿（见 lib/capture.js 的 changed），
