@@ -138,6 +138,7 @@ const WARM_RENEW_MS = 1500; // 先备着的那一页只剩不到这么点儿时�
 const EARLY_FRAME = process.env.RBI_EARLY_FRAME === '1'; // 页内点按先发一帧：带着操作的那一次，操作之后页面头一回变了、稳了一小会儿，就先把那一张发给访客（答应里带 early 和 follow），
                                                          // 停稳的那一张随后给（固定脚本拿着 follow 来要，见 follows）。缺省关：等到页面静止、只给那一张
 const EARLY_OPEN = process.env.RBI_EARLY_OPEN === '1'; // 打开一页也先发一帧：他自己要一页、这一页要现收（没有样子可填）的那一回，页面一打开、变了、稳了一小会儿，就先把那一张给他
+const EARLY_OPEN_PAGES_ONLY = process.env.RBI_EARLY_OPEN_PAGES_ONLY === '1'; // 带着操作的那一回，打开过程中的那一帧不先发（docs/EDGE.md“带着操作的那一回不先发打开过程中的那一帧”）：他点之前手上已经是这一页了，现打开的那一页打开时的样子（多半是空壳）不当他这一下“先发的那一帧”发给他。缺省关：照旧发，和以前一模一样
                                                        // （/rbi/page 的答应里带 early 和 follow；整页打开时文档里多一行 rbi-early 带着票），停稳的那一张随后给。缺省关
 const TYPE_STREAM = process.env.RBI_TYPE_STREAM === '1'; // 输字不等：访客一串字的头一下就交、先发的那一帧换上了就放开忙（见 public/rbi.js 的 armType、followLater）。边缘这边：他又交了新的操作、上一回那一页还在等它静止，
                                                 //   不等了，那一页放开留给他，新的一回接着用（见 collectPage、collect 的 handOver）。缺省关
@@ -442,7 +443,7 @@ function collect(job) {
     };
     chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage);
     timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
-    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls, early: job.onEarly ? true : undefined, more: job.onEarly && MORE_FRAMES > 0 ? MORE_FRAMES : undefined } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）；early：打开一页也先发一帧（页面打开之后变了、稳了一会儿就先拍一张标着 early 来，见 service/channel.js 的 hello）；more：接着发最多再发几帧
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls, early: job.onEarly && !(EARLY_OPEN_PAGES_ONLY && (job.actions || []).length) ? true : undefined, more: job.onEarly && MORE_FRAMES > 0 ? MORE_FRAMES : undefined } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）；early：打开一页也先发一帧（页面打开之后变了、稳了一会儿就先拍一张标着 early 来，见 service/channel.js 的 hello）；more：接着发最多再发几帧
   });
 }
 
