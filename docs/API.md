@@ -45,6 +45,7 @@ await engine.close();
 | `thawQuiet` | `false` | 藏起来、重新被看见的那两下不让页面知道（见 [EDGE.md](EDGE.md)“一个人的页留着”）：`thawVisible` 开着时解冻再让页面被看见、冻回去之前先藏起来，浏览器这两下会给页面发 `visibilitychange`、`focus` 这些事件；开着时这两下前后在页面里立一个记号，页面脚本跑之前装好的那一道见了记号就不往下发。缺省关，页面照常收到这些事件。收 DOM 的服务读 `RBI_THAW_QUIET` |
 | `pageWatch` | `false` | 等页面静止、看它变没变、拍一张都在页面里的同一回做，不用排在页面自己的任务后面等；拍下来的那一张宿主对一眼才用（见 [EDGE.md](EDGE.md)“看和拍都在页面里做”）。缺省关：宿主那边来回问、另发一条拍，和以前一模一样。收 DOM 的服务读 `RBI_PAGE_WATCH` |
 | `keepWait` | `false` | 接着用留着的页时，那一页还在冻的路上就等它冻好（见 [EDGE.md](EDGE.md)“让路以后接着用他留着的页”）。缺省关：找不着就另开一页，和以前一模一样。收 DOM 的服务读 `RBI_KEEP_WAIT` |
+| `keptJobFirst` | `false` | 接着用留着的页时，先把这一页记到这一次的任务名下、再解冻（见 [EDGE.md](EDGE.md)“一个人的页留着”）。缺省关：先解冻、后记，和以前一模一样。收 DOM 的服务读 `RBI_KEPT_JOB_FIRST` |
 | `canvasBitmap` | `false` | 收下来的文档带着画布上画好的画：画布换成一张图片（见 [EDGE.md](EDGE.md)“收一页带着画布上画好的画”）。缺省关：画布照旧留空，和以前一模一样。收 DOM 的服务读 `RBI_CANVAS_BITMAP` |
 | `styleUrls` | `false` | 正文里的样式块（`<style>`）里的地址照样式正文那一份的规矩改写（见 [EDGE.md](EDGE.md)“正文里的样式块地址改写”）。缺省关：原样带走，和以前一模一样。收 DOM 的服务读 `RBI_STYLE_URLS` |
 | `protoUrls` | `false` | 没有协议的地址（`//host/…`）里源站自己的那一些照同一条规矩改写成 `/m/…`（见 [EDGE.md](EDGE.md)“协议相对的地址”）。缺省关：原样留着（边缘净化时当外站地址去掉），和以前一模一样。收 DOM 的服务读 `RBI_PROTO_URLS`；边缘的净化也认 |

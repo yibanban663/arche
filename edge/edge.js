@@ -156,6 +156,7 @@ const EARLY_MIN_SHARE = Math.min(90, Math.max(0, int('RBI_TORN_SHARE', 0))); // 
 const KEEP_REAL = process.env.RBI_KEEP_REAL === '1'; // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：他手上那一份是边缘发给他的真页（不是照样子填的）、固定脚本又说这一串都是落到这一页以后做的（请求里带 here）时，带着骨架也接着用，不把那一页重新打开。
 //   缺省关：预取、导航学习放宽开着时带着骨架的只有“刚替他备下的”那一页才接着用，别的每一下都重新打开、整串从头做一遍。要 RBI_DELTA 开着（他手上那一份的编号靠它认）。开着时固定脚本也不把带他去别的页的那几步留回手上（见 public/rbi.js 的 apply）
 const KEEP_WAIT = process.env.RBI_KEEP_WAIT === '1'; // 接着用他留着的页时，那一页还在冻的路上就等它冻好（docs/EDGE.md“让路以后接着用他留着的页”）：上一回让路以后马上又来的这一回，来得比“冻住”那一步快时，留着的页白白重开一遍。缺省关：找不着就另开一页，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
+const KEPT_JOB_FIRST = process.env.RBI_KEPT_JOB_FIRST === '1'; // 接着用留着的页时，先把这一页记到这一次的任务名下、再解冻（docs/EDGE.md“一个人的页留着”）：以前先解冻、后记，就差这几毫秒——页面里排着的定时器一解冻就去要数据，带的还是上一回的任务号，那一回已经完了，页面收到 403、弹一个出错提示，访客点之前对骨架对不上，这一下点击不重放。缺省关：先后和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const PRECHECK_NOW = process.env.RBI_PRECHECK_NOW === '1'; // 对骨架那一步拍现在这一张（同一节）：接着用他留着的页、那一页从上一张之后动过时，先拍现在这一张来对，对不上照旧等它静止再对一回。缺省关：先等它静止，和以前一模一样
 const PRECHECK_AGAIN = process.env.RBI_PRECHECK_AGAIN === '1'; // 对不上骨架时先让访客跟上：他手上那一页是边缘发给他的真页时，不直接丢掉他这一下——先把留着的真页现在的样子给他（答复里带 again），固定脚本换上以后把同一串操作再交一回（请求里带 again）；再交来的那一回照旧对骨架，对不上照旧给真实页面（drop）。缺省关：对不上就丢，和以前一模一样
 const CANVAS_BITMAP = process.env.RBI_CANVAS_BITMAP === '1'; // 收下来的文档带着画布上画好的画（画布换成一张图片，见 lib/page-helpers.js）：缺省关，画布照旧只留一个空的 <canvas>，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
@@ -336,7 +337,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS, protoUrls: PROTO_URLS });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, keptJobFirst: KEPT_JOB_FIRST, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS, protoUrls: PROTO_URLS });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
