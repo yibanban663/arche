@@ -72,5 +72,5 @@ test('extra request origins are reduced to origins; launch options override the 
 
 test('the page helper settings are passed through unchanged', () => {
   const c = normalizeEngineOptions({ originUrl: 'http://localhost/' });
-  assert.deepEqual(Object.keys(c.page).sort(), ['canvasOpsBudget', 'canvasStream', 'elbit', 'fontAlign', 'glOpsBudget', 'glStream', 'maskInputTypes', 'noPaint', 'pageWatch', 'protoUrls', 'redactAttributes', 'styleUrls', 'thawQuiet']);
+  assert.deepEqual(Object.keys(c.page).sort(), ['canvasOpsBudget', 'canvasStream', 'elbit', 'fontAlign', 'glOpsBudget', 'glStream', 'maskInputTypes', 'noPaint', 'pageWatch', 'protoUrls', 'redactAttributes', 'skelFast', 'styleUrls', 'thawQuiet']);
 });
