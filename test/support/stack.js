@@ -336,6 +336,7 @@ async function startStack(opts) {
   if (o.canvasBitmap) env.RBI_CANVAS_BITMAP = '1'; else delete env.RBI_CANVAS_BITMAP; // o.canvasBitmap 收下来的文档带着画布上画好的画（RBI_CANVAS_BITMAP，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
   if (o.styleUrls) env.RBI_STYLE_URLS = '1'; else delete env.RBI_STYLE_URLS; // o.styleUrls 正文里的样式块里的地址改写（RBI_STYLE_URLS，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
   if (o.protoUrls) env.RBI_PROTO_URLS = '1'; else delete env.RBI_PROTO_URLS; // o.protoUrls 没有协议的地址（//host/…）里源站自己的也改写（RBI_PROTO_URLS，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
+  if (o.precheckAgain) env.RBI_PRECHECK_AGAIN = '1'; else delete env.RBI_PRECHECK_AGAIN; // o.precheckAgain 对不上骨架时先让访客跟上（RBI_PRECHECK_AGAIN，缺省关；只给边缘）
   if (!o.goLearn) delete env.RBI_GO; // o.goLearn 导航学习放宽（RBI_GO，缺省关）：任何页都把骨架带回，按人收的页也能学“点了只是去另一页”
   if (!o.actWarm) delete env.RBI_ACT_PREFETCH; // o.actWarm 动作预取（RBI_ACT_PREFETCH，缺省关）：鼠标停在可点元素上先预跑这一下
   if (!o.siteIds) delete env.SITE_IDS;

@@ -15,6 +15,7 @@
   var MORPH = META('rbi-morph') === '1'; // 原地换（docs/EDGE.md“原地换”）：边缘开着，还在这一页的操作回来时不整页换，对着手上的改（见 swap）
   var GO = META('rbi-go') === '1'; // 导航学习放宽（RBI_GO）：交操作时把手上这一页的骨架带回去（任何页都带，不只填好的页），边缘拿它来对骨架、学“点了只是去另一页”
   var ACT_WARM = META('rbi-act-prefetch') === '1'; // 动作预取（RBI_ACT_PREFETCH）：鼠标停在不是链接的可点元素上一小会儿，先让边缘把这一下做掉（warm），真点的时候已经做过、接着用
+  var PREAGAIN = META('rbi-precheck-again') === '1'; // 对不上骨架时先跟上（RBI_PRECHECK_AGAIN）：边缘回说 again 的那一份是“留着的真页现在的样子”——换上以后把这一串操作再交一回（请求里带 again，见 apply、next）
   var REALDOC = /^1;([A-Za-z0-9]{1,32})$/.exec(META('rbi-real')); // 这一份文档是边缘先替他收着备用的那一页（后面是它的正文指纹）：隔一小会儿自己再要一份（见 refresh）
   var EARLYDOC = /^([A-Za-z0-9]{1,32})$/.exec(META('rbi-early')); // 这一份文档是打开一页先发的那一帧（RBI_EARLY_OPEN，后面是票）：拿着票去要停稳的那一张（见 follow）
   if (EARLYDOC) { var em = document.querySelector('meta[name="rbi-early"]'); if (em && em.parentNode) em.parentNode.removeChild(em); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
@@ -48,6 +49,7 @@
   //   lastInput 访客上一次在这份文档上动（动鼠标、点、按键、滚）是什么时候：不等鼠标的那一套只在他动着的这一阵要（见 warmLinks）
   var warmed = {}, warmAt = {}, warmOrder = [], warmKept = 0, warmFail = 0, warming = 0, warmOff = !WARM, dwellT = null, mySkel = null, refreshed = 0, docGen = 0, warmNo = {}, warmReal = 0, lastInput = Date.now(), early = 0, prepared = 0; // prepared：落页备真页叫了几回
   var actWarmAt = {}, actWarmBusy = false; // 动作预取：这个位置刚预跑过是什么时候、当前有没有一回在跑
+  var againSend = false, rehand = false; // 对不上骨架时先跟上：换上边缘给的那一份以后要把这一串再交一回；再交的那一回请求里带 again
   var WARM_WAIT = 5000, WARM_MAX = 2, WARM_KEEP = 12, WARM_FRESH = 800, DWELL = 50; // WARM_FRESH：预取来的那一页多久之内算“刚取的”，不用再要一份
   var EAGER_MAX = 12, EAGER_GAP = 60, EAGER_AGAIN = 4000, EAGER_IDLE = 15000, EAGER_MISS = 30000, REAL_REFRESH = 400; // 不等鼠标：一回最多要几条去处、换上来之后隔多久要第一回、隔多久再巡一遍、他多久没动就不巡了、说预取不了的多久不再问；真收下来的那一页换上来隔多久再要一份（见 refresh）
   var swaps = 0, morphs = 0, morphFail = 0; // 这一份文档里：body 整个换了几次、原地改了几次、原地改不成退回整页换几次
@@ -206,7 +208,8 @@
     var actions = pending.map(bare);
     sent = version;
     lastSent = actions.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); });
-    call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), doc: DELTA_ON && myDoc ? myDoc : undefined, here: KEEP_REAL ? true : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）。
+    var againNow = rehand; rehand = false; // 跟上以后再交的那一回（见 apply 的 again）：请求里带 again，只带这一回
+    call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), doc: DELTA_ON && myDoc ? myDoc : undefined, here: KEEP_REAL ? true : undefined, again: againNow ? true : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）。
       //   here：这一串都是落到这一页以后做的（接着用他留着的真页开着时才说，见 apply）——边缘就着他留着的真页只做还没做的
       if (expired(o.status)) return;
       if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
@@ -299,6 +302,7 @@
     if (q) { queued = null; go(q.p, q.nav, q.back); return; }
     var late = lateSettled; // 输字不等：方才停稳的那一张回来时手上在忙、先留着的：现在放（见 followLater）。中间换过文档、他又动过了的里面自己就不放
     if (late) { lateSettled = null; settleFrame(late, late.j); } // 放的是停稳的那一张或者中间的一帧：换上的是中间的一帧，后面接着在后面要（见 settleFrame）
+    if (againSend) { againSend = false; if (!leaving && !HELD && pending.length) { rehand = true; return flush(); } } // 对不上骨架时先跟上（RBI_PRECHECK_AGAIN）：换上了，这一串再交一回
     if (version === sent || HELD || !pending.length) show(false); else flush();
   }
   // 预取来的那一页：还在的话拿走（只用一次）。放得太久了（过了边缘说它能用的时间）就不用，照常去要
@@ -675,7 +679,13 @@
     document.title = j.title || document.title;
     armClocks();
     if (EAGER) setTimeout(warmLinks, EAGER_GAP); // 不等鼠标：这一页换上来了，过一小会儿把这一页上的去处挨个要来备着（见 warmLinks）
+    var catchUp = null; // 对不上骨架时先跟上（RBI_PRECHECK_AGAIN）：边缘说 again 的这一份换上了，这一串再交一回（见 next）。要的是发出去时那几个带着样子的操作——actions 是发给边缘的，不带样子（见 bare）；还排在手上最前面的就是它们
+    if (PREAGAIN && j.again === true && same && onPage) {
+      catchUp = [];
+      pending.slice(0, actions.length).forEach(function (a) { var el = a.kind === 'click' ? byPath(a.path) : null; if (a.kind === 'click' && (!el || clickOf(el).mark !== a.mark)) { lost++; return; } catchUp.push(a.kind === 'click' ? clickOf(el) : a); }); // 老位置上还得是他点的那个元素（标签、文字都一样）才再交，不然不替他点——和下面 rest 同一条规矩
+    }
     pending = onPage ? actions.slice() : []; // 这里的整理不算访客的新动作：version 不动。边缘说这些操作没有重放（给的是真实页面）：丢掉。这几步不是在这一页上做的：也不留（见 onPage）
+    if (catchUp) { pending = catchUp; front = 0; againSend = catchUp.length > 0; }
     rest.forEach(function (a) {
       var el = a.kind === 'click' ? byPath(a.path) : null; // 页面重新画过：老位置上还得是他点的那个元素（标签、文字都一样）才接着点，不然不替他点
       if (a.kind === 'click' && (!el || clickOf(el).mark !== a.mark)) { lost++; return; }

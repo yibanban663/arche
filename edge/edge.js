@@ -157,6 +157,7 @@ const KEEP_REAL = process.env.RBI_KEEP_REAL === '1'; // 接着用他留着的真
 //   缺省关：预取、导航学习放宽开着时带着骨架的只有“刚替他备下的”那一页才接着用，别的每一下都重新打开、整串从头做一遍。要 RBI_DELTA 开着（他手上那一份的编号靠它认）。开着时固定脚本也不把带他去别的页的那几步留回手上（见 public/rbi.js 的 apply）
 const KEEP_WAIT = process.env.RBI_KEEP_WAIT === '1'; // 接着用他留着的页时，那一页还在冻的路上就等它冻好（docs/EDGE.md“让路以后接着用他留着的页”）：上一回让路以后马上又来的这一回，来得比“冻住”那一步快时，留着的页白白重开一遍。缺省关：找不着就另开一页，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const PRECHECK_NOW = process.env.RBI_PRECHECK_NOW === '1'; // 对骨架那一步拍现在这一张（同一节）：接着用他留着的页、那一页从上一张之后动过时，先拍现在这一张来对，对不上照旧等它静止再对一回。缺省关：先等它静止，和以前一模一样
+const PRECHECK_AGAIN = process.env.RBI_PRECHECK_AGAIN === '1'; // 对不上骨架时先让访客跟上：他手上那一页是边缘发给他的真页时，不直接丢掉他这一下——先把留着的真页现在的样子给他（答复里带 again），固定脚本换上以后把同一串操作再交一回（请求里带 again）；再交来的那一回照旧对骨架，对不上照旧给真实页面（drop）。缺省关：对不上就丢，和以前一模一样
 const CANVAS_BITMAP = process.env.RBI_CANVAS_BITMAP === '1'; // 收下来的文档带着画布上画好的画（画布换成一张图片，见 lib/page-helpers.js）：缺省关，画布照旧只留一个空的 <canvas>，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const STYLE_URLS = process.env.RBI_STYLE_URLS === '1'; // 正文里的样式块（<style>）里的地址照样式正文那一份的规矩改写（见 lib/page-helpers.js 的 sanitizeClone）：缺省关，原样带走，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const PROTO_URLS = process.env.RBI_PROTO_URLS === '1'; // 没有协议的地址（//host/…）里源站自己的那一些也改写（见 lib/page-helpers.js 的 fixUrl / toProxyUrl，edge/lib/clean.js 的 setProto）：缺省关，原样留着，和以前一模一样。净化放进线程时线程里也带这一个
@@ -437,6 +438,7 @@ function collect(job) {
           checked = true;
           stats.precheck++; // 对不上：他的操作不重放，把真实页面给他（固定脚本收到 drop 就丢掉这些操作）
           if (process.env.RBI_DEBUG === '1' && last) { const a = shapeLib.skelOfHtml(last.html), b = String(job.precheck || ''); let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++; log('precheck mismatch: real ' + a.length + ' visitor ' + b.length + ' first-diff ' + i + ' | real: ' + a.slice(Math.max(0, i - 40), i + 90) + ' | visitor: ' + b.slice(Math.max(0, i - 40), i + 90)); } // 排查用：只有标签
+          if (PRECHECK_AGAIN && job.againOk === true) { job.drop = true; stats.catchUp = (stats.catchUp || 0) + 1; return finish(null, { path: last ? last.path : job.page, again: true }); } // 他手上那一页就是这一页留着的时候发给他的（见 collectPage 的 againOk）：先把现在的样子给他，叫他把这一下再交一回（RBI_PRECHECK_AGAIN）。这一回他的操作没有重放（记在 job.drop 上：抠样子、记下他做过什么都不算）
           return finish(null, { path: last ? last.path : job.page, drop: true });
         }
         if (!last) finish(new Fail(502, 'no snapshot')); else finish(null, { path: m.path || last.path, settled: m.settled });
@@ -586,7 +588,8 @@ function cacheInvalidate(owner) {
   for (const key of [...pageCache.keys()]) if (key.startsWith('s|') || key.startsWith('u:' + owner + '|')) cacheDrop(key);
 }
 // ttl：这一回最多肯用多旧的（毫秒）；不给就是 RBI_PAGE_TTL_MS（访客真要的照平常）。spec：这一份是替访客先收着备用的（见 warmPage）
-function cachedPage(key, make, ttl, spec) {
+//   keep：这一份留不留（回 false 的只给这一次、不进缓存；不给了就是都留）。对不上骨架、叫访客跟上再交的那一份不留（RBI_PRECHECK_AGAIN）
+function cachedPage(key, make, ttl, spec, keep) {
   const hit = pageCache.get(key);
   if (hit) {
     if (!hit.got) { stats.cacheWait++; hit.waiters = (hit.waiters || 0) + 1; return hit.promise.finally(() => { hit.waiters--; }); } // 正在收：等同一份
@@ -597,13 +600,13 @@ function cachedPage(key, make, ttl, spec) {
   entry.promise = make(entry).then((r) => {
     if (DELTA && r && typeof r === 'object' && !r.id) r.id = newId(10); // 只发变了的那一块（RBI_DELTA）：发给访客的每一份带着自己的编号（见 noteSent）；写进这一份答复里，和它一起留着
     const text = pageBuf(null, null, r);
-    if (pageCache.get(key) === entry) { // 收的过程中有过写操作、这一份被作废了：不留下，只给这一次
+    if (pageCache.get(key) === entry && (!keep || keep(r))) { // 收的过程中有过写操作、这一份被作废了：不留下，只给这一次；keep 说不留的也不留下
       entry.at = Date.now();
       entry.got = { r, text, gz: null, at: entry.at, spec: entry.spec };
       entry.size = text.length;
       pageCacheBytes += entry.size;
       cacheTrim();
-    }
+    } else if (keep && pageCache.get(key) === entry) cacheDrop(key); // keep 说不留的：从表里拿掉。不拿掉的话，下一回同一条 key 的请求见它还没有结果，当成“正在收”等它——等来的是这一份旧答复
     return entry.got || { r, text, gz: null, at: Date.now(), spec: entry.spec };
   }, (e) => { cacheDrop(key); throw e; });
   pageCache.set(key, entry);
@@ -647,7 +650,7 @@ function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber 
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (PRECHECK_AGAIN ? '<meta name="rbi-precheck-again" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -772,7 +775,7 @@ function keptDone(job, full, list, landed, dropped, handed) {
 //   别的情况都先把那一页重新打开到这条路径，这一串从头做一遍。他手上是填好的页时更要重新打开——骨架要拿新打开的真实页面对
 // warm（见 warmPage）：这一次不是访客要的，是替他先收着备用的。收的是同一个人、同一个会话的页，但他这会儿还看着别的页：
 //   不留页（留着他现在看着的那一个）、不动“他现在看的是哪一页”、不动骨架；接口个数、给抠样子用的照常记
-async function collectPage(session, full, anonymous, held, list, rec, pre, why, warm, early, real) { // real：他手上那一份是边缘发给他的真页（见 heldReal；RBI_KEEP_REAL 开着才算数）
+async function collectPage(session, full, anonymous, held, list, rec, pre, why, warm, early, real, rehand) { // real：他手上那一份是边缘发给他的真页（见 heldReal；RBI_KEEP_REAL 开着才算数）
   const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   const his = !!session && !warm; // 他自己要的这一页
   if (his && list.length) { session.live = job; job.booked = new Promise((r) => { job.bookDone = r; }); } // 输字不等：他带着操作的这一回收完之前，又交了新的操作的话这一回要让路（见下面 /rbi/act、collect 的 handOver）。booked：这一回把他留着的那一页记好了（让路的那一位等的是这个，见 /rbi/act）
@@ -803,6 +806,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
   }
   if (session && roles) job.record = new Map(); // 转发过的答复留给抠样子用（第一个来的人的那一页就是其中一份；只留在内存里）
   if (pre && list.length) job.precheck = pre;
+  job.againOk = PRECHECK_AGAIN && real === true && rehand !== true; // 对不上骨架时可以先让访客跟上（RBI_PRECHECK_AGAIN）：他手上那一页是边缘发给他的真页（见 heldReal），这一回也不是跟上以后再交来的那一回（那种再对不上就照旧给真实页面，不来回）
   if (rec) rec.job = job;
   let r, kept = null;
   try { r = await render(job); }
@@ -814,12 +818,12 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
   } finally { if (job.bookDone) job.bookDone(); } // 让给下一回的那一位等的是这一笔记好了（见下面 /rbi/act）：那一回收完和记好不是同一刻
   if (his) { // 这一下之后他就是留着这一页的人：记下它停在哪儿、替他做过什么
     const landed = String(r.path || full).split('#')[0];
-    kept = session.kept = { path: landed, applied: keptDone(job, full, list, landed, r.drop === true, false), at: Date.now() };
+    kept = session.kept = { path: landed, applied: keptDone(job, full, list, landed, r.drop === true || r.again === true, false), at: Date.now() };
     if (why === 'prepare') kept.prepared = true; // 这一页是落页备真页替他备下的（见 preparePage）：他手上是填好的页时也接着用它
   }
   if (his && session.skel) session.skel.delete(full); // 他现在看的是真实页面
   if (session && session.live === job) session.live = null;
-  const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {});
+  const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {}, r.again ? { again: true } : {});
   if (job.wrote) page.wrote = true; // 这一下带着写操作、源站收下了：告诉他——固定脚本手里备着的几页都是写之前收的，不要了（见 public/rbi.js 的 apply）
   job.page = page;
   if (ROLE_FP && session && !String(session.user.role || '')) { // 登录结果里没有说角色的：拿这一页导航的样子当他所在的组（见 lib/navfp.js）。还没有组的，页上有导航就分；有了的，看到链接更多的导航才换
@@ -954,12 +958,12 @@ function deltaJson(page, d, extra) {
 //   带着点击、输入要重放的：这个操作已经核实过“只是去另一页”（见 lib/roles.js 的 whereTo）、他手上那一页的骨架也对得上，
 //   就直接去那一页——同样走样子、用他自己的凭证填，不再为他开浏览器。其余的照旧按人重放
 //   early（RBI_EARLY_FRAME 开着、带着操作）：这一位要先发一帧的那一位 { take }，操作之后头一张变了的样子交给它（见 collectPage）；停稳的那一张还是这里给的
-const pageFor = (session, wanted, actions, pre, early, real) => { // 访客的一次请求：从头到尾记着，后台抠样式的给访客让路（见 lib/roles.js）
+const pageFor = (session, wanted, actions, pre, early, real, rehand) => { // 访客的一次请求：从头到尾记着，后台抠样式的给访客让路（见 lib/roles.js）
   const visitor = roles ? roles.begin() : null;
-  const got = pageFor_(session, wanted, actions, pre, visitor, early, real);
+  const got = pageFor_(session, wanted, actions, pre, visitor, early, real, rehand);
   return visitor ? got.finally(() => visitor.end()) : got;
 };
-async function pageFor_(session, wanted, actions, pre, visitor, early, real) {
+async function pageFor_(session, wanted, actions, pre, visitor, early, real, rehand) {
   const p = safePath(wanted);
   if (!p) throw new Fail(404, 'no such page');
   const full = p.split('#')[0];
@@ -968,17 +972,17 @@ async function pageFor_(session, wanted, actions, pre, visitor, early, real) {
   const list = held ? [] : actions || [];
   const way = pageAllowed(session, full.split('?')[0], !list.length); // 不带操作的才是“打开一页”：只有这种可能走直达兜底
   if (!way) throw new Fail(404, 'not offered');
-  try { return await pageForBody(session, full, sp, held, list, pre, visitor, early, real); }
+  try { return await pageForBody(session, full, sp, held, list, pre, visitor, early, real, rehand); }
   catch (e) { if (way === 'reach') roles.reachFailed(roleOf(session), sp); throw e; } // 走了直达兜底的这一次没收成：这一页不算他走过的，过一段再试
 }
-async function pageForBody(session, full, sp, held, list, pre, visitor, early, real) {
+async function pageForBody(session, full, sp, held, list, pre, visitor, early, real, rehand) {
   const anonymous = !session;
   if (anonymous && !BARE && sp !== SITE.loginPath) throw new Fail(401, 'login required'); // 只给了回源地址时没登录的人不只有登录页（整页打开先看过 anonRedirect；页内换页收成什么是什么）
   const go = list.length && session && roles && pre ? roles.whereTo(session, full, list, pre) : null; // 只是去另一页的操作（核实过的）：不为他重放
   if (go) return pageFor(session, go, [], null);
   const key = pageKey(session, full, list);
   let why = 'other'; // 这一次为什么是收页（只有叫法）：记在 stats.captured 里，看访客的时间有多少是花在“没有样子、只好现收”上
-  const perPerson = (rec, code) => { if (code) why = code; return cachedPage(key, () => collectPage(session, full, anonymous, held, list, rec, pre, why, undefined, early && !rec ? early : null, real)); }; // 先发一帧只给他自己要的这一回（等着同一个人同一串请求的那一份不另发）
+  const perPerson = (rec, code) => { if (code) why = code; return cachedPage(key, () => collectPage(session, full, anonymous, held, list, rec, pre, why, undefined, early && !rec ? early : null, real, rehand), undefined, undefined, (r) => !(r && r.again === true)); }; // 再交来的那一回带着 rehand（见 collectPage 的 againOk）；带 again 的那一份答复不进短缓存（同一串操作再交来时要现收） // 先发一帧只给他自己要的这一回（等着同一个人同一串请求的那一份不另发）
   if (anonymous) return perPerson(undefined, 'anon'); // 还没登录的人不走样子
   if (list.length) return perPerson(undefined, 'actions'); // 带着点击、输入要重放的：照旧按人重放（只是去另一页的那种在前面就走了样子）
   if (!roles) return perPerson(undefined, 'noShapes');
@@ -1627,7 +1631,7 @@ const server = http.createServer(async (req, res) => {
       const first = (EARLY_FRAME && p === '/rbi/act' && session && actions.length) || openEarly ? { take: null } : null; // 先发一帧的那一位（RBI_EARLY_FRAME / RBI_EARLY_OPEN，见 collectPage）：页内带着操作的、打开一页的
       if (TYPE_STREAM && session && session.live && session.live.done !== true && session.live.earlyGiven === true) { const live = session.live; live.handOver(); await live.settled; if (KEEP_REAL && live.booked) await live.booked; } // 输字不等（RBI_TYPE_STREAM）：上一回先发的那一帧已经换上了、那一页还在等它静止——不等了，放开留给他，这一回接着用。接着用他留着的真页（RBI_KEEP_REAL）开着时再等上一回把他留着的那一页记好：那一回收完和记好差一刻，不等的话这一回读到的还是上一回之前的
       const real = KEEP_REAL && DELTA && b.warm !== true && heldReal(session, b, want); // 他手上那一份是边缘发给他的真页、这一串都是在这一页上做的（接着用他留着的真页，RBI_KEEP_REAL；见 heldReal）
-      const asking = pageFor(session, want, actions, pre, first, real);
+      const asking = pageFor(session, want, actions, pre, first, real, b.again === true);
       asking.catch(() => {}); // 先发一帧给出去了、停稳的那一张没人来要：它收完、收不成，都不落成没人接的错
       let got = early ? { got: early.got } : first ? await raceFirst(asking, first) : { got: await asking };
       if (got.first) { // 操作之后头一张变了的样子先到：就是它先给他；停稳的那一张记下，他拿着票来要（见 followNote）
