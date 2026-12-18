@@ -160,6 +160,8 @@ const KEPT_JOB_FIRST = process.env.RBI_KEPT_JOB_FIRST === '1'; // 接着用留�
 const PRECHECK_NOW = process.env.RBI_PRECHECK_NOW === '1'; // 对骨架那一步拍现在这一张（同一节）：接着用他留着的页、那一页从上一张之后动过时，先拍现在这一张来对，对不上照旧等它静止再对一回。缺省关：先等它静止，和以前一模一样
 const PRECHECK_SKEL = process.env.RBI_PRECHECK_SKEL === '1'; // 对骨架那一步只要骨架、不等静止（docs/EDGE.md“让路以后接着用他留着的页”）：collect { id: 0 } 多带一句 skel——那一页没动过，引擎回上一张的骨架（不拍）；动过就拍现在这一张、在引擎那边算好只把骨架带回去（正文不传）。对不上隔一小会儿再读一回（SKEL_AGAIN_MS），都对不上照旧再要一次等静止的。
                                                  //   缺省关：和以前一模一样。开着它时 RBI_PRECHECK_NOW 不起作用（头一拍就是现在这一张，只是不带正文）
+const SKEL_FAST = process.env.RBI_SKEL_FAST === '1'; // 对骨架那一步在页面里直接算（docs/EDGE.md）：引擎开在边缘自己的进程里时给它选项 skelFast（页面脚本于是装上那一道）；经收 DOM 的服务时那个服务读同一个环境变量。缺省关：页面脚本和以前一模一样
+const SKEL_FAST_AGAIN_MS = 30; // 上一回是页面里直接算的（RBI_SKEL_FAST，几毫秒）：隔这么久再读一回——读得便宜，就读得勤
 const SKEL_AGAIN_MS = [40, 80, 60, 60, 60, 60, 60, 60, 60, 60]; // 对不上以后隔多久再读一回骨架（毫秒；对上就停）：头两回隔 40、80，以后每 60 一回，一共到第一回之后 0.6 秒。再读多半不拍（见 service/channel.js 的 collect 带 skel），勤一点不贵
 const PRECHECK_AGAIN = process.env.RBI_PRECHECK_AGAIN === '1'; // 对不上骨架时先让访客跟上：他手上那一页是边缘发给他的真页时，不直接丢掉他这一下——先把留着的真页现在的样子给他（答复里带 again），固定脚本换上以后把同一串操作再交一回（请求里带 again）；再交来的那一回照旧对骨架，对不上照旧给真实页面（drop）。缺省关：对不上就丢，和以前一模一样
 const CANVAS_BITMAP = process.env.RBI_CANVAS_BITMAP === '1'; // 收下来的文档带着画布上画好的画（画布换成一张图片，见 lib/page-helpers.js）：缺省关，画布照旧只留一个空的 <canvas>，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
@@ -195,7 +197,7 @@ if (SECRET.length < 16) { console.error('RBI_COLLECT_SECRET must be at least 16 
 if (ENGINE_MODE === 'remote' && !/^wss?:\/\/\S+$/.test(COLLECT_URL)) { console.error('RBI_COLLECT_URL must be the address of the collector service (ws://host:port/ws), or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, precheckNow: 0, precheckAgain: 0, precheckSkel: 0, precheckSkelAgain: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, precheckNow: 0, precheckAgain: 0, precheckSkel: 0, precheckSkelAgain: 0, precheckSkelFast: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
@@ -340,7 +342,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, keptJobFirst: KEPT_JOB_FIRST, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS, protoUrls: PROTO_URLS });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, keptJobFirst: KEPT_JOB_FIRST, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS, protoUrls: PROTO_URLS, skelFast: SKEL_FAST });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -360,7 +362,7 @@ function channelRemote(onMessage) {
   };
 }
 function channelLocal(onMessage) {
-  const ch = new CaptureChannel(engineHere(), async (jobId, page, call) => { const r = await answerData(jobId, call); return r && !r.deny ? r : null; }); // 不转的（deny）在这里就是空值：页面收到 403
+  const ch = new CaptureChannel(engineHere(), async (jobId, page, call) => { const r = await answerData(jobId, call); return r && !r.deny ? r : null; }, null, { skelFast: SKEL_FAST }); // 不转的（deny）在这里就是空值：页面收到 403
   ch.onmessage = onMessage;
   return { send: (m) => { ch.message(m).catch(() => {}); }, kill: () => { ch.close().catch(() => {}); } };
 }
@@ -439,11 +441,12 @@ function collect(job) {
         if (!checked) {
           const lite = m.settled === 'skel'; // 只要骨架的那一回（RBI_PRECHECK_SKEL）：骨架是引擎那边拿这一张算好的（和这里是同一个函数），正文没传
           const same = lite ? typeof m.skel === 'string' && m.skel === job.precheck : !!last && shapeLib.skelOfHtml(last.html) === job.precheck;
-          if (lite && process.env.RBI_DEBUG === '1') log('precheck skel read ' + ((job.skelN || 0) + 1) + ': real ' + (typeof m.skel === 'string' ? m.skel.length : -1) + ' visitor ' + String(job.precheck || '').length + ' same ' + (same ? 1 : 0) + ' ms ' + (Number(m.ms) || 0)); // 排查用：只有数
+          if (lite && process.env.RBI_DEBUG === '1') log('precheck skel read ' + ((job.skelN || 0) + 1) + ': real ' + (typeof m.skel === 'string' ? m.skel.length : -1) + ' visitor ' + String(job.precheck || '').length + ' same ' + (same ? 1 : 0) + ' ms ' + (Number(m.ms) || 0) + ' fast ' + (m.fast === true ? 1 : 0)); // 排查用：只有数
+          if (lite && m.fast === true) stats.precheckSkelFast++;
           if (same) { checked = true; if (lite) stats.precheckSkel++; else if (PRECHECK_NOW && m.settled === 'now') stats.precheckNow++; if (job.actions.length) sendActions(); return; } // 骨架一样：他点的地方在真实页面上是同一个元素（precheckNow：拿现在这一张对上的——没等它静止）
           if (lite && (job.skelN || 0) < SKEL_AGAIN_MS.length) { // 对不上（RBI_PRECHECK_SKEL）：多半是解冻以后页面自己变了一下、还没变回去。隔一小会儿再读一回骨架，不为这一下等它整轮静止；都隔过了还对不上，下面照旧
             job.skelN = (job.skelN || 0) + 1; stats.precheckSkelAgain++;
-            job.skelTimer = setTimeout(() => { if (!finished) chan.send({ type: 'collect', id: 0, skel: true }); }, SKEL_AGAIN_MS[job.skelN - 1]);
+            job.skelTimer = setTimeout(() => { if (!finished) chan.send({ type: 'collect', id: 0, skel: true }); }, m.fast === true ? SKEL_FAST_AGAIN_MS : SKEL_AGAIN_MS[job.skelN - 1]);
             return;
           }
           if ((PRECHECK_SKEL && lite || PRECHECK_NOW && m.settled === 'now') && !job.rechecked) { job.rechecked = true; stats.precheckAgain++; chan.send({ type: 'collect', id: 0, wait: 200 }); return; } // 拍现在这一张对不上（RBI_PRECHECK_NOW）：照旧等它静止再对一回——规矩不放宽，只是快的那些不用等

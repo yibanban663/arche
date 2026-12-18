@@ -20,6 +20,7 @@
 //   live: 这一页开过几条实时连接（WebSocket；引擎拦不住，只数着，见 lib/capture.js 文件开头）：只有个数
 //   timing: 到这一张为止各段用了多少毫秒（见 lib/capture.js 的 timing）：只有整数，原样带过去
 //   skel: 只在“只要骨架”的那一回上带（settled 是 skel）：这一张正文的骨架（只有标签）；这一张的正文不传。拍不成就不带。ms：那一回用了多少毫秒
+//                 fast: true = 这一份是页面里直接算的（RBI_SKEL_FAST，见 lib/page-helpers.js 的 skelFast），没有拍
 // 页面里的数据请求不发给源站，交给 answer(job, page, call)：宿主拿真凭证去取，把答复喂回来；返回空值页面就收到 403。
 // 这一层不碰网络：消息都是对象，边缘把引擎开在自己进程里的时候直接调 message()。
 const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType', 'live', 'timing'];
@@ -29,7 +30,8 @@ const EARLY_OPEN_WAIT_MS = 2500; // “打开一页也先发一帧”：打开�
 const MORE_WAIT_MS = 8000; // “接着发”：先发了一帧以后最多等这么久页面再变（变了还要稳一小会儿，不看数据请求在不在途）；不变、或者先静止了就不接着发
 
 class CaptureChannel {
-  constructor(engine, answer, log) {
+  constructor(engine, answer, log, settings) {
+    this.fast = !!(settings && settings.skelFast); // 快的骨架（RBI_SKEL_FAST）：只要骨架的那一回先在页面里直接算（见 collect 带 skel）
     this.engine = engine;
     this.answer = answer;
     this.log = log || (() => {});
@@ -65,6 +67,15 @@ class CaptureChannel {
     }
   }
 
+  // 真拍下来的一张：拿它核一遍“快的”（RBI_SKEL_FAST，见 lib/page-helpers.js 的 skelFast）——页面里顺手算的那一份和拿这一张正文数出来的不一样，这一页就不用快的
+  noteFast(shot) {
+    const real = shot && typeof shot.html === 'string' ? shape.skelOfHtml(shot.html) : null;
+    const ok = typeof real === 'string' && typeof shot.skelFast === 'string' && shot.skelFast === real;
+    if (this.sess && this.sess.skelFastOk && !ok) this.log('[collect] the skeleton counted in the page is not the same ' + this.page + ': not used for this page');
+    if (this.sess) this.sess.skelFastOk = ok;
+  }
+  async shot() { const s = await this.sess.snapshot(); this.noteFast(s); return s; } // 这一层里拍的每一张都核（见上）
+
   async hello(m) {
     const c = m.collector || {};
     // 边缘没给够东西（任务号、会话号、存储）的不开页：这个引擎里没有“普通访客”
@@ -97,7 +108,7 @@ class CaptureChannel {
         const looking = Promise.resolve().then(() => this.sess.changed(EARLY_OPEN_WAIT_MS, gate)).then((moved) => ({ moved }), () => ({ moved: false })); // 看的时候出了错：就当没变
         const first = await Promise.race([settling.then(() => null, () => null), looking]); // 先静止了：不等先发的那一张了
         if (first && first.moved) {
-          const es = await this.sess.snapshot();
+          const es = await this.shot();
           if (this.closed) return;
           this.emit(Object.assign({ type: 'dom-snapshot', early: true, path: es.path }, pick(es)));
           if (Number.isInteger(c.more) && c.more > 0) await this.moreFrames(settling, gate, c.more); // 接着发（宿主要了才做）
@@ -109,6 +120,7 @@ class CaptureChannel {
     }
     if (this.closed) return;
     shot = shot || await this.sess.firstSnapshot();
+    this.noteFast(shot);
     if (this.closed) return;
     // kept: true = 这一张就是他留着的那一页，没有重新打开过。宿主靠它知道这一页上哪些操作已经做过（见 edge/edge.js 的 collect）
     this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), inPlace ? { kept: true } : {}));
@@ -122,18 +134,24 @@ class CaptureChannel {
       //   拍不成：不带骨架，宿主照旧等静止再对。ms：这一回用了多少毫秒
       const t0 = Date.now();
       const skelOf = (shot) => (shot && typeof shot.html === 'string' ? shape.skelOfHtml(shot.html) : null);
-      let skel = null;
+      let skel = null, fast = false;
       try {
         const sig = await this.sess.pageSig();
         if (sig && sig === this.sess.shotSig && this.sess.shotQuiet()) skel = skelOf(this.sess.lastShot);
         else if (sig && sig === this.sess.skelSig && this.sess.skelLast) skel = this.sess.skelLast; // 从上一回读起页面没再动过：还是那一副，不拍
+        else if (this.fast && this.sess.skelFastOk) { // 快的（RBI_SKEL_FAST）：页面里直接算，不拍。页面上不给（内嵌框架一类的）：照旧拍一张
+          const quick = await this.sess.skeletonFast();
+          if (this.closed) return;
+          if (typeof quick === 'string' && quick) { skel = quick; fast = true; }
+          else { const html = await this.sess.skeletonShot(); if (this.closed) return; const after = await this.sess.pageSig(); this.sess.skelSig = after === sig ? after : null; skel = this.sess.skelLast = skelOf({ html }); }
+        }
         else { const html = await this.sess.skeletonShot(); if (this.closed) return; const after = await this.sess.pageSig(); this.sess.skelSig = after === sig ? after : null; skel = this.sess.skelLast = skelOf({ html }); } // 拍的前后页面是同一副才记下：拍的中途变过的，下一回照旧再拍
       } catch (e) {
         if (this.closed) return;
         this.log('[collect] skeleton shot failed ' + this.page + ': ' + String((e && e.message) || e).slice(0, 80));
       }
       if (this.closed) return;
-      this.emit(Object.assign({ type: 'collect-done', id: m.id, ok: true, settled: 'skel', path: this.sess.shotPath, ms: Date.now() - t0 }, skel ? { skel } : {}));
+      this.emit(Object.assign({ type: 'collect-done', id: m.id, ok: true, settled: 'skel', path: this.sess.shotPath, ms: Date.now() - t0 }, skel ? { skel } : {}, fast ? { fast: true } : {}));
       return;
     }
     if (m.id === 0 && await this.sess.unchangedSinceShot()) {
@@ -142,7 +160,7 @@ class CaptureChannel {
       return;
     }
     if (m.id === 0 && m.now === true) { // 宿主说拍现在这一张（RBI_PRECHECK_NOW 开着时才说，见 edge/edge.js 的 collect）：页面动过也不等它静止，拍了就回。宿主拿它对骨架；对不上会照旧再要一次等静止的
-      const shot = await this.sess.snapshot();
+      const shot = await this.shot();
       if (this.closed) return;
       this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));
       this.emit({ type: 'collect-done', id: m.id, ok: true, settled: 'now', path: shot.path });
@@ -158,7 +176,7 @@ class CaptureChannel {
       const looking = Promise.resolve().then(() => this.sess.changed(EARLY_WAIT_MS, gate)).then((moved) => ({ moved }), () => ({ moved: false })); // 看的时候出了错：就当没变
       const first = await Promise.race([settling.then(() => null, () => null), looking]); // 先静止了：不等先发的那一张了
       if (first && first.moved) {
-        const shot = await this.sess.snapshot();
+        const shot = await this.shot();
         if (this.closed) return;
         this.emit(Object.assign({ type: 'dom-snapshot', early: true, path: shot.path }, pick(shot)));
         if (Number.isInteger(m.more) && m.more > 0) await this.moreFrames(settling, gate, m.more); // 接着发（宿主要了才做）
@@ -166,7 +184,7 @@ class CaptureChannel {
     }
     gate.done = true; // 不论哪一边先到：先发一帧这边不看了
     const settled = await settling;
-    const shot = await this.sess.snapshot();
+    const shot = await this.shot();
     if (this.closed) return;
     this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));
     this.emit({ type: 'collect-done', id: m.id, ok: true, settled, path: shot.path });
@@ -179,7 +197,7 @@ class CaptureChannel {
     for (let n = 0; n < extra; n++) {
       const look = await Promise.race([settling.then(() => null, () => null), Promise.resolve().then(() => this.sess.changed(MORE_WAIT_MS, gate, true)).then((moved) => ({ moved }), () => ({ moved: false }))]); // 看的时候出了错：就当没变
       if (!look || !look.moved || this.closed) return;
-      const shot = await this.sess.snapshot();
+      const shot = await this.shot();
       if (this.closed) return;
       this.emit(Object.assign({ type: 'dom-snapshot', early: true, more: true, path: shot.path }, pick(shot)));
     }
