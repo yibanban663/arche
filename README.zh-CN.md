@@ -79,7 +79,7 @@ test/      不启动浏览器的单测，和对着合成源站的真浏览器用
 tools/     检查脚本；走查每一步的读数 → 六个体验数（只出数）                          tools/ux-metrics.js
 ```
 
-**源码版本：0.30.0 · Node.js ≥ 22.12 · Apache-2.0**
+**Node.js ≥ 22.12 · Apache-2.0**
 
 ```
 RBI_ORIGIN=https://your-site.example RBI_COLLECT_SECRET=<共享密钥> node service/collector.js
@@ -88,7 +88,7 @@ RBI_SITE=/path/to/site.js RBI_COLLECT_SECRET=<共享密钥> node edge/edge.js
 
 没有站点配置、只给回源地址也能起：`RBI_ZEROCONF=1` 加 `RBI_ORIGIN`，其余按缺省（这时登不了）。见 [EDGE.md](docs/EDGE.md)“只给回源地址”。
 
-源码版本不代表已发布 npm。当前为实验阶段的依赖包，兼容性与安全边界见 [API.md](docs/API.md)。
+当前版本是 [CHANGELOG](CHANGELOG.md) 的头一个标题，README 里不再重复写。源码版本不代表已发布 npm。当前为实验阶段的依赖包，兼容性与安全边界见 [API.md](docs/API.md)。
 
 0.30.0 删掉了按访客留浏览器的镜像和它的画布指令流、帧通道、上传、热页、共看页、退出交接，演示和混淆字体，连同那一套测试和工具。内嵌图形上的点击修复在里面。细目见 [CHANGELOG](CHANGELOG.md)。
 

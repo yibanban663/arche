@@ -2,7 +2,8 @@
 // 语法与结构检查（npm run check）：
 //   每个脚本 node --check 过；页面辅助脚本里的源站占位还在（引擎按源站填它）；
 //   站点配置里的键名、路径不出现在边缘入口、lib/ 和固定脚本里——站点只出现在配置里；
-//   对话的两边（边缘、收 DOM 的服务）认同一组消息；两个依赖能加载。不改任何东西。
+//   对话的两边（边缘、收 DOM 的服务）认同一组消息；README 里不写死版本号（版本只在 package.json 和 CHANGELOG.md 里）；
+//   两个依赖能加载。不改任何东西。
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -50,4 +51,9 @@ for (const type of ['hello', 'dom', 'key', 'collect', 'release', 'dom-snapshot',
 require('puppeteer');
 require('ws');
 console.log('deps ok');
+
+// ⑥ README 里不写死版本号：版本只在 package.json 和 CHANGELOG.md 里。以前两份 README 里写着一个数，发了几十个版本也没有人改
+const versionInHand = /源码版本[：:]\s*\d+\.\d+\.\d+|Source version:\s*\d+\.\d+\.\d+/;
+for (const f of ['README.md', 'README.zh-CN.md']) if (versionInHand.test(read(f))) fail(f + ' writes a version by hand: the version lives in package.json and CHANGELOG.md');
+console.log('readme ok');
 console.log('CHECK-OK');
