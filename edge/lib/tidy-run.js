@@ -7,6 +7,7 @@ const scrub = require('./scrub');
 
 function setup(d) {
   clean.setOrigin(String((d && d.origin) || ''));
+  clean.setProto(d && d.proto === true);
   const scrubText = scrub.make(d && d.scrubOrigin ? d.origin : '');
   return (page) => clean.page(page, { scrub: scrubText });
 }

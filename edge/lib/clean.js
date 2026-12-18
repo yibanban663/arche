@@ -24,7 +24,9 @@ const SEG = '/*__xy_css_segment_v76__*/'; // 引擎把样式分段用的记号
 const norm = (u) => String(u == null ? '' : u).replace(/[\t\n\r\f]/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
 // 源站自己的地址（协议加主机加端口，不带尾部的斜杠）。源站页里写成这种带主机名的绝对地址的，改成只有路径的写法：访客那边只认边缘的地址
 let ORIGIN = '';
+let PROTO = false; // 协议相对的地址（//host/…）里源站自己的那一些也认（setProto；缺省关：照旧当外站地址不留）
 function setOrigin(o) { ORIGIN = String(o || '').replace(/\/+$/, '').toLowerCase(); }
+function setProto(on) { PROTO = on === true; }
 // 一个地址留不留、留成什么。留的只有：路径、查询、锚点（/ 开头但不是 //，或者相对的），没有协议、没有主机名。
 // 引擎把外站的资源改写成 /m/o/…、/m/x/…：边缘不给这两种，所以也不算站内的。不留返回 null
 function rebase(u) {
@@ -32,6 +34,13 @@ function rebase(u) {
   if (ORIGIN && s.toLowerCase().startsWith(ORIGIN)) {
     const rest = s.slice(ORIGIN.length);
     if (!rest || rest[0] === '/' || rest[0] === '?' || rest[0] === '#') s = rest || '/';
+  }
+  if (PROTO && ORIGIN && s.startsWith('//')) { // 没有协议的地址里源站自己的那一些：比主机那一段
+    const hp = ORIGIN.replace(/^https?:/, '');
+    if (hp && s.toLowerCase().startsWith(hp)) {
+      const rest2 = s.slice(hp.length);
+      if (!rest2 || rest2[0] === '/' || rest2[0] === '?' || rest2[0] === '#') s = rest2 || '/';
+    }
   }
   if (!s || s.startsWith('//') || s.includes('\\')) return null;
   if (s.startsWith('/')) return /^\/m\/[ox]\//i.test(s) ? null : s;
@@ -189,4 +198,4 @@ function add(into, c) {
   for (const k of ['event', 'scheme', 'url', 'css']) into[k] += c[k];
   return into;
 }
-module.exports = { page, inSite, rebase, setOrigin, cssText, cssUnescape, URL_IN_CSS, decls, srcset, blank, add, DROP_EL, URL_ATTR, SEG };
+module.exports = { page, inSite, rebase, setOrigin, setProto, cssText, cssUnescape, URL_IN_CSS, decls, srcset, blank, add, DROP_EL, URL_ATTR, SEG };

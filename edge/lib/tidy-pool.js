@@ -19,8 +19,9 @@ function createTidyPool(opt) {
   const o = opt || {};
   const size = Math.max(1, Math.min(MAX_WORKERS, Math.round(o.size) || 1));
   const file = o.workerFile || DEFAULT_WORKER;
-  const data = Object.assign({ origin: String(o.origin || ''), scrubOrigin: !!o.scrubOrigin }, o.workerData || {});
+  const data = Object.assign({ origin: String(o.origin || ''), scrubOrigin: !!o.scrubOrigin, proto: !!o.proto }, o.workerData || {});
   clean.setOrigin(data.origin); // 回到主线程上做的时候用的也是同一个规矩
+  clean.setProto(data.proto === true);
   const scrubText = scrub.make(o.scrubOrigin ? data.origin : '');
   const st = { size, done: 0, fallback: 0, rebuilt: 0, refused: 0 }; // done：线程里做完的；fallback：线程死了、回到主线程上做的；rebuilt：重新起了几个线程；refused：净化不了、没给的
   const threads = []; // 每个位置一个线程 { w, job }；job = 它手上那一页（空着就是 null）
