@@ -159,6 +159,7 @@ const KEEP_WAIT = process.env.RBI_KEEP_WAIT === '1'; // 接着用他留着的页
 const PRECHECK_NOW = process.env.RBI_PRECHECK_NOW === '1'; // 对骨架那一步拍现在这一张（同一节）：接着用他留着的页、那一页从上一张之后动过时，先拍现在这一张来对，对不上照旧等它静止再对一回。缺省关：先等它静止，和以前一模一样
 const CANVAS_BITMAP = process.env.RBI_CANVAS_BITMAP === '1'; // 收下来的文档带着画布上画好的画（画布换成一张图片，见 lib/page-helpers.js）：缺省关，画布照旧只留一个空的 <canvas>，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const STYLE_URLS = process.env.RBI_STYLE_URLS === '1'; // 正文里的样式块（<style>）里的地址照样式正文那一份的规矩改写（见 lib/page-helpers.js 的 sanitizeClone）：缺省关，原样带走，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
+const PROTO_URLS = process.env.RBI_PROTO_URLS === '1'; // 没有协议的地址（//host/…）里源站自己的那一些也改写（见 lib/page-helpers.js 的 fixUrl / toProxyUrl，edge/lib/clean.js 的 setProto）：缺省关，原样留着，和以前一模一样。净化放进线程时线程里也带这一个
 const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次收页最多 RBI_JOB_TIMEOUT_MS，多留几秒给固定脚本来要
 const THAW_VISIBLE = process.env.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）：解冻以后这一页在浏览器那里还是“看不见的”，要量过尺寸、走过动画帧才画出来的东西画不出来。缺省关，解冻和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const THAW_QUIET = process.env.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道（见 lib/capture.js 的 quietWake）：要 THAW_VISIBLE 开着才有这两下。缺省关，页面照常收到 visibilitychange、focus 这些事件。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
@@ -334,7 +335,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS, protoUrls: PROTO_URLS });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -696,7 +697,7 @@ async function withSheets(r) {
 // 文字转义写回；标签之间文字里的源站地址换成圆点（属性值不换）。按人收的整页、样子填好的页、抠样子用的记录都走这一个。
 // 解析不了的抛错：这一页不给。
 // 开着 RBI_SANITIZE_WORKERS 时净化在线程里做（lib/tidy-pool.js）：回一个 Promise，等它。没开：当场做，当场回（和以前一样）
-const tidyPool = SANITIZE_WORKERS ? createTidyPool({ size: SANITIZE_WORKERS, origin: ORIGIN.origin, scrubOrigin: SCRUB_ORIGIN }) : null;
+const tidyPool = SANITIZE_WORKERS ? createTidyPool({ size: SANITIZE_WORKERS, origin: ORIGIN.origin, scrubOrigin: SCRUB_ORIGIN, proto: PROTO_URLS }) : null;
 if (tidyPool) stats.pool = tidyPool.stats; // 计数：线程里做完了几页、回到主线程上几页、重新起了几个线程、没给的有几页
 function tidy(r, extra) {
   const t = Date.now();
@@ -713,6 +714,7 @@ const notClean = (e) => (e && e.reason === 'clean' ? new Fail(502, 'page not cle
 const sheeted = (r) => msOf('sheets', () => withSheets(r)); // 取样式表正文用了多久
 const polish = async (r) => { try { return await tidy(await sheeted(r), { filled: true }); } catch (e) { throw notClean(e); } }; // 填好的页发出去之前同样净化一遍（样子是从盘上读回来的，不假设它干净）。访客要的一页、预取的一页都走它
 clean.setOrigin(ORIGIN.origin); // 源站页里写成带源站主机名的绝对地址（源站自己的），发出去时改成只有路径的写法；别的主机名不留
+clean.setProto(PROTO_URLS); // 协议相对的写法（//host/…）里源站自己的那一些也一样（RBI_PROTO_URLS 开着时）
 // 收下来的一页 → 给访客拼文档用的那一份数据（已经净化过）
 async function toPage(r, full) {
   const landed = shape(String(r.path || full).split(/[?#]/)[0]);
