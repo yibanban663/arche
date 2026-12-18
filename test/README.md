@@ -1,7 +1,7 @@
 # 测试
 
 ```
-npm run check        语法与结构检查（不启动浏览器）
+npm run check        语法与结构检查（不启动浏览器；README 里不写死版本号也在内）
 npm run test:unit    不启动浏览器的一层
 npm run test:e2e     真浏览器的一层
 npm test             两层都跑

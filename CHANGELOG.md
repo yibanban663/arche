@@ -1,3 +1,11 @@
+# v0.83.1
+
+文档和检查脚本，没有行为变化：两份 README 里不再写死版本号。
+
+- **为什么**：两份 README 里写着“源码版本 0.30.0”，而 package.json 已经是 0.83.0——这一行从 0.30.0 起没有人改过。按 README 看版本的人会被这个数误导。
+- **做法**：README.md、README.zh-CN.md 那一行去掉版本号，改成指向 [CHANGELOG](CHANGELOG.md) 的头一个标题。`npm run check` 多一条（`tools/check.js` ⑥）：README 里出现写死的版本号（“源码版本：x.y.z” / “Source version: x.y.z”）就不通过。
+- **用例（先在旧代码上跑红的）**：新的检查放在旧代码上跑一遍：`CHECK FAILED: README.md writes a version by hand`；新树上 `CHECK-OK`。
+- 文档：test/README.md。版本 0.83.1。
 # v0.83.0
 
 一个开关（`RBI_PROTO_URLS`），缺省关，关着时和 v0.82.0 一模一样：没有协议的地址（`//host/…`，协议相对的写法）里源站自己的那一些，也照同一条规矩改写成 `/m/…`。
