@@ -899,6 +899,8 @@ function raceFirst(asking, first) {
 //   固定脚本交操作、拿票来要停稳的那一张时带着他手上这一份的编号（请求里的 doc）：边缘就拿它当底，和新的一份比（lib/delta.js）。只对还在同一页、样式没变、不是“给他真实页面”的那一回；
 //   他手上的不是这个会话最近发出去的那几份（整页打开进来的、放得太久、别的会话的）：比不了，照旧发整份。变得太多太大（deltaFull）：也发整份
 const DOC_KEEP = 6;
+const docLib = require('./lib/docs'); // 发给访客的文档记在他名下（两摊，见那个文件）
+const SPARE_DOCS_ASIDE = process.env.RBI_SPARE_DOCS_ASIDE === '1'; // 预取发给他的那几份另记一摊，不挤掉他正在看的那一份（docs/EDGE.md“预取来的文档另记一摊”）。缺省关：记在同一摊里，和以前一模一样
 // 整页打开给出去的那一份也是能当底的：文档里一行 rbi-doc 带着它的编号（正文原样的指纹）。同一份内容文档只拼一次、谁都一样，所以这个编号不能带着会话：
 //   边缘按“账号 + 编号”记着最近给出去的几份，只认他自己名下的那一份
 const DOC_NUMBER_MAX = 64;
@@ -911,20 +913,13 @@ function docNumberOf(session, r) {
   return h;
 }
 function docOf(session, id) { // 他手上这一份的编号 → 边缘手里那一份；不是他的、放得太久的：null
-  const own = session.docs ? session.docs.get(id) : null;
-  if (own) return own;
-  const byNumber = docNumbers.get(String(session.owner) + '|' + id);
-  return byNumber ? byNumber.r : null;
+  return docLib.of(session, id, docNumbers);
 }
-function noteSent(session, r) { // 这一份发给访客了：记在他的会话里，他下一次可以拿它当底
+function noteSent(session, r, spare) { // 这一份发给访客了：记在他的会话里，他下一次可以拿它当底。spare: true = 预取替他先备着、提前发给他的那一份（记在哪一摊，见 lib/docs.js）
   if (!session || !r || typeof r !== 'object' || typeof r.html !== 'string') return;
   noteGiven(session, r);
   if (!DELTA) return;
-  if (!r.id) r.id = newId(10);
-  if (!session.docs) session.docs = new Map();
-  session.docs.delete(r.id);
-  session.docs.set(r.id, r);
-  while (session.docs.size > DOC_KEEP) session.docs.delete(session.docs.keys().next().value);
+  docLib.note(session, r, { spare: spare === true, separate: SPARE_DOCS_ASIDE, keep: DOC_KEEP });
 }
 // 回 { id, base, ops, bytes, fp }，或者 null（照旧发整份）。b 是这一次的请求体
 function deltaOf(session, page, b) {
@@ -1591,7 +1586,7 @@ const server = http.createServer(async (req, res) => {
         if (process.env.RBI_DEBUG === '1') log('warm', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tWarm), 'eager=' + (b.eager === true ? 1 : 0), 'got=' + (!w ? 'none' : w.got.r.filled ? 'filled' : 'real'), 'fresh=' + (w ? (w.fresh ? 1 : 0) : '-'), 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 预取一次用了多久、给了什么（排查用：只有路径形态和数）
         if (!w) { stats.warmSkip++; return sendEmpty(res); }
         noteDoc(session, want, w.got.r);
-        noteSent(session, w.got.r); // 只发变了的那一块（RBI_DELTA）：预取来的这一份他换上去之后，页内操作拿它当底
+        noteSent(session, w.got.r, true); // 只发变了的那一块（RBI_DELTA）：预取来的这一份他换上去之后，页内操作拿它当底。预取来的：RBI_SPARE_DOCS_ASIDE 开着时另记一摊
         return sendBuffer(res, req, 200, pageBuf(b, u, w.got.r, { ttl: w.ttl, skel: w.got.r.skel, real: w.real ? true : undefined, h: w.real ? hashOf(w.got.r.html) : undefined }), JSON_HEADERS, packOf); // 压着发（访客收得下压缩的话）：这一份带着整份正文，是所有答复里最大的一份（样式正文只走一趟开着时，他手上已有这一份样式就不带）
       }
       if (PREFETCH && p === '/rbi/page' && b.refresh === true && session) { const own = 'u:' + session.owner + '|' + want.split('#')[0]; for (const k of [...pageCache.keys()]) if (k === own || k.startsWith(own + '\u0000')) cacheDrop(k); } // 要一份重新取的：他自己短缓存里这一页的那几份丢掉，这一回重新向源站取（“人人相同”的那几份、他别的页备着的不动）
