@@ -50,6 +50,7 @@ const projectsOf = (u, offset, limit) => {
 // st.wide：项目页上多一个按钮和 600 个小格（span.cell，里面都是 0），后面跟着一大块不动的字：点了先多出一行说明，0.3 秒后每格里的字都换成 11（600 处小改动，每处都很小；那一大块不动的字是让页面够大、只发那几处才划算得起；给“只发变了的那一块、一份里最多几处”的用例；缺省没有）
 // st.wake：项目页上多一行 #wake：页面自己记 visibilitychange、focus 各来过几回（data-vis、data-focus），重新被看见时记一笔 data-ask（给“藏起来、重新被看见不让页面知道”的用例；缺省没有）
 // st.poll：项目页隔这么多毫秒问一回 /api/meta（它本来就问的）；边缘不转的那一回它在正文末尾添一行 p.refused（给“接着用留着的页时先记到新任务名下、再解冻”的用例用；缺省不问）
+// st.flick：留着的页重新被看见时（解冻以后）页面在正文末尾添一行 p.loading，过这么多毫秒拿掉（st.flickStay：不拿掉）——给“对骨架那一步只要骨架、不等静止”的用例用；缺省不添
 // st.navMore：导航上人人都多一项 /reports（站点改了导航：给“用导航当角色”的用例看指纹跟着变）；st.landingPlain：项目页上管理员的导航里没有管理那一项，别的页上才有
 //      （两个角色落地页的导航一样、别的页才不一样；配着 st.dealsLink：导航上人人都有一项通到 Deals 页，那一页才走得进去）
 // st.itemIdsByUser = { 账号: { shown: [编号…] } }：/api/meta 的答复里多带这个人手里的几样东西的编号（item_ids）——
@@ -60,7 +61,7 @@ const projectsOf = (u, offset, limit) => {
 // /wallet 页：问一个接口，把余额照页面自己的写法写出来（千分位、两位小数）——答复里没有页面上这个字（给“页面自己写出来的字”的用例）
 const DIRTY_HTML = '<div class="dirty"><script>window.__dirtyScript = 1;</script><a href="https://elsewhere.example/x" onclick="window.__dirtyClick = 1">off-site</a><img src="https://elsewhere.example/p.png" onerror="window.__dirtyErr = 1"><iframe src="https://elsewhere.example/frame"></iframe><object data="https://elsewhere.example/o"></object><embed src="https://elsewhere.example/e"><img srcset="https://elsewhere.example/a.png 1x"><style>.dirty{background:url(https://elsewhere.example/bg.png)} .dirty em{color:blue}</style><p onclick="window.__dirtyP = 1">text <em>here</em></p><a href="/projects">in site</a><form action="https://elsewhere.example/f"></form><svg><a xlink:href="javascript:window.__dirtySvg = 1"><circle r="3"></circle></a></svg></div>';
 const offersHtml = (ids) => '<div class="offers">' + ids.map((x, i) => '<a href="/items/' + x + '">open</a> <button id="offer-' + i + '" class="btn offer" type="button" data-id="' + x + '">Load</button>').join(' ') + ' ' + '<button id="offer-x" class="btn offer" type="button" data-id="n0t-m1ne-00">Load</button> <button id="offer-y" class="btn offer" type="button" data-id="q7Lm2Xy9">Load</button>' + '</div>'; // 写在外壳脚本里的那一份（st.itemIdsStatic）；另带两个固定编号的按钮
-function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, dealsLink, later, clockMs, offers, teardown, late, stages, wide, wake, poll) {
+function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, dealsLink, later, clockMs, offers, teardown, late, stages, wide, wake, poll, flick, flickStay) {
   const wideHtml = wide ? '<button id="wide" class="btn" type="button">Wide</button><div id="grid" class="grid">' + '<span class="cell">0</span>'.repeat(600) + '</div><div id="pad" class="pad">' + ('<i>' + 'q'.repeat(120) + '</i>').repeat(600) + '</div>' : ''; // 600 个小格和一大块不动的字（st.wide）
   const wakeTag = wake ? '<p id="wake" class="note" data-vis="0" data-focus="0"></p>' : ''; // 页面自己记的那一行：被藏起来、又被看见几回（st.wake）
   return `(function () {
@@ -99,6 +100,10 @@ function appJs(dirty, go, icon, form, fewer, chain, navMore, landingPlain, deals
   if (${poll ? 'true' : 'false'} && !window.__sitePollBound) { // 不少页面是这样的：隔一会儿问一回数据（这里问 /api/meta，这一页本来就问的；st.poll：隔多少毫秒问一回）。边缘不转的那一回它在正文末尾添一行
     window.__sitePollBound = true;
     setInterval(function () { api('/api/meta').then(function () { root.setAttribute('data-polls', String(Number(root.getAttribute('data-polls') || 0) + 1)); }, function () { var p = document.createElement('p'); p.className = 'refused'; content.appendChild(p); }); }, ${poll});
+  }
+  if (${flick ? 'true' : 'false'} && !window.__siteFlickBound) { // 不少页面是这样的：重新被看见就当是隔了很久，先在正文末尾添一行“正在取”，过一会儿再拿掉（这里只添那一行，st.flick 毫秒以后拿掉；st.flickStay 不拿掉）。
+    window.__siteFlickBound = true; // 留着的页一解冻、重新被看见，样子就变一下再变回去：点之前对骨架的第一拍拍在半截上
+    document.addEventListener('visibilitychange', function () { if (document.visibilityState !== 'visible') return; var p = document.createElement('p'); p.className = 'loading'; content.appendChild(p); if (${flickStay ? 'false' : 'true'}) setTimeout(function () { p.remove(); }, ${flick}); });
   }
   if (page === '/status') return fetch('/api/anything', { headers: { authorization: 'Bearer ' + tok } }).then(function (r) { extra = '<p class="code">status ' + r.status + '</p>'; render(); }, function () { extra = '<p class="code">no answer</p>'; render(); }); // 这一页只发一个数据请求，把它在页面那边看到的状态码写出来（宿主一直不答是 504、出错是 502、不转是 403）
   if (page === '/poster') return api('/api/notifications/count').then(function () { return fetch('/api/thing', { method: 'POST', headers: { authorization: 'Bearer ' + tok, 'content-type': 'application/json' }, body: '{}' }).then(function (r) { extra = '<p class="code">post ' + r.status + '</p>'; render(); }, function () { extra = '<p class="code">post failed</p>'; render(); }); }); // 这一页一打开先问一个平常的读接口、再往源站写一下（POST /api/thing）：侦察模式记不记写接口，见“侦察只记读接口”的用例
@@ -182,7 +187,7 @@ async function startOrigin(redirect, go) {
         st.logins.push(name);
         return json(res, 200, { token, username: name, display_name: user.display, role: user.role });
       }
-      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form, st.fewer, st.chain, st.navMore, st.landingPlain, st.dealsLink, st.later, st.clockMs, st.itemIdsStatic ? offersHtml(st.itemIdsStatic) : '', st.teardown || 0, !!st.late, !!st.stages, !!st.wide, !!st.wake, st.poll || 0)); return; }
+      if (u.pathname === '/assets/app-' + st.shellJs + '.js') { hit('js'); res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' }); res.end(appJs(st.dirty, st.go, st.icon, st.form, st.fewer, st.chain, st.navMore, st.landingPlain, st.dealsLink, st.later, st.clockMs, st.itemIdsStatic ? offersHtml(st.itemIdsStatic) : '', st.teardown || 0, !!st.late, !!st.stages, !!st.wide, !!st.wake, st.poll || 0, st.flick || 0, !!st.flickStay)); return; }
       if (u.pathname === '/assets/app-' + st.shellCss + '.css') { hit('css'); res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-store' }); res.end('body{font-family:sans-serif;margin:16px}.nav{display:flex;gap:16px;border-bottom:1px solid #ccc}' + (st.cssPad ? Array.from({ length: st.cssPad }, (_, i) => '.pad' + i + '{margin:0}').join('') : '')); return; } // cssPad：样式后面垫这么多条没用的规矩（样式是读规矩拼回来的，垫注释不算）——让每一页的回答大到值得压缩（合成站点的页平时不到 2 KB，碰不到压缩那一步）
       if (u.pathname === '/img/q.png') { hit('png'); res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' }); res.end(PNG); return; }
       if (u.pathname === '/img/page.png') { hit('page-as-png'); res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); res.end('<p>a page behind a picture' + String.fromCharCode(8217) + 's name</p>'); return; } // 名字像图片，给的却是页面
@@ -339,6 +344,7 @@ async function startStack(opts) {
   if (o.keepWait) env.RBI_KEEP_WAIT = '1'; else delete env.RBI_KEEP_WAIT; // o.keepWait 接着用留着的页时，那一页还在冻的路上就等它冻好（RBI_KEEP_WAIT，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
   if (o.keptJobFirst) env.RBI_KEPT_JOB_FIRST = '1'; else delete env.RBI_KEPT_JOB_FIRST; // o.keptJobFirst 接着用留着的页时，先把这一页记到新任务名下、再解冻（RBI_KEPT_JOB_FIRST，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
   if (o.precheckNow) env.RBI_PRECHECK_NOW = '1'; else delete env.RBI_PRECHECK_NOW; // o.precheckNow 对骨架那一步拍现在这一张、不等页面静止（RBI_PRECHECK_NOW，缺省关）
+  if (o.precheckSkel) env.RBI_PRECHECK_SKEL = '1'; else delete env.RBI_PRECHECK_SKEL; // o.precheckSkel 对骨架那一步只要骨架、不等静止（RBI_PRECHECK_SKEL，缺省关；只给边缘）
   if (o.canvasBitmap) env.RBI_CANVAS_BITMAP = '1'; else delete env.RBI_CANVAS_BITMAP; // o.canvasBitmap 收下来的文档带着画布上画好的画（RBI_CANVAS_BITMAP，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
   if (o.styleUrls) env.RBI_STYLE_URLS = '1'; else delete env.RBI_STYLE_URLS; // o.styleUrls 正文里的样式块里的地址改写（RBI_STYLE_URLS，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
   if (o.protoUrls) env.RBI_PROTO_URLS = '1'; else delete env.RBI_PROTO_URLS; // o.protoUrls 没有协议的地址（//host/…）里源站自己的也改写（RBI_PROTO_URLS，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
