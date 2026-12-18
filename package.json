@@ -1,7 +1,7 @@
 {
   "name": "@lizhen-xxaq/dom-mirror",
   "version": "0.87.0",
-  "description": "Arche: the page engine an edge calls to capture one page without origin scripts. The edge and the collector service are in this repository.",
+  "description": "Arche (原刻): Scriptless DOM remote browser isolation engine with role-scoped shape templates and ephemeral headless capture.",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -27,6 +27,11 @@
     "remote-browser-isolation",
     "rbi",
     "arche",
+    "dom-isolation",
+    "scriptless-dom",
+    "edge-rendering",
+    "web-security",
+    "zero-trust",
     "anti-scraping",
     "chromium",
     "cdp",
