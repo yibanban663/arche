@@ -8,19 +8,22 @@
 //                                                                                          expectCalls 是这一页往常有几个数据请求，到了这个数静止窗口换成短的（引擎的 quietShortMs）；early / more：打开一页也先发一帧、先发以后最多再发几帧
 //                 dom { kind, path | id, value, more? } / key { key, text, action, more? }                      一次操作。more: true = 后面还有一步：这一步带出来的数据请求都回来了，那一步才做
 //                 collect { id, wait, early?, more?, now? }                                   等页面静止（不少于 wait 毫秒，也不少于这一次的静止窗口）再拍一张。id 0 是核对骨架的那一次：上一张之后页面没动过就不再拍，只回 collect-done；now: true（id 0）= 页面动过也不等，拍现在这一张就回
+//                                                                                          skel: true（id 0）= 只要骨架（RBI_PRECHECK_SKEL）：页面回到上一张那一副就是上一张的骨架、不拍；别的样子拍现在这一张，在这边算好骨架只把骨架带回去，正文不传；从上一回读起没再动过就不再拍。对不上宿主会隔一小会儿再要一回
 //                                                                                          early: true（id 不是 0）= 先发一帧：操作之后页面头一回变了就先拍一张、标着 early 发出去，然后再照常等静止、拍停稳的那一张
 //                                                                                          more: 先发了一帧以后最多再发几帧（见 moreFrames）：这一张之后页面又变了、又稳了一会儿，再拍一张、再发。不给就是 0，只发头一张
 //                 release { keep? }                                                           放手；keep: true 这一页留给同一个人的下一次收页
 //   这里 → 边缘   dom-snapshot { path, title, html, css, docClass, docAttrs, docStyle, bodyClass, bodyAttrs, bodyStyleAttr, docType, live, timing, kept?, early?, more? }
-//                 sync-ready { kept? }   collect-done { id, ok, settled, path }   error { code }
+//                 sync-ready { kept? }   collect-done { id, ok, settled, path, skel?, ms? }   error { code }
 //   kept: true 只在接着用他留着的那一页、而且没有重新打开时带：这一页上之前做过什么，宿主那边记得的是对的
 //   early: true 只在“先发一帧”的那一张上带：它后面还有停稳的那一张，宿主别把它当成结果
 //   more: true 只在“接着发”的那几张上带（先发的那一帧之后、停稳的那一张之前）：它后面还有停稳的那一张，宿主也别把它当成结果
 //   live: 这一页开过几条实时连接（WebSocket；引擎拦不住，只数着，见 lib/capture.js 文件开头）：只有个数
 //   timing: 到这一张为止各段用了多少毫秒（见 lib/capture.js 的 timing）：只有整数，原样带过去
+//   skel: 只在“只要骨架”的那一回上带（settled 是 skel）：这一张正文的骨架（只有标签）；这一张的正文不传。拍不成就不带。ms：那一回用了多少毫秒
 // 页面里的数据请求不发给源站，交给 answer(job, page, call)：宿主拿真凭证去取，把答复喂回来；返回空值页面就收到 403。
 // 这一层不碰网络：消息都是对象，边缘把引擎开在自己进程里的时候直接调 message()。
 const SHOT_FIELDS = ['title', 'html', 'css', 'docClass', 'docAttrs', 'docStyle', 'bodyClass', 'bodyAttrs', 'bodyStyleAttr', 'docType', 'live', 'timing'];
+const shape = require('../edge/lib/shape.js'); // 骨架：拿一张的正文算标签的骨架。和边缘算访客手上那一份用的是同一个函数——宿主只要骨架时在这里算好带回去，正文就不传
 const EARLY_WAIT_MS = 800; // “先发一帧”：操作之后最多等这么久页面变第一回（变了还要稳一小会儿，见 lib/capture.js 的 changed）；不变就不先发
 const EARLY_OPEN_WAIT_MS = 2500; // “打开一页也先发一帧”：打开之后最多等这么久页面变第一回——打开一页比点一下慢，头一段数据要绕几圈（地图页这类一回上百个接口的，画出来要一秒多）；和等静止同时看，先静止了就不等它（见 hello）
 const MORE_WAIT_MS = 8000; // “接着发”：先发了一帧以后最多等这么久页面再变（变了还要稳一小会儿，不看数据请求在不在途）；不变、或者先静止了就不接着发
@@ -114,6 +117,25 @@ class CaptureChannel {
 
   // 任务号 0 = 宿主核对骨架的那一次（见上）。上一张拍了之后页面没再动过，就不用再等、再拍一张：直接说做完了，宿主拿上一张核对
   async collect(m) {
+    if (m.id === 0 && m.skel === true) { // 宿主只要骨架（RBI_PRECHECK_SKEL 开着时才说，见 edge/edge.js 的 collect）：页面回到他手上那一副（元素次序和上一张一样、也没有数据在途），就是上一张的骨架，不拍；
+      //   别的样子拍现在这一张、不等它静止——只把骨架带回去。为骨架拍的那一张不记成最近的一张（见 lib/capture.js 的 skeletonShot）：之后照旧等静止的那一回拿到的才是新的一张。
+      //   拍不成：不带骨架，宿主照旧等静止再对。ms：这一回用了多少毫秒
+      const t0 = Date.now();
+      const skelOf = (shot) => (shot && typeof shot.html === 'string' ? shape.skelOfHtml(shot.html) : null);
+      let skel = null;
+      try {
+        const sig = await this.sess.pageSig();
+        if (sig && sig === this.sess.shotSig && this.sess.shotQuiet()) skel = skelOf(this.sess.lastShot);
+        else if (sig && sig === this.sess.skelSig && this.sess.skelLast) skel = this.sess.skelLast; // 从上一回读起页面没再动过：还是那一副，不拍
+        else { const html = await this.sess.skeletonShot(); if (this.closed) return; const after = await this.sess.pageSig(); this.sess.skelSig = after === sig ? after : null; skel = this.sess.skelLast = skelOf({ html }); } // 拍的前后页面是同一副才记下：拍的中途变过的，下一回照旧再拍
+      } catch (e) {
+        if (this.closed) return;
+        this.log('[collect] skeleton shot failed ' + this.page + ': ' + String((e && e.message) || e).slice(0, 80));
+      }
+      if (this.closed) return;
+      this.emit(Object.assign({ type: 'collect-done', id: m.id, ok: true, settled: 'skel', path: this.sess.shotPath, ms: Date.now() - t0 }, skel ? { skel } : {}));
+      return;
+    }
     if (m.id === 0 && await this.sess.unchangedSinceShot()) {
       if (this.closed) return;
       this.emit({ type: 'collect-done', id: m.id, ok: true, settled: 'quiet', path: this.sess.shotPath });
