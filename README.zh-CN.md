@@ -1,205 +1,101 @@
 <p align="center">
-  <img src="docs/assets/logo.png" width="132" alt="原刻 Arche">
+  <img src="docs/assets/logo.png" width="144" alt="原刻">
 </p>
+<h1 align="center">原刻 Arche</h1>
+<p align="center">源站脚本只在引擎里跑。访客拿到的是没有脚本的文档。连接停在边缘。</p>
+<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
-<h1 align="center">原刻 · Arche</h1>
+原刻是虚影里的页面引擎，代号 Arche。边缘对人。它认人，留下真凭证，转发这个人的数据，不按人留浏览器。引擎只在要新收一页时跑源站脚本，收完就放开浏览器。访客拿到的是这份文档，不是源站程序。
 
-<p align="center">
-  <strong>无脚本 DOM 远程浏览器隔离引擎</strong><br>
-  源站 JavaScript 仅在短生命周期无头引擎内执行，访客从边缘获取净化并按本人数据填好的纯 DOM——不按人常驻浏览器，客户端零源站脚本。
-</p>
-
-<p align="center">
-  <a href="https://github.com/yibanban663/arche/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yibanban663/arche/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <a href="https://github.com/yibanban663/arche/tags"><img src="https://img.shields.io/github/v/tag/yibanban663/arche?style=flat-square&label=tag&color=0d746c" alt="Latest Tag"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
-  <img src="https://img.shields.io/badge/node-%3E%3D22.12-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.12">
-</p>
-
-<p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong>
-</p>
-
----
-
-## 为什么是原刻（Arche）？
-
-传统远程浏览器隔离（RBI）长期受困于体验与资源成本的两难：像素流带宽高、画面失真且无法选中原生文字；矢量/画布重放需在画面之外重建点击与输入、页面一变就要重录；按会话常驻 DOM 镜像则必须为每个在线用户长期持有浏览器实例（单实例约 30 MB 以上），并发受限于内存线性膨胀。
-
-**原刻（Arche）** 的核心思路是：**将「访客连接」与「源站脚本执行」彻底解耦**。
-
-- **边缘零浏览器常驻** — 访客连接止于轻量级 Node.js 边缘层；边缘负责身份认证、真凭证托管与数据转发，不按人数维持浏览器实例。
-- **角色级 DOM 模板（Shape）自动提取** — 针对登录后的页面，原刻通过双账号对比或单账号接口数据扰动（`perturb`）自动差分两棵 DOM 树，剥离全部业务原文并将动态节点反向绑定到源站接口的 JSON 指针，经残留扫描后生成角色共享模板。同角色后续访问直接由边缘持本人真凭证拉数填槽、净化下发，**全程零浏览器占用**。
-- **短生命周期渲染与按需短留冻页** — 首次建模板、页内输入/交互重放、带编号明细页及无法安全剥离的动态区域，交由后端无头引擎在隔离上下文中持随机替身令牌执行并拍下无脚本 DOM 后释放；支持开启带时长与数量上限的 CDP 冻页复用（`keepAliveMs`），降低连续交互延迟。
-- **严格的凭证与脚本隔离边界** — 真实上游令牌与源站 `Set-Cookie` 永不进入无头引擎或访客浏览器；每份下发文档都经过解析、过滤与重序列化净化，并叠加严格 CSP。
-
-### 方案对比
-
-| 维度 | 像素流（Pixel） | 矢量/画布重放（Vector） | 按人常驻 DOM 镜像 | **原刻 Arche（模板化 DOM）** |
-|---|---|---|---|---|
-| **下发载荷** | 视频流 / 图片瓦片 | 绘制指令 / SVG 帧 | 净化后 DOM | **净化后 DOM（原生排版与文本）** |
-| **客户端源站脚本** | 无 | 无 | 无 | **无** |
-| **按人常驻浏览器** | 是 | 是 | 是 | **否（共享引擎池 + 边缘模板填槽）** |
-| **文本与输入体验** | 模拟 | 画面旁另建 | 原生 DOM | **原生 DOM** |
-| **真凭证边界** | 远端浏览器内 | 远端浏览器内 | 远端浏览器内 | **仅止于边缘（引擎内仅替身令牌）** |
-
----
-
-## 核心架构
+## 架构
 
 ```mermaid
 flowchart TB
-  visitor["访客浏览器<br/>（净化 DOM + 固定 rbi.js）"]
-  edge["原刻边缘 Edge<br/>（会话 · 真凭证 · 角色模板 · 净化）"]
-  collector["采集服务 / 引擎<br/>（短生命周期 Chromium · 仅替身令牌）"]
-  origin["源站 Origin"]
+  访客[访客浏览器]
+  边缘[边缘]
+  引擎[引擎]
+  源站[源站]
 
-  visitor -->|"1. 唯一 HTTP 连接"| edge
-  edge -.->|"2a. 命中模板：持真凭证拉数填槽（0 浏览器）"| origin
-  edge -->|"2b. 未命中 / 交互重放：仅带替身令牌派发收页"| collector
-  collector -->|"3. XHR / Fetch 桥接回边缘"| edge
-  edge -->|"4. 补上个人真凭证放行白名单接口"| origin
-  origin -->|"5. 返回业务数据"| edge
-  edge -->|"6. 喂回本次收页"| collector
-  collector -->|"7. 返回无源站脚本 DOM 后释放页面"| edge
-  edge -->|"8. 净化后文档 + 严格 CSP"| visitor
+  访客 -->|只有这一条连接| 边缘
+  边缘 -->|要新的一页，只带替身令牌| 引擎
+  引擎 -->|数据请求回到边缘| 边缘
+  边缘 -->|这个人自己的真凭证| 源站
+  源站 -->|只返回数据| 边缘
+  边缘 -->|喂回这一次收页| 引擎
+  引擎 -->|没有源站脚本的文档，然后放开| 边缘
+  边缘 -->|文档加边缘自己的脚本| 访客
 ```
 
-### 一次访问的两条路径
+边缘里没有浏览器。引擎不对人。引擎里的令牌是随机替身，真凭证只在边缘补上。
 
-1. **公开页与登录页** — 登录页等公共文档只收一次、全员复用，不按人开浏览器。登录在边缘完成，真凭证仅留在边缘内存中。
-2. **模板快路径（零浏览器）** — 当 `角色 + 路径形态` 已有通过残留扫描的模板时，边缘直接用该访客自己的真凭证请求清单允许的只读接口，在边缘完成槽位绑定、列表展开、HTML 转义与文档净化后下发，不占用引擎并发名额。
-3. **短生命周期渲染路径** — 当模板尚未建立，或访客执行输入、页内交互、访问带编号明细页或无法剥离的动态区块时，边缘向引擎发起收页任务：引擎创建全新浏览器上下文（仅写入随机替身令牌）、重放操作、拍下无脚本快照并释放（开启 `keepAliveMs` 时可为同一会话短暂冻结复用）。
+## 一次访问
 
----
+- 登录页是一份文档，大家用。打开它不按人开浏览器。
+- 登录在边缘完成。真凭证留在边缘。
+- 登录后的页面，这个角色已经有样子，就用这个人的凭证取数据，填进样子，不占浏览器。
+- 还没有样子时，这个角色收一次，再收一遍做对照。同角色的人等抠完的样子，再用自己的数据填。他们拿不到第一个人填好的那一页。抠不干净，就按这个人收，只发给他自己。
+- 只是去另一个已有样子的页的点击，用这个人的凭证填那一页，不再收。输入、停在本页、落到带编号的地址，仍在引擎里重放，只发给这个人。
 
-## 安全模型
+样子按角色和页面形态留，不按账号留。低权限不读高权限的样子。收页时的业务原文不留在样子里。填进去的文字和属性按 HTML 转义，链接只填回站内路径。
 
-- **客户端零源站脚本**：发出前经解析-过滤-重序列化净化（`edge/lib/clean.js`），移除 `<script>`、`on*` 事件属性、`javascript:` 协议、`<iframe>`、`<object>` 及外站资源地址，并配合严格 `Content-Security-Policy` 响应头。
-- **凭证隔离**：真凭证与源站 `Set-Cookie` 不进引擎、不进访客；引擎内仅放置同形态的随机替身令牌。
-- **角色隔离与残留扫描**：模板严格按 `角色 + 路径形态` 隔离，低权限不可读高权限模板。模板发布前必须通过业务原文残留扫描，任何残留都将整页拒绝共用并退回按人收页。
-- **只读白名单清单**：学习/侦察模式仅记录只读 `GET` 接口及页面引用到的同源静态资源（`/m/*`）；写操作默认不进自动放行表，源站 `.js` 文件永不下发。
+## 现状
 
----
+方法是通用的。眼前这个源站只用来验证，页面和字段不能写进规则。换源站只改边缘上的站点配置：地址、登录、角色字段和空壳路径。
 
-## 快速开始
+已经能指回接口的列表页，打开不再为每个人开浏览器。有的页是空壳。有的样子没有槽。对不上接口、两边差得极大的块仍按人收。
 
-**运行环境**：Node.js `>= 22.12`（或 Docker）。
+只是去另一个已有样子的页的点击，可以记下从哪到哪。同角色再点，用这个人自己的凭证填目标页，不再为他开浏览器。带输入、停在本页、落到带编号的地址，仍按人收。
 
-### 1. 分离部署（采集服务 + 边缘，推荐）
+样子还没成时，大约 80 个人同时打开同一页、每人收一次，能在排队时限里拿到。那不是连接数上限，也不是现在已有样子的页的数字。样子成了之后，几十人同时打开，新收可以是 0。
 
-在内网启动采集服务（切勿将 `18136` 端口暴露到公网）：
+两个不同账号、同一个角色，同时打开过主列表和第二个列表页，各 40 个会话：新收是 0；每份文档里都是本人那一行的值，没有另一个人的；落盘的样子里两个人的值都没有。页面自己算出来、指不回接口字段的格子留空。另有两个列表页没有通过同样的核对，照旧按人收。
 
-```bash
-RBI_ORIGIN=https://your-site.example \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-RBI_EDGE_URL=http://127.0.0.1:18135 \
-node service/collector.js
+完工路线和逐项检查写在 [接着干](docs/standing.md)。顺序是：两个不同账号核对主列表，不过就停；核对过了再按同一条通用规则学习「只是去另一页」；图形黑块和图点击要么修好且不放回脚本和外站地址，要么写明哪一格指不回接口所以留空；对不上的块继续按人收；源站换版本只按角色重收一次。
+
+完成要同时满足：两个账号的槽只等于本人的字段，规则里没有源站专名；第二个列表页用同一套规则也能过；已核实的跳转第二个人点时新收是 0，数据是他自己的；输入和带编号的落地仍按人收。然后停。不要加矢量，不要加每人一个浏览器。
+
+## DOM 不是矢量
+
+DOM 是现在这条。发出去的是文档，访客的浏览器自己排版、自己画。文字还是文字，输入框还是输入框。
+
+矢量是另一条。引擎把已经画好的结果录成绘制指令或 SVG，访客只重放这张画面。文档不发出去。点哪里、怎么输入，都要在画面旁边另做。画面只在那一刻成立，下一张不同的画面要重新录，绘制也不能关。图片、画布、视频在矢量里仍是位图。
+
+两条都不把源站脚本交给访客。差别是访客手里拿着文档，还是拿着某一个时刻的画面。
+
+## 这个仓库
+
+引擎是一个库。边缘只在要新收一页时调用它。引入包不会监听端口，也不会自己启动浏览器。宿主创建引擎实例，用完关闭。这个实例是边缘后面的引擎，不是按每个访客留着的浏览器。宿主可以让刚收完的一页冻着留几秒钟，留给同一个人的下一次收页（`keepAliveMs`，见 [API.md](docs/API.md)）：有时间上限和数量上限，不挡新来的收页。
+
+```
+lib/       引擎：createEngine(options) 开一页，拿回一份没有源站脚本的文档          docs/API.md
+service/   收 DOM 的服务：替边缘开着引擎，只挂在内部网络上                            docs/PROTOCOL.md
+edge/      对人的那一层：登录、会话、真凭证、按角色留样子、发出前的净化、
+           访客固定脚本、站点配置                                                      docs/EDGE.md
+docs/      standing.md 是完工路线和检查
+           ux-two-days.md 是两天的体验计划（#94）和做出来的结果
+           universal-mode.md 是通用模式的清单（#113）和每一组做到哪儿
+           roadmap.md 是改造计划：每一项做到哪儿、还要做什么、怎么验收、怎么退
+test/      不启动浏览器的单测，和对着合成源站的真浏览器用例                          test/README.md
+tools/     检查脚本；走查每一步的读数 → 六个体验数（只出数）                          tools/ux-metrics.js
 ```
 
-使用站点配置模块启动边缘（参考 [`edge/site/example.js`](edge/site/example.js)）：
+**Node.js ≥ 22.12 · Apache-2.0**
 
-```bash
-RBI_SITE=./edge/site/example.js \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-RBI_COLLECT_URL=ws://127.0.0.1:18136/ws \
-node edge/edge.js
+```
+RBI_ORIGIN=https://your-site.example RBI_COLLECT_SECRET=<共享密钥> node service/collector.js
+RBI_SITE=/path/to/site.js RBI_COLLECT_SECRET=<共享密钥> node edge/edge.js
 ```
 
-### 2. 单进程本地模式
+没有站点配置、只给回源地址也能起：`RBI_ZEROCONF=1` 加 `RBI_ORIGIN`，其余按缺省（这时登不了）。见 [EDGE.md](docs/EDGE.md)“只给回源地址”。
 
-将引擎运行在边缘同进程内，适合本地验证或小规模部署：
+当前版本是 [CHANGELOG](CHANGELOG.md) 的头一个标题，README 里不再重复写。源码版本不代表已发布 npm。当前为实验阶段的依赖包，兼容性与安全边界见 [API.md](docs/API.md)。
 
-```bash
-RBI_ENGINE=local \
-RBI_SITE=./edge/site/example.js \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-node edge/edge.js
-```
+0.30.0 删掉了按访客留浏览器的镜像和它的画布指令流、帧通道、上传、热页、共看页、退出交接，演示和混淆字体，连同那一套测试和工具。内嵌图形上的点击修复在里面。细目见 [CHANGELOG](CHANGELOG.md)。
 
-### 3. 零配置快速试跑（仅指定回源地址）
+## 现在这个包做什么
 
-无需编写站点配置即可启动试跑（该模式下不含登录换票逻辑，详见 [`docs/EDGE.md`](docs/EDGE.md)）：
-
-```bash
-RBI_ENGINE=local \
-RBI_ZEROCONF=1 \
-RBI_ORIGIN=https://your-site.example \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-node edge/edge.js
-```
-
-### 4. Docker 运行
-
-镜像默认以非 root 用户运行并开启 Chromium 沙箱，启动时请挂载 [`docker/seccomp-chromium.json`](docker/seccomp-chromium.json)：
-
-```bash
-docker build -t arche:latest .
-docker run --rm --security-opt "seccomp=$(pwd)/docker/seccomp-chromium.json" \
-  -p 127.0.0.1:18136:18136 \
-  -e RBI_ORIGIN=https://your-site.example \
-  -e RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-  arche:latest
-```
-
-### 5. 作为 Node.js 引擎库编程接入
-
-引入包无任何副作用（不监听端口、不自动启动浏览器、不接管进程信号），详见 [`docs/API.md`](docs/API.md) 与 [`examples/host.cjs`](examples/host.cjs)。
-
-```js
-const { createEngine } = require('@lizhen-xxaq/dom-mirror');
-
-const engine = createEngine({ originUrl: 'https://your-site.example/' });
-
-const doc = await engine.capture({
-  path: '/dashboard',
-  storage: { session: randomStandInToken },
-  data: async (call) => fetchWithRealCredential(call), // 返回 { status, headers, body } 或 null (403)
-});
-
-// doc.html 为移除源站脚本后的页面正文
-await engine.close();
-```
-
----
-
-## 当前阶段与已知边界
-
-原刻目前处于实验与持续迭代阶段，最新版本号与变更细目请见 [`CHANGELOG.md`](CHANGELOG.md) 顶部标题。
-
-- **站点接入**：需要登录的站点需提供轻量站点配置模块（`RBI_SITE`），声明登录请求、角色提取与替身存储键名；零配置模式（`RBI_ZEROCONF=1`）仅适用于未登录浏览。
-- **自动回退**：依赖复杂前端计算且无法映射回接口字段的区块、页内输入与状态变更操作，以及未成模板的页面会自动回退到按人短生命周期渲染，优先保证数据准确与零串号。
-- **WebSocket 实时连接**：浏览器的 WebSocket 握手无法被请求拦截捕获。引擎会记录并统计实时连接数（`live`），采集服务需通过网络策略与外部/非目标地址隔离。
-- **扩展路线**：边缘多副本状态共享与客户端填槽（路 B）等能力规划见 [`docs/roadmap.md`](docs/roadmap.md)。
-
----
-
-## 仓库结构
-
-| 目录 | 说明 | 文档 |
-|---|---|---|
-| `lib/` | 核心引擎库（`createEngine`、`capture`、CDP 冻页复用、空白页预热池） | [API.md](docs/API.md) |
-| `service/` | 内网 WebSocket 采集服务，托管引擎并发池 | [PROTOCOL.md](docs/PROTOCOL.md) |
-| `edge/` | 面向访客的边缘层：认证、会话、角色模板、DOM 净化、固定脚本 `rbi.js` | [EDGE.md](docs/EDGE.md) |
-| `docs/` | 架构说明、角色模板设计、演进路线与验证清单 | [role-shape.md](docs/role-shape.md) · [roadmap.md](docs/roadmap.md) |
-| `docker/` | 非 root 容器下 Chromium 沙箱所需的 seccomp 配置 | [Dockerfile](Dockerfile) |
-| `examples/` | 最小引擎库调用示例 | [host.cjs](examples/host.cjs) |
-| `test/` | 无浏览器单元测试与基于合成源站的真 Chromium 端到端测试 | [test/README.md](test/README.md) |
-| `tools/` | 语法与结构检查脚本、沙箱验证器、体验指标计算工具 | `tools/check.js` |
-
----
-
-## 开发与测试
-
-```bash
-npm ci
-npm run check       # 语法、协议对齐、站点隔离与 README 校验
-npm run test:unit   # 单元测试（无需浏览器）
-npm run test:e2e    # 真 Chromium 端到端测试
-```
-
----
+边缘在要新收一页时调用本包：在浏览器里跑源站脚本，拍下没有源站脚本的文档，然后关掉这一页。人只连边缘。本包缺省不按访客留会话（宿主可以让刚收完的一页冻着留几秒钟，有上限，见 API.md），不把页面收成图片条带，也不在访客里用影子树重放画布。
 
 ## 许可证
 
-代码采用 [Apache-2.0 许可证](LICENSE)。Logo 与视觉素材说明见 [`docs/assets/README.md`](docs/assets/README.md)。
+代码采用 [Apache-2.0](LICENSE)。Logo 来源见[视觉资源说明](docs/assets/README.md)。

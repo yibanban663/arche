@@ -52,7 +52,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch, keepWait: o.keepWait, keptJobFirst: o.keptJobFirst, canvasBitmap: o.canvasBitmap, styleUrls: o.styleUrls, protoUrls: o.protoUrls, skelFast: o.skelFast }); // 服务自己建引擎时要给（另起进程走的就是这一条）：页面脚本才装上那一道
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, keepHotMs: o.keepHotMs, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, quietLocalMs: o.quietLocalMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch, keepWait: o.keepWait, keptJobFirst: o.keptJobFirst, canvasBitmap: o.canvasBitmap, styleUrls: o.styleUrls, protoUrls: o.protoUrls, skelFast: o.skelFast }); // 服务自己建引擎时要给（另起进程走的就是这一条）：页面脚本才装上那一道
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -89,7 +89,7 @@ function createCollectorService(options) {
   }
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
-  function attach(ws) {
+  function attachSingle(ws) {
     const ch = new CaptureChannel(engine, askEdge, (line) => logger.log(line), options);
     live.add(ch);
     ch.onmessage = (m) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(m)); };
@@ -99,17 +99,45 @@ function createCollectorService(options) {
     ws.on('close', drop);
     ws.on('error', drop);
   }
+  function attachMux(ws) {
+    const channels = new Map();
+    const send = (cid, msg) => { if (ws.readyState === ws.OPEN) { try { ws.send(JSON.stringify({ ch: cid, m: msg })); } catch (e) {} } };
+    ws.on('message', (data) => {
+      let env = null; try { env = JSON.parse(String(data)); } catch (e) { return; }
+      if (!env || typeof env !== 'object' || !env.m || typeof env.m !== 'object') return;
+      const cid = env.ch;
+      if (typeof cid !== 'number' && typeof cid !== 'string') return;
+      let ch = channels.get(cid);
+      if (!ch) {
+        if (env.m.type !== 'hello') return;
+        ch = new CaptureChannel(engine, askEdge, (line) => logger.log(line), options);
+        channels.set(cid, ch);
+        live.add(ch);
+        ch.onmessage = (out) => send(cid, out);
+        ch.onclose = () => { channels.delete(cid); live.delete(ch); send(cid, { type: 'closed' }); };
+      }
+      ch.message(env.m);
+    });
+    const dropAll = () => {
+      for (const ch of [...channels.values()]) { ch.close().catch(() => {}); }
+      channels.clear();
+    };
+    ws.on('close', dropAll);
+    ws.on('error', dropAll);
+  }
   function handleUpgrade(req, socket, head) {
     let allowed = false;
     try { allowed = req.url === '/ws' && req.headers.authorization === 'Bearer ' + secret; } catch (e) {}
     if (!allowed) { stats.refused++; socket.destroy(); return; }
-    wss.handleUpgrade(req, socket, head, attach);
+    const mux = req.headers['x-rbi-mux'] === '1';
+    wss.handleUpgrade(req, socket, head, (ws) => (mux ? attachMux(ws) : attachSingle(ws)));
   }
   let closing = null;
   function close() {
     if (closing) return closing;
     closing = (async () => {
       for (const ch of [...live]) { try { await ch.close(); } catch (e) {} }
+      for (const ws of wss.clients) { try { ws.terminate(); } catch (e) {} }
       await engine.close();
       wss.close();
     })();
@@ -149,6 +177,7 @@ function settingsFromEnv(env) {
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: [...new Set([String(e.RBI_REQUEST_ORIGINS || ''), String(e.RBI_API_ORIGINS || '')].join(',').split(',').map((s) => s.trim()).filter(Boolean))],
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
+    keepHotMs: whole('RBI_KEEP_HOT_MS', 0), quietLocalMs: whole('RBI_QUIET_LOCAL_MS', 0),
     warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait, keptJobFirst, canvasBitmap, styleUrls, protoUrls, skelFast, blockWebSocket,
   };
 }

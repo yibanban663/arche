@@ -72,6 +72,18 @@ function diffInner(baseText, nextText, maxOps) {
   let bytes = 0, over = false;
   const budget = Math.max(4096, Math.round(next.length * 0.3)); // 变了的加起来超过新的一份的三成：不值得，整份
   const words = wordsOf();
+  const fullCache = new WeakMap();
+  const hStr = (h, s) => { for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 387420489); return h; };
+  const treeHash = (n) => {
+    if (!n.tag) return hStr(17, String(n.v));
+    let h = fullCache.get(n);
+    if (h !== undefined) return h;
+    h = hStr(31, n.tag);
+    if (n.a) for (const p of n.a) { h = hStr(Math.imul(h ^ 1, 387420489), String(p[0])); h = hStr(Math.imul(h ^ 2, 387420489), String(p[1])); }
+    if (n.c) for (const c of n.c) h = Math.imul(h ^ treeHash(c), 387420489);
+    fullCache.set(n, h);
+    return h;
+  };
   const tooMuch = (size) => { bytes += size; if (ops.length > maxOps || bytes > budget) over = true; return over; };
   const region = (path, f, n, oldNodes, newNodes) => {
     const a = html.serialize(oldNodes), b = html.serialize(newNodes);
@@ -79,7 +91,8 @@ function diffInner(baseText, nextText, maxOps) {
     if (tooMuch(b.length + 24)) return;
     ops.push({ p: path, f, n, h: b });
   };
-  const walk = (a, b, path) => { // 对上了的两个元素：属性比一眼，再往下比子节点
+  const walk = (a, b, path) => { // 对上了的两个元素：先 O(1) 比整棵子树哈希，完全一致直接跳过
+    if (treeHash(a) === treeHash(b) && (a.c || []).length === (b.c || []).length && sameAttrs(a.a, b.a)) return;
     if (!sameAttrs(a.a, b.a)) {
       const list = b.a.map((p) => [p[0], String(p[1])]);
       if (tooMuch(list.reduce((s, p) => s + p[0].length + p[1].length + 8, 0))) return;

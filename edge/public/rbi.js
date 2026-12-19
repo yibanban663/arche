@@ -147,18 +147,25 @@
   }
   // 手上在忙：顶上一条细的进度条，鼠标指着哪儿都是“忙”。看得出这一下交出去了、还在等（以前只有那一条细线，接着点的都被丢掉）
 
-  var optRule = null;
+  var optRule = null, barTimer = null, earlyClicks = 0, earlyDown = null;
+  function isNavOrTab(el) {
+    if (!el || !el.getAttribute) return false;
+    var role = String(el.getAttribute('role') || '').toLowerCase();
+    if (role === 'tab' || role === 'menuitem' || role === 'treeitem' || role === 'option') return true;
+    return !!(el.closest && el.closest('nav, aside, [role="tablist"], [role="navigation"], [role="menu"]'));
+  }
   function markPending(el) {
     if (!OPTIMISTIC || !el || el.nodeType !== 1) return;
     if (!optRule) {
       optRule = document.createElement('style');
       optRule.setAttribute('data-rbi-opt-style', '1');
-      optRule.textContent = '[data-rbi-pending="1"]{opacity:.62!important;transform:scale(.985);transition:opacity .08s,transform .08s;outline:2px solid rgba(74,144,217,.45);outline-offset:1px}';
+      optRule.textContent = '[data-rbi-pending="1"]{opacity:.76!important;transform:scale(.99);transition:opacity .06s,transform .06s}[data-rbi-opt-active="1"]{background-color:rgba(74,144,217,.14)!important;box-shadow:inset 2px 0 0 #4a90d9!important}';
       (document.head || document.documentElement).appendChild(optRule);
     }
     try {
       el.setAttribute('data-rbi-pending', '1');
       el.setAttribute('aria-busy', 'true');
+      if (isNavOrTab(el)) el.setAttribute('data-rbi-opt-active', '1');
       optEls.push(el);
       optimisticMarks++;
       show(true);
@@ -170,29 +177,36 @@
       try {
         optEls[i].removeAttribute('data-rbi-pending');
         optEls[i].removeAttribute('aria-busy');
+        optEls[i].removeAttribute('data-rbi-opt-active');
       } catch (e) {}
     }
     optEls.length = 0;
   }
   function show(on) {
     if (on) {
-      if (!bar) {
-        bar = document.createElement('div');
-        bar.setAttribute('data-rbi-bar', '1');
-        bar.style.cssText = 'position:fixed;top:0;left:0;height:2px;width:35%;background:#4a90d9;z-index:2147483647;pointer-events:none;transition:width .4s;box-shadow:0 0 4px #4a90d9';
-        (document.body || document.documentElement).appendChild(bar);
-      }
-      bar.style.display = 'block';
-      var b = bar; // 回调里用手里这一个，不用那个会被换 DOM 置空的全局：页面回来得比下一帧还快时，那一帧晚到了也不出错
-      requestAnimationFrame(function () { if (b === bar) b.style.width = '85%'; });
-      if (!busyRule) {
-        busyRule = document.createElement('style');
-        busyRule.setAttribute('data-rbi-busy', '1');
-        busyRule.textContent = 'html[data-rbi-busy],html[data-rbi-busy] *{cursor:progress!important}';
-        (document.head || document.documentElement).appendChild(busyRule);
-      }
-      document.documentElement.setAttribute('data-rbi-busy', '1');
+      if (barTimer) return;
+      barTimer = setTimeout(function () {
+        barTimer = null;
+        if (!busy && !optEls.length) return;
+        if (!bar) {
+          bar = document.createElement('div');
+          bar.setAttribute('data-rbi-bar', '1');
+          bar.style.cssText = 'position:fixed;top:0;left:0;height:2px;width:35%;background:#4a90d9;z-index:2147483647;pointer-events:none;transition:width .35s;box-shadow:0 0 4px #4a90d9';
+          (document.body || document.documentElement).appendChild(bar);
+        }
+        bar.style.display = 'block';
+        var b = bar;
+        requestAnimationFrame(function () { if (b === bar) b.style.width = '85%'; });
+        if (!busyRule) {
+          busyRule = document.createElement('style');
+          busyRule.setAttribute('data-rbi-busy', '1');
+          busyRule.textContent = 'html[data-rbi-busy],html[data-rbi-busy] *{cursor:progress!important}';
+          (document.head || document.documentElement).appendChild(busyRule);
+        }
+        document.documentElement.setAttribute('data-rbi-busy', '1');
+      }, 120);
     } else {
+      if (barTimer) { clearTimeout(barTimer); barTimer = null; }
       if (bar) { bar.style.display = 'none'; bar.style.width = '35%'; }
       document.documentElement.removeAttribute('data-rbi-busy');
       clearPending();
@@ -228,7 +242,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, optimistic: OPTIMISTIC, optimisticMarks: optimisticMarks, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, optimistic: OPTIMISTIC, optimisticMarks: optimisticMarks, earlyClicks: earlyClicks, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -963,13 +977,54 @@
     }
     return surface.style ? surface : null;
   }
+  var WRITE_RE = /删除|移除|清空|停止|终止|重启|重开|提交|发送|保存|创建|新建|确认|退出|注销|登出|覆盖|重置|导入|导出|delete|remove|destroy|drop|stop|restart|submit|send|save|create|confirm|logout|sign\s*out|reset|overwrite/i;
+  function isSafeEarlyControl(el) {
+    if (!el || !(el instanceof HTMLElement) || el === document.body) return false;
+    if (el.draggable === true || el.getAttribute('draggable') === 'true' || el.hasAttribute('data-rbi-write')) return false;
+    var tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'OPTION') return false;
+    if (tag === 'BUTTON' && ((!el.getAttribute('type') || el.type === 'submit') && el.form)) return false;
+    if (!isNavOrTab(el)) return false;
+    var label = String((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.textContent || '')).trim().slice(0, 80);
+    if (WRITE_RE.test(label)) return false;
+    return true;
+  }
   document.addEventListener('pointerdown', function (e) {
-    if (HELD || LOGIN || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (HELD || LOGIN || e.button !== 0 || e.isPrimary === false || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     var t = e.target;
     if (!t || !t.tagName) return;
     var tag = t.tagName.toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION' || t.isContentEditable) return;
     var surface = findDragSurface(t);
+    // Universal safe pointerdown early-fire: only on non-drag read-only nav links and nav/tab items
+    if (OPTIMISTIC && !surface && !busy && !leaving) {
+      var aLink = t.closest ? t.closest('a') : null;
+      if (aLink) {
+        var href = aLink.getAttribute('href') || '';
+        var u = null;
+        try { u = new URL(href, location.href); } catch (x) { u = null; }
+        var here = !!u && u.origin === location.origin && u.pathname === location.pathname && u.search === location.search && !u.hash;
+        var real = !!u && u.origin === location.origin && !/^(?:#|javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href) && !here;
+        var isDl = !!u && (aLink.hasAttribute('download') || /\.(?:xlsx|xls|csv|pdf|zip|docx|doc|pptx|tar|gz|tgz|7z)$/i.test(u.pathname) || /\/(?:export|download)(?:\/|$)/i.test(u.pathname));
+        if (real && !isDl) {
+          earlyDown = { el: aLink, at: Date.now() };
+          earlyClicks++;
+          markPending(aLink);
+          go(u.pathname + u.search + u.hash, 'push');
+          return;
+        }
+      } else {
+        var earlyEl = idOf(t);
+        while (earlyEl && !(earlyEl instanceof HTMLElement) && earlyEl !== document.body) earlyEl = earlyEl.parentElement;
+        if (isSafeEarlyControl(earlyEl)) {
+          earlyDown = { el: earlyEl, at: Date.now() };
+          earlyClicks++;
+          markPending(earlyEl);
+          act(clickOf(earlyEl));
+          return;
+        }
+      }
+    }
     var anchor = idOf(t) || (surface ? idOf(surface) : null);
     if (!surface && !anchor) return;
     dragState = {
@@ -1085,6 +1140,10 @@
 
   document.addEventListener('click', function (e) {
     if (Date.now() < suppressClickUntil) { e.preventDefault(); e.stopPropagation(); return; }
+    if (earlyDown && Date.now() - earlyDown.at < 800 && e.target && (e.target === earlyDown.el || (earlyDown.el.contains && earlyDown.el.contains(e.target)))) {
+      earlyDown = null; e.preventDefault(); e.stopPropagation(); return;
+    }
+    earlyDown = null;
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     var t = e.target;
     var a = t && t.closest ? t.closest('a') : null;

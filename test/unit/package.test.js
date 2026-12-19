@@ -74,7 +74,7 @@ test('invalid package options fail before creating resources', async () => {
   const engine = createEngine({ originUrl: 'http://localhost/', logger: quiet });
   assert.strictEqual(engine.close(), engine.close());
   await engine.close();
-  assert.deepEqual(engine.stats(), { opened: 0, done: 0, failed: 0, refused: 0, active: 0, peak: 0, ms: 0, launches: 0, reused: 0, keptClosed: 0, warmTaken: 0, warmStale: 0, warmPrepared: 0, keptWait: 0, wsBlocked: 0, browser: false, kept: 0, warm: 0 });
+  assert.deepEqual(engine.stats(), { opened: 0, done: 0, failed: 0, refused: 0, active: 0, peak: 0, ms: 0, launches: 0, reused: 0, hotReused: 0, keptClosed: 0, warmTaken: 0, warmStale: 0, warmPrepared: 0, keptWait: 0, wsBlocked: 0, browser: false, kept: 0, warm: 0 });
 });
 
 test('a job that is not well formed is refused before any browser starts', async (t) => {
