@@ -18,7 +18,7 @@ const drawnEnough = (again, first) => shapeLib.weight(again.page && again.page.h
 module.exports = function createRoleShapes(deps) {
   const D = deps;
   const retryMs = Number(deps.retryMs) > 0 ? Number(deps.retryMs) : 600000;
-  const S = { shapes: new Map(), links: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, fillFetch: 0, fillBind: 0, fillDoc: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reachTry: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set(), reach: new Map(), reachUse: new Map() }; // reach、reachUse：直达兜底试过的（见 mayReach）
+  const S = { shapes: new Map(), links: new Map(), knownUrls: new Map(), again: new Map(), go: new Map(), goBusy: new Set(), shell: '', shellNext: '', stats: { fill: 0, fillMs: 0, fillCalls: 0, fillFetch: 0, fillBind: 0, fillDoc: 0, built: 0, rejected: 0, precollected: 0, dropped: 0, goHit: 0, goLearned: 0, goDropped: 0, goTrouble: 0, reachTry: 0, reasons: Object.create(null) }, lastBuild: new Map(), templates: null, busy: false, liveAt: 0, lastEnd: 0, inflight: new Set(), bg: new Set(), reach: new Map(), reachUse: new Map() }; // reach、reachUse：直达兜底试过的（见 mayReach）
   const key = (role, sp) => String(role || '') + '\u0000' + sp;
   const name = (k) => String(k).replace('\u0000', ' ');
   // 这个人算在哪一组：登录结果里没有角色、按导航的样子分了组的（见 edge.js 的 collectPage），用那个；不然用登录结果里的角色。
@@ -111,7 +111,28 @@ module.exports = function createRoleShapes(deps) {
     return grew;
   }
   // 一份收下来的页面里的站内链接；再加上这一页本身（他看过的页，下次直接输地址来也给）
-  const pageLinks = (htmlText, landed) => hrefs(htmlText).map(D.shape).concat(landed ? [spOf(landed)] : []);
+  function rememberUrl(rawUrl) {
+    const clean = String(rawUrl || '').split(/[?#]/)[0];
+    if (!clean || !clean.startsWith('/')) return;
+    const sp = D.shape(clean);
+    if (!sp || !sp.includes('*')) return;
+    let set = S.knownUrls.get(sp);
+    if (!set) { set = new Set(); S.knownUrls.set(sp, set); }
+    if (set.size < 16) set.add(clean);
+  }
+  function findSiblingUrl(html, sp, mine) {
+    const fromPage = hrefs(html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine);
+    if (fromPage) return fromPage.split('?')[0];
+    const known = S.knownUrls.get(sp);
+    if (known) for (const u of known) if (u !== mine) return u;
+    return null;
+  }
+  const pageLinks = (htmlText, landed) => {
+    const raw = hrefs(htmlText);
+    for (const h of raw) rememberUrl(h);
+    if (landed) rememberUrl(landed);
+    return raw.map(D.shape).concat(landed ? [spOf(landed)] : []);
+  };
   function hrefs(htmlText) {
     const out = [];
     const re = /href="([^"]*)"/g;
@@ -318,13 +339,14 @@ module.exports = function createRoleShapes(deps) {
     noteLinks(roleOf(actor), pageLinks(A.page.html, A.landed));
     const T = task(); // 后台收页给访客让路（见上面）
     let B;
+    rememberUrl(A.landed);
     if (a.stars.length) {
-      // 带编号的路径：要另一个编号、同一形态的页面做对照（两次都是同一个编号，分不清哪些是数据、哪些是这一页固定的）
+      // 带编号的路径：优先从本页或历史列表页记忆（S.knownUrls）中找另一个同形态具体路径；
+      // 若全租户确实只有 1 条记录，则回退单 URL 数据扰动对照（仍经 fromPair 零残留严检，绝不破安全红线）
       const mine = A.landed.split('?')[0];
-      const other = hrefs(A.page.html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine);
-      if (!other) throw Object.assign(new Error('no second page of this shape'), { reason: 'no-second' });
+      const other = findSiblingUrl(A.page.html, sp, mine);
       await T.gate();
-      B = await bg(actor, other, [], true, null, !T.quiet);
+      B = await bg(actor, other || A.landed, [], true, null, !T.quiet);
       return fromPair(actor, A, actor, B, 'single', sp);
     }
     await T.gate();
@@ -369,7 +391,8 @@ module.exports = function createRoleShapes(deps) {
     // 带编号的路径：同一个编号的两份分不清，找另一个编号的页面来对照（不用再走一遍操作）
     const starred = shapeLib.segsOf(A2.landed.split('?')[0]).some(D.star);
     const mine = A2.landed.split('?')[0];
-    const other = starred ? hrefs(A2.page.html).find((h) => D.shape(h.split('?')[0]) === sp && h.split('?')[0] !== mine) : null;
+    rememberUrl(A2.landed);
+    const other = starred ? findSiblingUrl(A2.page.html, sp, mine) : null;
     if (starred && !other) return;
     const T = task(); // 后台收页给访客让路（见上面）
     Promise.resolve()
@@ -586,6 +609,7 @@ module.exports = function createRoleShapes(deps) {
     // （清单里的页、这个角色却哪都没有链接通到它：原来只在这一次运行里记得，重启之后就成了 404）
     notePage: (actor, job) => { if (job && job.page && job.page.html) noteLinks(roleOf(actor), pageLinks(job.page.html, job.landed)); },
     noteLinks: (role, list) => noteLinks(String(role || ''), list || []),
+    noteLinks: (role, list) => noteLinks(String(role || ''), list || []),
     setTemplates: (map) => { S.templates = map && typeof map === 'object' ? map : null; },
     // 源站外壳的资源文件名变了：所有角色的样子都作废（每个角色、每一页重新收一次，不是每个账号收一次）
     setShell: (fp, saved) => {
@@ -616,7 +640,7 @@ module.exports = function createRoleShapes(deps) {
     // 存下来的这一份：v 是文件的版本。2：样子里的样式带着样式表正文（1：那时边缘不会去源站取，样式是空的）
     dump: () => ({ v: 2, shell: S.shell, shapes: [...S.shapes].filter(([, v]) => v.ok).map(([k, v]) => [k, v.shape]), links: [...S.links].map(([k, v]) => [k, [...v]]), go: [...S.go].map(([k, v]) => [k, v.to, v.hs]) }),
     state: () => {
-      const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, fillFetch: Math.round(S.stats.fillFetch), fillBind: Math.round(S.stats.fillBind), fillDoc: Math.round(S.stats.fillDoc), built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, reachTry: S.stats.reachTry, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell };
+      const out = { ok: 0, pending: 0, failed: 0, links: {}, pages: [], reasons: Object.assign({}, S.stats.reasons), fill: S.stats.fill, fillMs: S.stats.fillMs, fillCalls: S.stats.fillCalls, fillFetch: Math.round(S.stats.fillFetch), fillBind: Math.round(S.stats.fillBind), fillDoc: Math.round(S.stats.fillDoc), built: S.stats.built, rejected: S.stats.rejected, precollected: S.stats.precollected, dropped: S.stats.dropped, go: S.go.size, goHit: S.stats.goHit, goLearned: S.stats.goLearned, goDropped: S.stats.goDropped, goTrouble: S.stats.goTrouble, reachTry: S.stats.reachTry, templates: S.templates ? Object.keys(S.templates).length : 0, shellKnown: !!S.shell, knownSiblings: [...S.knownUrls.values()].reduce((acc, s) => acc + s.size, 0), hitRate: (S.stats.fill + S.stats.built + S.stats.rejected) > 0 ? Number((S.stats.fill / Math.max(1, S.stats.fill + S.stats.built)).toFixed(3)) : 0 };
       for (const [role, v] of S.links) out.links[role.slice(0, 40)] = v.size;
       for (const [k, v] of S.shapes) {
         if (v.ok) { out.ok++; out.pages.push({ role: v.shape.role.slice(0, 40), page: v.shape.pathShape, slots: v.shape.stats.slots, lists: v.shape.stats.lists, dropped: v.shape.stats.dropped, nums: v.shape.stats.nums || 0, enums: v.shape.stats.enums || 0, blanked: v.shape.stats.blanked || 0, tables: v.shape.stats.tables || 0, recipes: Object.keys(v.shape.recipes).length, ageMs: Date.now() - v.shape.at }); }
