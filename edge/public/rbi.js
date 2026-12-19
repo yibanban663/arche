@@ -155,7 +155,6 @@
   var silentReq = false, swrPendingKey = null, swrActiveKey = null;
   var swrMap = Object.create(null), swrOrder = [], SWR_MAX = 12, SWR_TTL = 30000;
   var vpStates = Object.create(null);
-  var LAYOUT_RESET_RE = /重新布局|查看全图|适应画布|重置视图|复位|fit\s*view|reset\s*view|auto\s*layout|center\s*view/i;
   function swrClear() { swrMap = Object.create(null); swrOrder.length = 0; swrPendingKey = null; }
   function swrPut(key, snap) {
     if (!SWR_CACHE || !key || !snap || typeof snap.html !== 'string') return;
@@ -213,6 +212,38 @@
       el.style.transform = 'translate(' + st.x.toFixed(1) + 'px, ' + st.y.toFixed(1) + 'px) scale(' + st.s.toFixed(4) + ')';
     }
   }
+  function normTfStr(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+  function rawTransformOf(el, isSvgG) {
+    if (!el) return '';
+    if (isSvgG) return normTfStr(el.getAttribute('transform') || '');
+    return normTfStr((el.style && el.style.transform) || '');
+  }
+  function hasActive2DTransform(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tg = String(el.tagName || '').toUpperCase();
+    if (tg === 'CANVAS' || tg === 'IMG' || tg === 'INPUT' || tg === 'TEXTAREA' || tg === 'SELECT' || tg === 'BUTTON' || tg === 'A') return false;
+    if (tg === 'G' && el.namespaceURI === 'http://www.w3.org/2000/svg') return !!el.getAttribute('transform');
+    var inline = el.style && el.style.transform;
+    if (inline && inline !== 'none' && /(?:translate|scale|matrix)/i.test(inline)) return true;
+    try {
+      var ct = window.getComputedStyle(el).transform;
+      if (ct && ct !== 'none' && /^matrix\(/i.test(ct)) return true;
+    } catch (e) {}
+    return false;
+  }
+  function findStructuralViewportIn(container) {
+    if (!container || !container.getBoundingClientRect || !container.querySelectorAll) return null;
+    var b = container.getBoundingClientRect();
+    if (b.width < 180 || b.height < 100) return null;
+    var nodes = container.querySelectorAll(':scope > *, :scope > * > *');
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (hasActive2DTransform(n) && (n.children.length > 0 || (n.tagName && n.tagName.toUpperCase() === 'G'))) return n;
+    }
+    var sg = container.querySelector('svg > g[transform]');
+    if (sg) return sg;
+    return null;
+  }
   function vpKeyOf(el) {
     return base + '|' + (el.id || pathOf(el) || String((el.className && typeof el.className === 'string') ? el.className : 'vp').slice(0, 48));
   }
@@ -235,22 +266,33 @@
     if (!el && surface.tagName && surface.tagName.toUpperCase() === 'SVG' && surface.querySelector) {
       el = surface.querySelector('g[transform]');
     }
+    // Class-agnostic structural fallback for obfuscated CSS modules / custom graph libs
+    if (!el) {
+      el = findStructuralViewportIn(scope);
+      if (!el && scope.parentElement && scope.parentElement !== document.body) el = findStructuralViewportIn(scope.parentElement);
+    }
     if (!el) return null;
     var tg = String(el.tagName || '').toUpperCase();
     if (tg === 'CANVAS' || tg === 'IMG') return null;
     var isSvgG = tg === 'G' && el.namespaceURI === 'http://www.w3.org/2000/svg';
-    return { el: el, isSvgG: isSvgG, key: vpKeyOf(el), host: el.parentElement || scope };
+    return { el: el, isSvgG: isSvgG, key: vpKeyOf(el), path: pathOf(el) || '', id: el.id || '', host: el.parentElement || scope };
   }
   function reapplyLocalViewports() {
     if (!LOCAL_VP) return;
     var keys = Object.keys(vpStates);
     if (!keys.length) return;
-    var cands = document.querySelectorAll('.react-flow__viewport,[class*="viewport"]:not(canvas):not(img),[class*="panzoom"]:not(canvas):not(img),svg > g[transform]');
-    for (var i = 0; i < cands.length; i++) {
-      var el = cands[i], k = vpKeyOf(el), st = vpStates[k];
-      if (!st) continue;
-      var isSvgG = String(el.tagName || '').toUpperCase() === 'G' && el.namespaceURI === 'http://www.w3.org/2000/svg';
-      writeVpTransform(el, isSvgG, st);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i], st = vpStates[k];
+      if (!st || k.indexOf(base + '|') !== 0) continue;
+      var el = (st.id ? document.getElementById(st.id) : null) || (st.path ? byPath(st.path) : null);
+      if (!el) continue;
+      var incomingRaw = rawTransformOf(el, st.isSvgG);
+      // If the server itself changed the viewport transform (e.g. fitView / relayout / zoom button, even icon-only!), adopt server layout!
+      if (typeof st.serverRaw === 'string' && incomingRaw !== st.serverRaw) {
+        delete vpStates[k];
+        continue;
+      }
+      writeVpTransform(el, st.isSvgG, st);
     }
   }
   function clearLocalViewportsForPage(pageBase) {
@@ -1101,6 +1143,9 @@
       try {
         var cs = window.getComputedStyle(cur);
         if (cs && (cs.cursor === 'grab' || cs.cursor === 'grabbing' || cs.cursor === 'move' || cs.cursor === 'ew-resize' || cs.cursor === 'ns-resize')) return cur;
+        if (LOCAL_VP && cs && (cs.overflow === 'hidden' || cs.overflow === 'clip' || cs.touchAction === 'none')) {
+          if (findStructuralViewportIn(cur)) return cur;
+        }
       } catch (e) {}
     }
     return null;
@@ -1120,8 +1165,10 @@
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'OPTION') return false;
     if (tag === 'BUTTON' && ((!el.getAttribute('type') || el.type === 'submit') && el.form)) return false;
-    if (!isNavOrTab(el)) return false;
+    var role = String(el.getAttribute('role') || '').toLowerCase();
+    if (role !== 'tab') return false;
     var label = String((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.textContent || '')).trim().slice(0, 80);
+    if (!label) return false;
     if (WRITE_RE.test(label)) return false;
     return true;
   }
@@ -1154,8 +1201,6 @@
         var earlyEl = idOf(t);
         while (earlyEl && !(earlyEl instanceof HTMLElement) && earlyEl !== document.body) earlyEl = earlyEl.parentElement;
         if (isSafeEarlyControl(earlyEl)) {
-          var eTxt = String((earlyEl.getAttribute('aria-label') || '') + ' ' + (earlyEl.textContent || '')).trim().slice(0, 60);
-          if (LOCAL_VP && LAYOUT_RESET_RE.test(eTxt)) clearLocalViewportsForPage(base);
           earlyDown = { el: earlyEl, at: Date.now() };
           earlyClicks++;
           var ea = clickOf(earlyEl);
@@ -1180,7 +1225,9 @@
     var localVp = findLocalViewport(surface, t);
     var anchor = idOf(t) || (surface ? idOf(surface) : null);
     if (!surface && !anchor) return;
-    var vpInit = localVp ? (vpStates[localVp.key] ? Object.assign({}, vpStates[localVp.key]) : readVpTransform(localVp.el, localVp.isSvgG)) : null;
+    var vpExisting = localVp ? vpStates[localVp.key] : null;
+    var vpServerRaw = localVp ? (vpExisting && typeof vpExisting.serverRaw === 'string' ? vpExisting.serverRaw : rawTransformOf(localVp.el, localVp.isSvgG)) : '';
+    var vpInit = localVp ? (vpExisting ? Object.assign({}, vpExisting) : readVpTransform(localVp.el, localVp.isSvgG)) : null;
     dragState = {
       pid: e.pointerId,
       x1: e.clientX,
@@ -1190,6 +1237,7 @@
       moved: false,
       surface: surface,
       localVp: localVp,
+      vpServerRaw: vpServerRaw,
       vpInit: vpInit,
       vpCur: vpInit ? Object.assign({}, vpInit) : null,
       previewEl: localVp ? localVp.el : findPreviewTarget(surface),
@@ -1241,7 +1289,7 @@
         if (cancelled && st.vpInit) writeVpTransform(st.localVp.el, st.localVp.isSvgG, st.vpInit);
         return;
       }
-      if (st.vpCur) vpStates[st.localVp.key] = st.vpCur;
+      if (st.vpCur) vpStates[st.localVp.key] = { x: st.vpCur.x, y: st.vpCur.y, s: st.vpCur.s, serverRaw: st.vpServerRaw, id: st.localVp.id, path: st.localVp.path, isSvgG: st.localVp.isSvgG };
       localPans++;
       suppressClickUntil = Date.now() + 100;
       return;
@@ -1290,13 +1338,15 @@
     try { e.preventDefault(); } catch (x) {}
     var localVp = findLocalViewport(surface, e.target);
     if (localVp) {
-      var cur = vpStates[localVp.key] ? Object.assign({}, vpStates[localVp.key]) : readVpTransform(localVp.el, localVp.isSvgG);
+      var ex = vpStates[localVp.key];
+      var cur = ex ? Object.assign({}, ex) : readVpTransform(localVp.el, localVp.isSvgG);
+      var srvRaw = ex && typeof ex.serverRaw === 'string' ? ex.serverRaw : rawTransformOf(localVp.el, localVp.isSvgG);
       var factor = Math.exp(-(e.deltaY || 0) * 0.0018);
       var ns = Math.max(0.15, Math.min(4.0, cur.s * factor));
       var hb = localVp.host && localVp.host.getBoundingClientRect ? localVp.host.getBoundingClientRect() : { left: 0, top: 0 };
       var mx = e.clientX - hb.left, my = e.clientY - hb.top;
       var ratio = ns / cur.s;
-      var nextSt = { x: mx - (mx - cur.x) * ratio, y: my - (my - cur.y) * ratio, s: ns };
+      var nextSt = { x: mx - (mx - cur.x) * ratio, y: my - (my - cur.y) * ratio, s: ns, serverRaw: srvRaw, id: localVp.id, path: localVp.path, isSvgG: localVp.isSvgG };
       vpStates[localVp.key] = nextSt;
       writeVpTransform(localVp.el, localVp.isSvgG, nextSt);
       localZooms++;
@@ -1377,8 +1427,14 @@
             try { var cs0 = window.getComputedStyle(cur); if (cs0 && cs0.cursor === 'pointer') isClk = true; } catch (x) {}
           }
           if (isClk) {
-            // 跳过空画布底板（react-flow__pane）避免点空白画布触发无意义加载
+            // 跳过空画布底板（react-flow__pane）及整屏布局委托容器，避免点空白处触发加载
             if (/react-flow__pane/.test(cls0) && cur.getAttribute('data-xy-clk') !== '1') { cur = cur.parentElement; continue; }
+            if ((tg0 === 'DIV' || tg0 === 'SECTION' || tg0 === 'MAIN') && !role0 && cur.getBoundingClientRect && cur.querySelectorAll) {
+              var rb0 = cur.getBoundingClientRect();
+              if (rb0.width > (window.innerWidth || 1280) * 0.75 && rb0.height > (window.innerHeight || 800) * 0.65 && cur.querySelectorAll('button,a,input').length >= 2) {
+                cur = cur.parentElement; continue;
+              }
+            }
             el = idOf(cur);
             break;
           }
@@ -1395,8 +1451,6 @@
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'OPTION') return; // 输入控件：点按只聚焦，内容另走输入、选择、提交
     if (tag === 'BUTTON' && (!el.getAttribute('type') || el.type === 'submit') && el.form) return; // 提交按钮：等表单的提交事件
-    var txt = String((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim().slice(0, 60);
-    if (LOCAL_VP && LAYOUT_RESET_RE.test(txt)) clearLocalViewportsForPage(base);
     var clkAct = clickOf(el);
     if (SWR_CACHE && isSafeEarlyControl(el)) {
       var cKey = 'tab:' + base + '|' + clkAct.path + '|' + clkAct.mark;
