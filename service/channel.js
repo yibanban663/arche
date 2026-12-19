@@ -124,8 +124,11 @@ class CaptureChannel {
     this.noteFast(shot);
     if (this.closed) return;
     // kept: true = 这一张就是他留着的那一页，没有重新打开过。宿主靠它知道这一页上哪些操作已经做过（见 edge/edge.js 的 collect）
+    let unchanged = false;
+    if (inPlace) { try { const sig = await this.sess.pageSig(); unchanged = !!(sig && sig === this.sess.shotSig); } catch (e) { unchanged = false; } }
+    if (this.closed) return;
     this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), inPlace ? { kept: true } : {}));
-    this.emit({ type: 'sync-ready', kept: inPlace ? true : undefined });
+    this.emit({ type: 'sync-ready', kept: inPlace ? true : undefined, unchanged: unchanged ? true : undefined });
   }
 
   // 任务号 0 = 宿主核对骨架的那一次（见上）。上一张拍了之后页面没再动过，就不用再等、再拍一张：直接说做完了，宿主拿上一张核对
@@ -173,22 +176,33 @@ class CaptureChannel {
     //   先发的那一张不让停稳的那一张晚到多少：只是多拍一张的工夫
     const gate = { done: false };
     const settling = this.sess.settle(m.wait);
+    let lastEarlyShot = null, moreSent = 0;
     if (m.early === true && typeof this.sess.changed === 'function') {
       const looking = Promise.resolve().then(() => this.sess.changed(EARLY_WAIT_MS, gate)).then((moved) => ({ moved }), () => ({ moved: false })); // 看的时候出了错：就当没变
       const first = await Promise.race([settling.then(() => null, () => null), looking]); // 先静止了：不等先发的那一张了
       if (first && first.moved) {
-        const shot = await this.shot();
+        const es = await this.shot();
         if (this.closed) return;
-        this.emit(Object.assign({ type: 'dom-snapshot', early: true, path: shot.path }, pick(shot)));
-        if (Number.isInteger(m.more) && m.more > 0) await this.moreFrames(settling, gate, m.more); // 接着发（宿主要了才做）
+        lastEarlyShot = es;
+        this.emit(Object.assign({ type: 'dom-snapshot', early: true, path: es.path }, pick(es)));
+        if (Number.isInteger(m.more) && m.more > 0) {
+          const extra = await this.moreFrames(settling, gate, m.more);
+          if (extra && extra.shot) { lastEarlyShot = extra.shot; moreSent = extra.count; }
+        }
       }
     }
     gate.done = true; // 不论哪一边先到：先发一帧这边不看了
     const settled = await settling;
-    const shot = await this.shot();
+    if (this.closed) return;
+    const canReuseEarly = !!(lastEarlyShot && !this.sess.readyShot && typeof this.sess.unchangedSinceShot === 'function' && await this.sess.unchangedSinceShot());
+    const shot = canReuseEarly ? lastEarlyShot : await this.shot();
     if (this.closed) return;
     const storageCaptured = this.captureStorage && typeof this.sess.readStorage === 'function' ? await this.sess.readStorage() : null;
-    this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), storageCaptured ? { storageCaptured } : {}));
+    if (canReuseEarly && moreSent === 0) {
+      this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path, sameAsEarly: true }, pick(shot), storageCaptured ? { storageCaptured } : {}));
+    } else {
+      this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), storageCaptured ? { storageCaptured } : {}));
+    }
     this.emit({ type: 'collect-done', id: m.id, ok: true, settled, path: shot.path });
   }
 
@@ -196,13 +210,16 @@ class CaptureChannel {
   //   拿刚拍的这一张当基准、不带“没有请求在途”的那一条：这一阵本来就是一段一段地发），再拍一张、标着 early、more 发出去；直到停稳的那一张要来了
   //   （settle 完了、这一边不再看），最多再发 extra 张。停稳的那一张不为这个多等：它先到就不看了，照旧
   async moreFrames(settling, gate, extra) {
+    let last = null, count = 0;
     for (let n = 0; n < extra; n++) {
       const look = await Promise.race([settling.then(() => null, () => null), Promise.resolve().then(() => this.sess.changed(MORE_WAIT_MS, gate, true)).then((moved) => ({ moved }), () => ({ moved: false }))]); // 看的时候出了错：就当没变
-      if (!look || !look.moved || this.closed) return;
+      if (!look || !look.moved || this.closed) return { shot: last, count };
       const shot = await this.shot();
-      if (this.closed) return;
+      if (this.closed) return { shot: last, count };
+      last = shot; count++;
       this.emit(Object.assign({ type: 'dom-snapshot', early: true, more: true, path: shot.path }, pick(shot)));
     }
+    return { shot: last, count };
   }
 
   emit(message) { if (this.onmessage) this.onmessage(message); }

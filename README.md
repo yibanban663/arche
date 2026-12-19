@@ -1,205 +1,101 @@
 <p align="center">
-  <img src="docs/assets/logo.png" width="132" alt="Arche">
+  <img src="docs/assets/logo.png" width="144" alt="Arche">
 </p>
+<h1 align="center">原刻 Arche</h1>
+<p align="center">Origin scripts run only in the engine. Visitors receive a document with no origin script. Connections stay on the edge.</p>
+<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
-<h1 align="center">Arche (原刻)</h1>
-
-<p align="center">
-  <strong>Scriptless DOM Remote Browser Isolation Engine</strong><br>
-  Origin JavaScript executes inside an ephemeral headless engine. Visitors receive sanitized, data-filled DOM from the edge — no per-user browsers, no origin scripts on the client.
-</p>
-
-<p align="center">
-  <a href="https://github.com/yibanban663/arche/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/yibanban663/arche/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <a href="https://github.com/yibanban663/arche/tags"><img src="https://img.shields.io/github/v/tag/yibanban663/arche?style=flat-square&label=tag&color=0d746c" alt="Latest Tag"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="License"></a>
-  <img src="https://img.shields.io/badge/node-%3E%3D22.12-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.12">
-</p>
-
-<p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
-</p>
-
----
-
-## Why Arche?
-
-Conventional Remote Browser Isolation (RBI) forces a painful trade-off between user experience and infrastructure cost: streaming pixels burns bandwidth and breaks native text selection, vector replay rebuilds input/hit-testing beside recorded draw calls, and per-session DOM mirrors hold a live browser instance (~30 MB+ each) for every connected user.
-
-**Arche** takes a different approach: **separate page execution from visitor connections**.
-
-- **Zero per-visitor browsers on the edge** — Visitors terminate at a lightweight Node.js edge that manages sessions, real credentials, and data forwarding.
-- **Role-scoped DOM Shapes** — For authenticated pages, Arche automatically diffs two captures (across two accounts or via synthetic data perturbation) to extract a reusable, data-free DOM template (*shape*) bound to origin API JSON pointers. Subsequent visitors of the same role are served by filling their own live API data directly on the edge — **zero headless browser involvement**.
-- **Ephemeral capture with short-lived freeze** — Interactions, typing, dynamic detail views, and unshaped pages run in an isolated headless Chromium context that carries only a random stand-in token, then closes (or briefly freezes via CDP with strict TTL & capacity caps for fast follow-up interactions).
-- **Strict credential & script boundary** — Real tokens and origin `Set-Cookie` headers never enter the headless browser or the visitor's browser. Every outgoing document is parsed, stripped of scripts/handlers/foreign origins, and served under strict CSP.
-
-### How Arche Compares
-
-| Dimension | Pixel Streaming | Vector / Canvas Replay | Per-Session DOM Mirror | **Arche (Shape-Based DOM)** |
-|---|---|---|---|---|
-| **Client payload** | Video / image tiles | Draw commands / SVG frame | Sanitized DOM | **Sanitized DOM (native layout & text)** |
-| **Origin JS on client** | None | None | None | **None** |
-| **Browser per visitor** | Yes (long-lived) | Yes (long-lived) | Yes (long-lived) | **No (ephemeral pool + edge shape fill)** |
-| **Text / input UX** | Simulated | Re-implemented externally | Native DOM | **Native DOM** |
-| **Credential boundary** | In remote browser | In remote browser | In remote browser | **Edge only (stand-in token in engine)** |
-
----
+Arche is the page engine inside 虚影. The edge is what people connect to. It recognizes the person, keeps the real credential, and forwards that person's data. It does not keep a browser for each person. The engine runs the origin scripts only while a new page must be captured, then releases the browser. The visitor receives the captured document, not the origin program.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-  visitor["Visitor Browser<br/>(Sanitized DOM + Fixed rbi.js)"]
-  edge["Arche Edge<br/>(Sessions · Real Credentials · Shapes · Sanitizer)"]
-  collector["Collector / Engine<br/>(Ephemeral Chromium · Stand-in Token Only)"]
-  origin["Origin Server"]
+  visitor[Visitor browser]
+  edge[Edge]
+  engine[Engine]
+  origin[Origin]
 
-  visitor -->|"1. Single HTTP connection"| edge
-  edge -.->|"2a. Shape hit: fetch with real credential & fill slots (0 browsers)"| origin
-  edge -->|"2b. Shape miss / interaction: capture job (stand-in token)"| collector
-  collector -->|"3. XHR / Fetch bridged back"| edge
-  edge -->|"4. Forward allowed API with real credential"| origin
-  origin -->|"5. Data response"| edge
-  edge -->|"6. Feed capture"| collector
-  collector -->|"7. Scriptless DOM snapshot (then release)"| edge
-  edge -->|"8. Sanitized HTML + strict CSP"| visitor
+  visitor -->|the only connection| edge
+  edge -->|a new page, stand-in token only| engine
+  engine -->|data calls come back| edge
+  edge -->|that person's real credential| origin
+  origin -->|data only| edge
+  edge -->|feed this capture| engine
+  engine -->|document without origin script, then release| edge
+  edge -->|document plus the edge's own script| visitor
 ```
 
-### Request Lifecycle
+The edge holds no browser. The engine is not reachable by the visitor. The token inside the engine is a random stand-in. The real credential is added only at the edge.
 
-1. **Public & Login Pages** — Shared pages (such as `/login`) are captured once and reused without allocating a browser per visitor. Authentication happens on the edge; real credentials stay in edge memory.
-2. **Shape Fast Path (0 Browsers)** — Once a `role + path-shape` template is extracted and passes business-data residual scanning, the edge fetches allowed read-only APIs using each visitor's own credentials, binds slot values and repeating list rows, HTML-escapes text/attributes, sanitizes the document, and serves it directly.
-3. **Ephemeral Capture Path** — When no shape exists yet, or when a visitor submits typing/clicks/stateful actions or lands on an unshaped region, the edge dispatches a capture job to the engine. The engine spins up a clean browser context with a random stand-in token, replays actions, captures a scriptless snapshot, and releases the page (optionally freezing it briefly via `keepAliveMs` strictly for the same session).
+## A visit
 
----
+- The login page is one document for everyone. Asking for it does not open a browser per person.
+- Signing in is an exchange at the edge. The real credential stays there.
+- Opening a later page uses that role's shape when one exists. The edge fetches data with that person's credential and fills the shape. No browser is taken.
+- If that role has no shape yet, one capture is made for the role and compared with a second capture. Other people of the same role wait for the stripped shape, then fill it with their own data. They are not given the first person's filled page. If the shape cannot be stripped cleanly, each person gets their own capture, and only that person receives it.
+- A click that only opens another page which already has a shape is filled with that person's data and is not captured again. Typing, staying on the page, and landing on an address that contains an id are still replayed, and only for that person.
 
-## Security Model
+Shapes are kept per role and page shape, not per account. A lower role does not read a higher role's shape. Business text from the capture is not left in the shape. Filled text and attributes are HTML-escaped, and links are filled only as same-site paths.
 
-- **No origin JavaScript on the client**: `<script>`, inline `on*` handlers, `javascript:` URLs, `<iframe>`, `<object>`, and foreign resource URLs are stripped by parse-and-reserialize sanitization (`edge/lib/clean.js`) backed by a strict `Content-Security-Policy`.
-- **Credential isolation**: Real upstream tokens and `Set-Cookie` headers never leave the edge. Engine contexts only see random stand-in tokens matching the expected token format.
-- **Role isolation & residual scanning**: Shapes are keyed by `role + path-shape` (never shared across roles). Before a shape is published, Arche scans for any residual strings from the captured API responses; any leak rejects the shape and falls back to per-user capture.
-- **Read-only manifest allowlist**: Learning mode only records read-only `GET` APIs and referenced same-origin static assets (`/m/*`). Write requests never enter the automatic allowlist, and origin `.js` assets are never served.
+## Where it stands
 
----
+The method is general. The origin used now is only the check. Page names and field names do not belong in the rules. Another origin changes only the site configuration of the edge: address, login, the role field, and which paths are shells.
 
-## Quick Start
+List pages whose cells point back at API fields open without a browser per person. Some pages are shells. Some shapes have no slots. A region that does not match an API, and that differs wildly between two captures, is still captured per person.
 
-**Requirements**: Node.js `>= 22.12` (or Docker).
+A click that only opens another page which already has a shape can be remembered as from-here to there. The next person of the same role fills that page with their own credential and does not open a browser. Typing, staying on the same page, and landing on an address that contains an id are still captured per person.
 
-### 1. Split Deployment (Collector + Edge, Recommended)
+Before shapes existed, about 80 people opening one page at once, each taking a capture, could all receive it inside the queue limit. That is not a connection-count cap, and it is not the number for pages that now have a shape. After a shape exists, dozens of people can open the same page with zero new captures.
 
-Run the collector service on an internal network (do not expose port `18136` publicly):
+Two different accounts of the same role have opened the main list and a second list page at the same time, forty sessions each: zero new captures; every document carried its own account's row values and none of the other account's; the saved shapes carried neither account's values. Cells the page computes from values that point at no API field are left empty. Two other list pages did not pass the same check and stay captured per person.
 
-```bash
-RBI_ORIGIN=https://your-site.example \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-RBI_EDGE_URL=http://127.0.0.1:18135 \
-node service/collector.js
+The route to done, and the checks, are in [keep going](docs/standing.md). The order is: two different accounts must match the main list, or stop; only then keep learning clicks that merely open another shaped page, by the same general rule; fix missing graphics and clicks on graphics without putting scripts or foreign addresses back, or write down which cell points at no API field and stays empty; regions that cannot be matched stay per person; an origin version change recaptures once per role.
+
+Done means all of these at once: each account's slots equal only that account's fields, and the rules name no origin; a second list page passes the same checks; a learned jump needs zero new captures for the second person, and the data is theirs; typing and id-bearing landings stay per person. Then stop. Do not add vector replay. Do not add a browser per person.
+
+## DOM is not vector replay
+
+DOM, which is this path, sends a document. The visitor's browser lays it out and paints it. Text stays text, and a field stays a field.
+
+Vector replay is a different path. The engine records the already painted result as draw commands or SVG, and the visitor only replays that picture. The document is not sent. Hit testing and text input have to be built beside the picture. A picture is true only until the page changes; the next different picture has to be recorded again, with painting turned back on. Images, canvases, and video remain bitmaps inside a vector picture.
+
+Both paths keep origin scripts off the visitor. They differ in what the visitor holds: a document, or a picture of one moment.
+
+## This repository
+
+The engine is a library. The edge calls it only when a new page must be captured. Importing the package does not listen or start a browser. A host creates an engine instance and closes it. That instance is the engine behind the edge, not a browser kept for each visitor. A host may let a page it has just captured stay for a few seconds, frozen, for that same person's next capture (`keepAliveMs`, see [API.md](docs/API.md)); that has a time limit and a count limit, and never holds up a new capture.
+
+```
+lib/       the engine: createEngine(options) opens one page and returns a document without origin scripts   docs/API.md
+service/   the collector service: hosts the engine for the edge, on an internal network only                  docs/PROTOCOL.md
+edge/      what people connect to: sign-in, sessions, the real credential, shapes per role, cleaning,
+           the fixed visitor script, and the site configuration                                           docs/EDGE.md
+docs/      standing.md is the route and the checks
+           ux-two-days.md is the two-day experience plan (#94) and how it went
+           universal-mode.md is the universal-mode checklist (#113) and how far each part got
+           roadmap.md is the upgrade plan: how far each stage got, what is left, how to verify, how to roll back
+test/      unit tests, and end-to-end tests with a real browser against a synthetic origin                  test/README.md
+tools/     the check script, and the six experience numbers from a walk's step log (numbers only out)      tools/ux-metrics.js
 ```
 
-Run the visitor-facing edge with a site configuration module (see [`edge/site/example.js`](edge/site/example.js)):
+**Node.js ≥ 22.12 · Apache-2.0**
 
-```bash
-RBI_SITE=./edge/site/example.js \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-RBI_COLLECT_URL=ws://127.0.0.1:18136/ws \
-node edge/edge.js
+```
+RBI_ORIGIN=https://your-site.example RBI_COLLECT_SECRET=<shared secret> node service/collector.js
+RBI_SITE=/path/to/site.js RBI_COLLECT_SECRET=<shared secret> node edge/edge.js
 ```
 
-### 2. Single-Process Local Mode
+It also starts without a site configuration, with the origin alone: `RBI_ZEROCONF=1` and `RBI_ORIGIN`, everything else by default (no login then). See the section on starting with the origin alone in [EDGE.md](docs/EDGE.md).
 
-Run the engine inside the edge process without a separate collector service:
+The current version is the first heading of the [CHANGELOG](CHANGELOG.md); the README does not repeat it. The source version does not imply an npm release. This is an experimental library, with the compatibility and security boundaries described in [API.md](docs/API.md).
 
-```bash
-RBI_ENGINE=local \
-RBI_SITE=./edge/site/example.js \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-node edge/edge.js
-```
+0.30.0 removed the per-visitor browser mirror with its canvas and frame channels, uploads, warm pages, shared page and exit handoff, the demo, and the obfuscated fonts, together with their tests and tools. The click fix for inline graphics is included. Details are in the [CHANGELOG](CHANGELOG.md).
 
-### 3. Zero-Config Preview (Origin URL Only)
+## What this package does now
 
-Quickly test against a public origin without writing a site module (authentication is disabled in zero-config mode; see [`docs/EDGE.md`](docs/EDGE.md)):
-
-```bash
-RBI_ENGINE=local \
-RBI_ZEROCONF=1 \
-RBI_ORIGIN=https://your-site.example \
-RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-node edge/edge.js
-```
-
-### 4. Docker
-
-The image runs non-root with Chromium sandboxing enabled via [`docker/seccomp-chromium.json`](docker/seccomp-chromium.json):
-
-```bash
-docker build -t arche:latest .
-docker run --rm --security-opt "seccomp=$(pwd)/docker/seccomp-chromium.json" \
-  -p 127.0.0.1:18136:18136 \
-  -e RBI_ORIGIN=https://your-site.example \
-  -e RBI_COLLECT_SECRET=replace-with-at-least-16-chars \
-  arche:latest
-```
-
-### 5. Programmatic Engine Library
-
-Importing the package has zero side effects (no sockets, no browser launch, no signal handlers). See [`docs/API.md`](docs/API.md) and [`examples/host.cjs`](examples/host.cjs).
-
-```js
-const { createEngine } = require('@lizhen-xxaq/dom-mirror');
-
-const engine = createEngine({ originUrl: 'https://your-site.example/' });
-
-const doc = await engine.capture({
-  path: '/dashboard',
-  storage: { session: randomStandInToken },
-  data: async (call) => fetchWithRealCredential(call), // return { status, headers, body } or null (403)
-});
-
-// doc.html contains the captured body with origin scripts removed
-await engine.close();
-```
-
----
-
-## Status & Known Boundaries
-
-Arche is under active development and currently experimental. Refer to the latest heading in [`CHANGELOG.md`](CHANGELOG.md) for the current version and recent milestones.
-
-- **Site integration**: Authenticated sites require a small site adapter (`RBI_SITE`) defining login exchange, role extraction, and stand-in storage keys. Zero-config mode (`RBI_ZEROCONF=1`) supports unauthenticated browsing only.
-- **Fallback behavior**: Pages with heavy client-side computation that cannot map back to API fields, interactive typing/form actions, and unshaped regions automatically fall back to per-user ephemeral capture rather than leaking or corrupting data.
-- **WebSockets**: Request interception cannot intercept browser WebSocket handshakes directly. Arche counts and logs WebSocket connections (`live`) per capture; the collector service should be network-isolated from unintended destinations.
-- **Scaling roadmap**: Multi-replica edge state sharing and client-side slot filling (Route B) are tracked in [`docs/roadmap.md`](docs/roadmap.md).
-
----
-
-## Repository Layout
-
-| Path | Description | Docs |
-|---|---|---|
-| `lib/` | Core engine library (`createEngine`, `capture`, CDP freeze/thaw, blank-page warm pool) | [API.md](docs/API.md) |
-| `service/` | Internal WebSocket collector daemon hosting the engine pool | [PROTOCOL.md](docs/PROTOCOL.md) |
-| `edge/` | Visitor-facing edge server: auth, sessions, role shapes, DOM sanitizer, fixed `rbi.js` | [EDGE.md](docs/EDGE.md) |
-| `docs/` | Architecture specs, role-shape design, upgrade roadmap, and verification checklists | [role-shape.md](docs/role-shape.md) · [roadmap.md](docs/roadmap.md) |
-| `docker/` | Chromium seccomp profile for non-root sandboxed containers | [Dockerfile](Dockerfile) |
-| `examples/` | Minimal programmatic host example | [host.cjs](examples/host.cjs) |
-| `test/` | Unit tests (no browser) and real-Chromium end-to-end tests against synthetic origins | [test/README.md](test/README.md) |
-| `tools/` | Structure/syntax checker, sandbox verifier, and UX metrics calculator | `tools/check.js` |
-
----
-
-## Development & Testing
-
-```bash
-npm ci
-npm run check       # Syntax, protocol parity, site-isolation & README checks
-npm run test:unit   # Fast unit tests (no browser required)
-npm run test:e2e    # Real Chromium end-to-end tests
-```
-
----
+The edge calls this package only when a new page must be captured. The package runs the origin scripts in a browser, returns a document without those scripts, and closes that page. People connect only to the edge. This package does not keep a session per visitor, does not ship the page as image strips, and does not replay canvases inside a shadow tree in the visitor.
 
 ## License
 
-Code is licensed under the [Apache-2.0 License](LICENSE). Visual asset notes are documented in [`docs/assets/README.md`](docs/assets/README.md).
+Code: [Apache-2.0](LICENSE). Logo source is documented in [visual asset notes](docs/assets/README.md).

@@ -169,6 +169,7 @@ const STATE_ASYNC = process.env.RBI_STATE_ASYNC === '1'; // 状态文件（清�
 const stateFile = STATE_ASYNC ? require('./lib/statefile') : null;
 const FOREGROUND_FIRST = process.env.RBI_FOREGROUND_FIRST === '1'; // 有人正等着收页（交了操作、要一页）的时候，不替他另起预取的收页：两页在同一个浏览器里抢处理器，等着的那一页自己就慢了（见 foregroundQuiet）。缺省关：照旧
 const FOREGROUND_WAIT_MS = int('RBI_FOREGROUND_WAIT_MS', 4000); // 上面那样等他收完，最多等多久（毫秒）；过了照旧
+const QUIET_LOCAL_MS = whole('RBI_QUIET_LOCAL_MS', 0), KEEP_HOT_MS = whole('RBI_KEEP_HOT_MS', 0);
 const EARLY_HOLD_MS = Math.min(1200, Math.max(30, int('RBI_EARLY_HOLD_MS', 120))); // 先发一帧里页面变了之后稳多久才先发（毫秒，30–1200）。不给就是 120，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const EARLY_MIN_SHARE = Math.min(90, Math.max(0, int('RBI_TORN_SHARE', 0))); // 先发一帧不先发拆旧的那一下（百分数，0–90）：页面变了之后元素的个数掉到原来的这个比例以下是旧的一块拆了、新的还没画上，这一张不先发（见 lib/capture.js 的 changed）。不给就是 0，不看，和以前一模一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const KEEP_REAL = process.env.RBI_KEEP_REAL === '1';
@@ -220,7 +221,7 @@ if (ADMIN_SECRET_RAW && ADMIN_SECRET_RAW.length < 16) { console.error('RBI_ADMIN
 if (ENGINE_MODE === 'remote' && (!COLLECT_URLS.length || COLLECT_URLS.some((u) => !/^wss?:\/\/\S+$/.test(u)))) { console.error('RBI_COLLECT_URL / RBI_COLLECT_URLS must be ws://host:port/ws addresses, or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
-const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, precheckNow: 0, precheckAgain: 0, precheckSkel: 0, precheckSkelAgain: 0, precheckSkelFast: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
+const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, precheckNow: 0, precheckAgain: 0, precheckSkel: 0, precheckSkelAgain: 0, precheckSkelFast: 0, precheckSkip: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
 const msOf = async (key, run) => { const t = Date.now(); try { return await run(); } finally { stats.timing[key] += Date.now() - t; } };
@@ -371,7 +372,7 @@ const jobs = new Map(); // 任务号 → 任务（引擎回传数据请求时按
 // RBI_CHROME 给浏览器程序的位置；RBI_NO_SANDBOX=1 关掉浏览器的沙箱（只在拿不到用户命名空间的环境里用）
 let ownEngine = null;
 function engineHere() {
-  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, keptJobFirst: KEPT_JOB_FIRST, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS, protoUrls: PROTO_URLS, skelFast: SKEL_FAST, requestOrigins: [...API_ORIGINS], blockWebSocket: process.env.RBI_WS_BLOCK !== '0' });
+  if (!ownEngine) ownEngine = createEngine({ originUrl: ORIGIN.href, maxConcurrent: MAX_PAR, chromiumSandbox: process.env.RBI_NO_SANDBOX !== '1', launchOptions: process.env.RBI_CHROME ? { executablePath: process.env.RBI_CHROME } : {}, logger: { log: (line) => log(String(line).slice(0, 200)) }, keepAliveMs: KEEP_MS, keepAliveMax: KEEP_MAX, keepHotMs: KEEP_HOT_MS, warmPages: WARM_PAGES, warmPrepare: WARM_PREPARE, quietMs: QUIET_MS, quietLongMs: QUIET_LONG_MS, quietLocalMs: QUIET_LOCAL_MS, earlyHoldMs: EARLY_HOLD_MS, tornShare: EARLY_MIN_SHARE, thawVisible: THAW_VISIBLE, thawQuiet: THAW_QUIET, pageWatch: PAGE_WATCH, keepWait: KEEP_WAIT, keptJobFirst: KEPT_JOB_FIRST, canvasBitmap: CANVAS_BITMAP, styleUrls: STYLE_URLS, protoUrls: PROTO_URLS, skelFast: SKEL_FAST, requestOrigins: [...API_ORIGINS], blockWebSocket: process.env.RBI_WS_BLOCK !== '0' });
   return ownEngine;
 }
 // 两种接法。对话的两半是同一套（另一半在 ../service/channel.js），边缘这边只认消息：
@@ -385,17 +386,63 @@ function pickCollector(sid, attempt) {
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
   return COLLECT_URLS[(h + (attempt || 0)) % COLLECT_URLS.length];
 }
+const wsPool = new Map();
+let nextMuxCid = 0;
+function getMuxConn(targetUrl) {
+  let conn = wsPool.get(targetUrl);
+  if (conn && !conn.dead && (conn.ws.readyState === WebSocket.OPEN || conn.ws.readyState === WebSocket.CONNECTING)) return conn;
+  const ws = new WebSocket(targetUrl, { headers: { authorization: 'Bearer ' + SECRET, 'x-rbi-mux': '1' } });
+  conn = { ws, channels: new Map(), waiting: [], dead: false, ping: null };
+  wsPool.set(targetUrl, conn);
+  const failAll = (code) => {
+    if (conn.dead) return;
+    conn.dead = true;
+    if (conn.ping) { clearInterval(conn.ping); conn.ping = null; }
+    if (wsPool.get(targetUrl) === conn) wsPool.delete(targetUrl);
+    const list = [...conn.channels.values()];
+    conn.channels.clear();
+    conn.waiting.length = 0;
+    for (const cb of list) { try { cb({ type: 'error', code }); } catch (e) {} }
+  };
+  ws.on('open', () => {
+    if (conn.dead) return;
+    for (const raw of conn.waiting.splice(0)) { try { ws.send(raw); } catch (e) {} }
+    conn.ping = setInterval(() => { try { if (ws.readyState === WebSocket.OPEN) ws.ping(); } catch (e) {} }, 25000);
+    if (conn.ping.unref) conn.ping.unref();
+  });
+  ws.on('message', (d) => {
+    let env; try { env = JSON.parse(String(d)); } catch (e) { return; }
+    if (!env || typeof env !== 'object' || !env.m) return;
+    const cb = conn.channels.get(env.ch);
+    if (!cb) return;
+    if (env.m.type === 'closed') conn.channels.delete(env.ch);
+    cb(env.m);
+  });
+  ws.on('error', () => failAll('COLLECTOR_UNREACHABLE'));
+  ws.on('close', () => failAll('COLLECTOR_CLOSED'));
+  return conn;
+}
 function channelRemote(onMessage, sid, attempt) {
   const targetUrl = pickCollector(sid, attempt);
-  const ws = new WebSocket(targetUrl, { headers: { authorization: 'Bearer ' + SECRET } });
-  const waiting = [];
-  ws.on('open', () => { for (const m of waiting.splice(0)) { try { ws.send(JSON.stringify(m)); } catch (e) {} } });
-  ws.on('message', (d) => { let m; try { m = JSON.parse(String(d)); } catch (e) { return; } onMessage(m); });
-  ws.on('error', () => onMessage({ type: 'error', code: 'COLLECTOR_UNREACHABLE' }));
-  ws.on('close', () => onMessage({ type: 'error', code: 'COLLECTOR_CLOSED' }));
+  const conn = getMuxConn(targetUrl);
+  const cid = ++nextMuxCid;
+  let released = false;
+  conn.channels.set(cid, onMessage);
   return {
-    send: (m) => { if (ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify(m)); } catch (e) {} } else waiting.push(m); },
-    kill: () => { try { ws.terminate(); } catch (e) {} },
+    send: (m) => {
+      if (m && m.type === 'release') released = true;
+      if (conn.dead) return;
+      const raw = JSON.stringify({ ch: cid, m });
+      if (conn.ws.readyState === WebSocket.OPEN) { try { conn.ws.send(raw); } catch (e) {} }
+      else conn.waiting.push(raw);
+    },
+    kill: () => {
+      if (!released && !conn.dead && conn.ws.readyState === WebSocket.OPEN) {
+        released = true;
+        try { conn.ws.send(JSON.stringify({ ch: cid, m: { type: 'release', keep: false } })); } catch (e) {}
+      }
+      conn.channels.delete(cid);
+    },
   };
 }
 function channelLocal(onMessage) {
@@ -404,7 +451,7 @@ function channelLocal(onMessage) {
   return { send: (m) => { ch.message(m).catch(() => {}); }, kill: () => { ch.close().catch(() => {}); } };
 }
 // 引擎发来的一张（service/channel.js 的 dom-snapshot）→ 边缘手里的一页。css 传最近一份（样式没变时引擎不重发）
-const shotOf = (m, css) => ({ path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType, live: Number(m.live) > 0 ? Math.round(Number(m.live)) : 0, timing: timingOf(m.timing), storageCaptured: (m.storageCaptured && typeof m.storageCaptured === 'object' && !Array.isArray(m.storageCaptured)) ? m.storageCaptured : null }); // live：这一页开过几条实时连接（只有个数，见 noteLive）；timing：各段用了多少毫秒（只有数，见 noteTiming）
+const shotOf = (m, css) => ({ path: m.path, title: m.title, html: m.html, css, docClass: m.docClass, docAttrs: m.docAttrs, docStyle: m.docStyle, bodyClass: m.bodyClass, bodyAttrs: m.bodyAttrs, bodyStyleAttr: m.bodyStyleAttr, docType: m.docType, sameAsEarly: m.sameAsEarly === true ? true : undefined, live: Number(m.live) > 0 ? Math.round(Number(m.live)) : 0, timing: timingOf(m.timing), storageCaptured: (m.storageCaptured && typeof m.storageCaptured === 'object' && !Array.isArray(m.storageCaptured)) ? m.storageCaptured : null }); // live：这一页开过几条实时连接（只有个数，见 noteLive）；timing：各段用了多少毫秒（只有数，见 noteTiming）
 function collect(job) {
   return new Promise((resolve, reject) => {
     const id = WORKER_PREFIX + newId(12);
@@ -472,6 +519,10 @@ function collect(job) {
       }
       if (m.type === 'sync-ready') {
         if (m.kept === true) job.stayed = true;
+        if (!checked && m.kept === true && m.unchanged === true && job.isReal === true) {
+          checked = true;
+          stats.precheckSkip = (stats.precheckSkip || 0) + 1;
+        }
         if (!checked) { chan.send({ type: 'collect', id: 0, wait: 200, now: PRECHECK_NOW ? true : undefined, skel: PRECHECK_SKEL ? true : undefined }); return; } // 访客手上是填好的页面：先拿他真实的页面对一对骨架再重放（页面没动过，那边不再拍，就是第一张）。RBI_PRECHECK_NOW 开着：页面动过就拍现在这一张，不等它静止
         if (job.actions.length) sendActions();
         else if (job.settle) chan.send({ type: 'collect', id: 1, wait: job.settle }); // 为抠样子重收的那一对：要求引擎多等一会儿页面静止
@@ -884,7 +935,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
     job.callsKey = roleOf(session) + '|' + shape(full.split('?')[0]);
     Object.assign(job, callLogLib.plan(callLog, job.callsKey, { long: QUIET_LONG_MS, short: QUIET_SHORT_MS, base: QUIET_MS }));
   }
-  if (early && (his || (BARE && !warm))) job.onEarly = (shot) => { early.job = job; try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME / RBI_EARLY_OPEN）：操作之后、或者打开之后头一张变了的样子交给要它的那一位（见 /rbi/act、/rbi/page）。净化不了的那一张就算了，照旧等停稳的。这一次收页记在 early 上：之后接着发的几张都在它名下（见 followNext）
+  if (early && (his || (BARE && !warm))) job.onEarly = (shot) => { early.job = job; const p = toPage(shot, full); p.catch(() => {}); job.earlyPagePromise = p; job.earlyRawHtml = shot.html; try { early.take(p); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME / RBI_EARLY_OPEN）：操作之后、或者打开之后头一张变了的样子交给要它的那一位（见 /rbi/act、/rbi/page）。净化不了的那一张就算了，照旧等停稳的。这一次收页记在 early 上：之后接着发的几张都在它名下（见 followNext）
   const mine = his ? keptPage(session) : null; // 他留着的那一页
   if (his) {
     job.keep = true;
@@ -904,6 +955,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
   }
   if (session && roles) job.record = new Map(); // 转发过的答复留给抠样子用（第一个来的人的那一页就是其中一份；只留在内存里）
   if (pre && list.length) job.precheck = pre;
+  job.isReal = real === true;
   job.againOk = PRECHECK_AGAIN && real === true && rehand !== true; // 对不上骨架时可以先让访客跟上（RBI_PRECHECK_AGAIN）：他手上那一页是边缘发给他的真页（见 heldReal），这一回也不是跟上以后再交来的那一回（那种再对不上就照旧给真实页面，不来回）
   if (rec) rec.job = job;
   let r, kept = null;
@@ -921,7 +973,12 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
   }
   if (his && session.skel) session.skel.delete(full); // 他现在看的是真实页面
   if (session && session.live === job) session.live = null;
-  const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {}, r.again ? { again: true } : {});
+  let builtPage = null;
+  if (r && r.sameAsEarly === true && job.earlyPagePromise && typeof r.html === 'string' && r.html === job.earlyRawHtml) {
+    try { builtPage = Object.assign({}, await job.earlyPagePromise); } catch (e) { builtPage = null; }
+  }
+  if (!builtPage) builtPage = await toPage(r, full);
+  const page = Object.assign(builtPage, r.drop ? { drop: true } : {}, r.again ? { again: true } : {});
   if (job.wrote) page.wrote = true;
   if (job.anonJar && job.anonJar.size > 0) Object.defineProperty(page, '_anonJar', { value: job.anonJar, enumerable: false });
   if (r && r.storageCaptured && Object.keys(r.storageCaptured).length > 0) Object.defineProperty(page, '_capturedStorage', { value: r.storageCaptured, enumerable: false }); // 这一下带着写操作、源站收下了：告诉他——固定脚本手里备着的几页都是写之前收的，不要了（见 public/rbi.js 的 apply）

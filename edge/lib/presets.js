@@ -43,11 +43,15 @@ const FAST = Object.freeze(Object.assign({}, SAFE, {
   RBI_OPTIMISTIC_UI: '1',
   RBI_KEEP_PAGE_MS: '90000',
   RBI_KEEP_PAGE_MAX: '16',
+  RBI_KEEP_HOT_MS: '10000',
+  RBI_PAGE_WATCH: '1',
+  RBI_SANITIZE_WORKERS: '1',
   RBI_CALLS_FILE: '1',
   RBI_CALLS_SOON: '1',
-  RBI_QUIET_MS: '180',
-  RBI_QUIET_LONG_MS: '450',
-  RBI_QUIET_SHORT_MS: '100',
+  RBI_QUIET_MS: '120',
+  RBI_QUIET_LONG_MS: '350',
+  RBI_QUIET_SHORT_MS: '60',
+  RBI_QUIET_LOCAL_MS: '45',
   RBI_WARM_PAGES: '2',
   RBI_WARM_PREPARE: '1',
   RBI_PREPARE_PAGE: '1',
@@ -59,7 +63,7 @@ const FAST = Object.freeze(Object.assign({}, SAFE, {
   RBI_EARLY_FRAME: '1',
   RBI_EARLY_OPEN: '1',
   RBI_EARLY_OPEN_PAGES_ONLY: '1',
-  RBI_EARLY_HOLD_MS: '40',
+  RBI_EARLY_HOLD_MS: '30',
   RBI_MORE_FRAMES: '24',
   RBI_STREAM_SSE: '1',
   RBI_TORN_SHARE: '10',
@@ -89,7 +93,9 @@ function applyPresets(env) {
   const preset = PRESETS[mode];
   if (!preset) throw new Error('RBI_UX_MODE must be one of: ' + Object.keys(PRESETS).join(', '));
   const out = Object.assign({}, src);
+  const explicitQuiet = src.RBI_QUIET_MS !== undefined && src.RBI_QUIET_MS !== '';
   for (const [k, v] of Object.entries(preset)) {
+    if (k === 'RBI_QUIET_LOCAL_MS' && explicitQuiet && (out[k] === undefined || out[k] === '')) continue;
     if (out[k] === undefined || out[k] === '') out[k] = v;
   }
   return out;
