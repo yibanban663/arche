@@ -29,6 +29,7 @@
   var TRACK_DOCS = DELTA_ON || KEEP_REAL;
   var OPTIMISTIC = META('rbi-optimistic') === '1';
   var SKEL_B64 = META('rbi-skel-b64') === '1';
+  var STREAM_SSE = META('rbi-stream') === '1';
   function b64url(s) { try { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } } // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：边缘开着，手上留着的、交回去的一串只有落到这一页以后做的——带他去别的页的那几步不留回手上（见 apply 的 onPage）
   var CSS_ONCE = META('rbi-css-once') === '1'; // 样式只走一趟（docs/EDGE.md“样式只走一趟”）：边缘开着，每次请求带上手上样式的记号（cssh）；记号一样的答复不带样式正文（见 call、apply）
   var myCssHash = CSS_ONCE ? (META('rbi-css') || null) : null; // 手上装的样式的记号：整页打开进来的文档里带着；页内换上来的答复带着样式正文时换成它的
@@ -264,10 +265,45 @@
   function followLater(s) {
     early++;
     settling = s;
+    if (STREAM_SSE && typeof window.EventSource === 'function') {
+      var es = new window.EventSource('/rbi/stream?follow=' + encodeURIComponent(s.token));
+      var gotAny = false;
+      var stop = function () { try { es.close(); } catch (e) {} if (settling === s) settling = null; };
+      es.addEventListener('frame', function (ev) {
+        gotAny = true;
+        if (queued || leaving) { stop(); return; }
+        var j = null; try { j = JSON.parse(ev.data); } catch (e) {}
+        if (!j || j.ok !== true || typeof j.html !== 'string') return;
+        if (busy) { s.j = j; lateSettled = s; return; }
+        if (docGen !== s.gen || version !== s.version) { stop(); return; }
+        try { apply(j, s.actions, 'push', undefined, s.from); } catch (e) {}
+        s.gen = docGen;
+      });
+      es.addEventListener('done', function (ev) {
+        stop();
+        if (queued || leaving) return;
+        var j = null; try { j = JSON.parse(ev.data); } catch (e) {}
+        if (!j || j.ok !== true || j.same === true || typeof j.html !== 'string') return;
+        if (busy) { s.j = j; lateSettled = s; return; }
+        settleFrame(s, j);
+      });
+      es.addEventListener('fail', function () { stop(); });
+      es.onerror = function () {
+        stop();
+        if (!gotAny && !queued && !leaving) {
+          call('/rbi/page', { follow: s.token, doc: DELTA_ON && s.doc ? s.doc : undefined }).then(function (o) {
+            if (expired(o.status) || queued || leaving || !o.j || o.j.ok !== true || o.j.same === true) return;
+            if (busy) { s.j = o.j; lateSettled = s; return; }
+            settleFrame(s, o.j);
+          }).catch(function () {});
+        }
+      };
+      return;
+    }
     call('/rbi/page', { follow: s.token, doc: DELTA_ON && s.doc ? s.doc : undefined }).then(function (o) {
       if (settling === s) settling = null;
       if (expired(o.status) || queued || leaving || !o.j || o.j.ok !== true || o.j.same === true || (typeof o.j.html !== 'string' && !(o.j.delta && typeof o.j.delta === 'object'))) return;
-      if (busy) { s.j = o.j; lateSettled = s; return; } // 手上还有一次没完（他又交了操作，正等着答复）：先留着，忙完了再放（见 next）。不能扔：扔了他就停在这一帧上了
+      if (busy) { s.j = o.j; lateSettled = s; return; }
       settleFrame(s, o.j);
     }).catch(function () { if (settling === s) settling = null; });
   }
@@ -285,8 +321,40 @@
   // 停稳的那一张（边缘先发了一帧：见 flush）：拿着票去要。和先发的一模一样（边缘只说一声 same）、没要到（票过期了、边缘那边收页出了错）：什么都不换，
   //   手上留着先发的那一张，也不提示——他看到的已经是操作之后的样子了。操作那一串照先发的那一回带：页面没换地方时它们还得留着（见 apply）
   function follow(token, actions, from) {
-    show(false); // 手上已经是换过的页面：进度条、忙的鼠标都收了（busy 还占着：后面的操作等停稳的那一张到了再发）
+    show(false);
     early++;
+    if (STREAM_SSE && typeof window.EventSource === 'function') {
+      return new Promise(function (resolve) {
+        var es = new window.EventSource('/rbi/stream?follow=' + encodeURIComponent(token));
+        var gotAny = false, finished = false;
+        var done = function () { if (finished) return; finished = true; try { es.close(); } catch (e) {} resolve(); };
+        es.addEventListener('frame', function (ev) {
+          gotAny = true;
+          if (queued || leaving) return done();
+          var j = null; try { j = JSON.parse(ev.data); } catch (e) {}
+          if (!j || j.ok !== true || typeof j.html !== 'string') return;
+          try { apply(j, actions, 'push', undefined, from); } catch (e) {}
+        });
+        es.addEventListener('done', function (ev) {
+          var j = null; try { j = JSON.parse(ev.data); } catch (e) {}
+          if (j && j.ok === true && j.same !== true && typeof j.html === 'string' && !queued && !leaving) {
+            try { apply(j, actions, 'push', undefined, from); } catch (e) {}
+          }
+          done();
+        });
+        es.addEventListener('fail', done);
+        es.onerror = function () {
+          if (finished) return;
+          try { es.close(); } catch (e) {}
+          if (gotAny || queued || leaving) return done();
+          call('/rbi/page', { follow: token, doc: TRACK_DOCS && myDoc ? myDoc : undefined }).then(function (o) {
+            if (!expired(o.status) && !queued && o.j && o.j.ok === true && o.j.same !== true) {
+              try { apply(o.j, actions, 'push', undefined, from); } catch (e) {}
+            }
+          }).catch(function () {}).finally(done);
+        };
+      });
+    }
     return call('/rbi/page', { follow: token, doc: TRACK_DOCS && myDoc ? myDoc : undefined }).then(function (o) { // 手上这一份的编号也带回去：停稳的那一张拿它当底比
       if (expired(o.status) || queued || !o.j || o.j.ok !== true || o.j.same === true) return;
       var again = moreOf(o.j); // 接着发（RBI_MORE_FRAMES）：这是中间的一帧，后面还有——换了以后拿着新票接着要

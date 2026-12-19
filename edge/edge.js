@@ -192,7 +192,8 @@ const FOLLOW_MS = 35000; // follow 这张票多久内有效（毫秒）：一次
 const THAW_VISIBLE = process.env.RBI_THAW_VISIBLE === '1'; // 留着的页解冻以后让它重新被看见（见 lib/capture.js 的 thaw）：解冻以后这一页在浏览器那里还是“看不见的”，要量过尺寸、走过动画帧才画出来的东西画不出来。缺省关，解冻和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const THAW_QUIET = process.env.RBI_THAW_QUIET === '1'; // 藏起来、重新被看见的那两下不让页面知道（见 lib/capture.js 的 quietWake）：要 THAW_VISIBLE 开着才有这两下。缺省关，页面照常收到 visibilitychange、focus 这些事件。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
 const PAGE_WATCH = process.env.RBI_PAGE_WATCH === '1'; // 在页面里看着、看够了当场拍（见 lib/capture.js 的 settleWatch）：缺省关，来回问、另发一条拍，和以前一样。引擎开在自己的进程里时从这里给；经收 DOM 的服务时那个服务读同一个环境变量
-const MORE_FRAMES = Math.min(6, Math.max(0, int('RBI_MORE_FRAMES', 0))); // 接着发：先发一帧以后最多再发几帧（0–6）。页面分几段画出来的，先发的那一帧之后每变一段、稳一会儿，再拍一张发出去，访客手上跟着一段一段出来；不给就是 0，只发头一张，和以前一模一样
+const MORE_FRAMES = Math.min(40, int('RBI_MORE_FRAMES', 0));
+const STREAM_SSE = process.env.RBI_STREAM_SSE === '1'; // AI 对话等长流式回复：用 SSE /rbi/stream 实时增量推送变化帧 // 接着发：先发一帧以后最多再发几帧（0–6）。页面分几段画出来的，先发的那一帧之后每变一段、稳一会儿，再拍一张发出去，访客手上跟着一段一段出来；不给就是 0，只发头一张，和以前一模一样
 const TYPE_PAUSE_ASKED = whole('RBI_TYPE_PAUSE_MS', 0), TYPE_PAUSE_MS = TYPE_PAUSE_ASKED >= 100 ? Math.min(5000, TYPE_PAUSE_ASKED) : 0; // 输入停顿：访客在框里输字，停了这么久就交给边缘（毫秒，100–5000；小于 100 的当没给）。不给：固定脚本停 0.7 秒才交，和以前一模一样；
                                                                                                                                                // 给了才在文档里写一行 rbi-type-pause，固定脚本照它计时，而且输入法还在组字的时候不计时、组完再计时（见 public/rbi.js 的输入）。缺省关
 const PREPARE_PAGE = process.env.RBI_PREPARE_PAGE === '1'; // 落页备真页：访客落在照样子填的一页上，固定脚本隔一小会儿叫边缘替他先收一页留着（POST /rbi/page { prepare }），
@@ -717,7 +718,7 @@ function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber 
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (BARE && !SITE.loginRequest && USER_WRITES ? '<meta name="rbi-bare-login" content="1">' : '') + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (PRECHECK_AGAIN ? '<meta name="rbi-precheck-again" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (OPTIMISTIC_UI ? '<meta name="rbi-optimistic" content="1">' : '') + (SKEL_B64 ? '<meta name="rbi-skel-b64" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (BARE && !SITE.loginRequest && USER_WRITES ? '<meta name="rbi-bare-login" content="1">' : '') + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (PRECHECK_AGAIN ? '<meta name="rbi-precheck-again" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (OPTIMISTIC_UI ? '<meta name="rbi-optimistic" content="1">' : '') + (SKEL_B64 ? '<meta name="rbi-skel-b64" content="1">' : '') + (STREAM_SSE ? '<meta name="rbi-stream" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -883,7 +884,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
     job.callsKey = roleOf(session) + '|' + shape(full.split('?')[0]);
     Object.assign(job, callLogLib.plan(callLog, job.callsKey, { long: QUIET_LONG_MS, short: QUIET_SHORT_MS, base: QUIET_MS }));
   }
-  if (early && his) job.onEarly = (shot) => { early.job = job; try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME / RBI_EARLY_OPEN）：操作之后、或者打开之后头一张变了的样子交给要它的那一位（见 /rbi/act、/rbi/page）。净化不了的那一张就算了，照旧等停稳的。这一次收页记在 early 上：之后接着发的几张都在它名下（见 followNext）
+  if (early && (his || (BARE && !warm))) job.onEarly = (shot) => { early.job = job; try { early.take(toPage(shot, full)); } catch (e) {} }; // 先发一帧（RBI_EARLY_FRAME / RBI_EARLY_OPEN）：操作之后、或者打开之后头一张变了的样子交给要它的那一位（见 /rbi/act、/rbi/page）。净化不了的那一张就算了，照旧等停稳的。这一次收页记在 early 上：之后接着发的几张都在它名下（见 followNext）
   const mine = his ? keptPage(session) : null; // 他留着的那一页
   if (his) {
     job.keep = true;
@@ -966,10 +967,11 @@ const follows = new Map(); // 票 → { sid, at, asking, page, job?, handed? }�
 const FOLLOW_MAX = 2;
 function followNote(session, token, asking, page, job, handed) {
   const now = Date.now();
+  const sid = session ? session.sid : 'anonymous';
   for (const [k, f] of follows) if (now - f.at > FOLLOW_MS) follows.delete(k);
-  const mine = [...follows].filter(([, f]) => f.sid === session.sid).sort((a, b) => a[1].at - b[1].at);
+  const mine = [...follows].filter(([, f]) => f.sid === sid).sort((a, b) => a[1].at - b[1].at);
   while (mine.length >= FOLLOW_MAX) follows.delete(mine.shift()[0]);
-  follows.set(token, { sid: session.sid, at: now, asking, page, job, handed: handed || 0 });
+  follows.set(token, { sid, at: now, asking, page, job, handed: handed || 0 });
 }
 // 拿着票来要（接着发开着时才有中间的那几张，RBI_MORE_FRAMES）：这一回收页里他还没拿过的头一帧先给；没有就等——停稳的那一张和下一帧谁先到算谁。
 //   新的帧来了（wakeFollows）等着的各自再看一眼。回 { frame }（中间的一帧，净化好了的）、{ got }（停稳的那一张）或 { err }
@@ -1075,7 +1077,7 @@ async function pageFor_(session, wanted, actions, pre, visitor, early, real, reh
     const out = await pageForBody(session, full, sp, held, list, pre, visitor, early, real, rehand);
     if (way === 'autolearn') {
       if (!manifest.pages[sp]) { manifest.pages[sp] = { n: 1, rules: {}, auto: true }; saveManifest(); }
-      if (roles && session) roles.noteReached(roleOf(session), sp);
+      if (roles && session && typeof roles.noteLinks === 'function') roles.noteLinks(roleOf(session), [sp]);
     }
     if (SELFHEAL) autoLearn.noteHealed(sp);
     return out;
@@ -1226,6 +1228,7 @@ async function fetchJson(session, url, held) {
   if (manifest.learn) { bump(manifest.rules, rule); saveManifest(); }
   const fh = { accept: 'application/json, */*' };
   if (session.token) fh.authorization = 'Bearer ' + session.token;
+  else if (Array.isArray(session.tokenSwaps) && session.tokenSwaps.length) fh.authorization = 'Bearer ' + session.tokenSwaps[0][1];
   if (session.cookies && session.cookies.size) fh.cookie = cookiejar.cookieHeader(session.cookies);
   const up = await upstream('GET', u.pathname + u.search, { headers: fh });
   if (up && up.rawSetCookies && up.rawSetCookies.length && session.cookies) cookiejar.parseSetCookies(up.rawSetCookies, session.cookies);
@@ -1673,7 +1676,7 @@ async function onProxyLogin(req, res, body) {
     if (sessions.size >= MAX_SESSIONS) { let oldest = null; for (const s of sessions.values()) if (!oldest || s.at < oldest.at) oldest = s; if (oldest) sessions.delete(oldest.sid); }
     const sid = WORKER_PREFIX + newId(24);
     const uname = String((json && (json.username || (json.user && json.user.username))) || b.username || 'user');
-    const role = String((json && (json.role || (json.user && json.user.role))) || b.role || '');
+    const role = String((json && (json.role || (json.user && json.user.role))) || b.role || 'user');
     const user = { username: uname, display_name: String((json && (json.display_name || (json.user && json.user.display_name))) || uname), role };
     const fake = token ? standin.standIn(token, user, { salt: uname }) : '';
     const claims = token ? standin.claimsOf(token) : null;
@@ -1925,6 +1928,54 @@ const server = http.createServer(async (req, res) => {
       pendingUploads.set(uploadId, { sid: session ? session.sid : 'anonymous', name, mime, b64, at: now });
       return sendJson(res, 200, { ok: true, uploadId, size: rawBytes });
     }
+        if (req.method === 'GET' && p === '/rbi/stream') {
+      const session = sessionOf(req);
+      const tok = String(u.searchParams.get('follow') || '');
+      const expectedSid = session ? session.sid : 'anonymous';
+      const f = (session || BARE) && tok.length <= 64 ? follows.get(tok) : null;
+      if (!f || f.sid !== expectedSid || f.used === true) return sendJson(res, 404, { ok: false, msg: 'no such follow' });
+      f.used = true;
+      follows.delete(tok);
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-store',
+        'connection': 'keep-alive',
+        'x-accel-buffering': 'no',
+        'x-content-type-options': 'nosniff',
+      });
+      let closed = false;
+      req.on('close', () => { closed = true; });
+      const writeEv = (ev, obj) => {
+        if (closed || res.writableEnded) return;
+        try { res.write('event: ' + ev + '\ndata: ' + JSON.stringify(obj) + '\n\n'); } catch (e) { closed = true; }
+      };
+      let lastPage = f.page;
+      try {
+        while (!closed) {
+          const next = await followNext(f);
+          if (closed) break;
+          if (next.err) { writeEv('fail', { ok: false }); break; }
+          if (next.frame) {
+            lastPage = next.frame;
+            if (session) noteSent(session, next.frame);
+            writeEv('frame', forScript({}, u, next.frame, { early: true }));
+            continue;
+          }
+          const got = next.got;
+          const same = !!(got && got.r && lastPage && pagePrint(got.r.html) === pagePrint(lastPage.html) && String(got.r.css || '') === String(lastPage.css || ''));
+          if (same) { stats.earlySame++; writeEv('done', { ok: true, same: true }); }
+          else if (got && got.r) {
+            if (session) noteSent(session, got.r);
+            writeEv('done', forScript({}, u, got.r));
+          } else {
+            writeEv('done', { ok: true, same: true });
+          }
+          break;
+        }
+      } catch (e) { writeEv('fail', { ok: false }); }
+      if (!res.writableEnded) res.end();
+      return;
+    }
     if (req.method === 'GET' && p === '/rbi/download') {
       const session = sessionOf(req);
       if (!session && !BARE) return sendJson(res, 401, { ok: false, msg: 'login required' });
@@ -2062,7 +2113,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (session && p === '/rbi/act' && session.warmAct) await session.warmAct.catch(() => {}); // 真点下来时先等预跑那一回完：接着用同一页，做过的不再做
       const openEarly = EARLY_OPEN && p === '/rbi/page' && session && !actions.length && !early && b.warm !== true && b.refresh !== true && b.prepare !== true && b.back !== true && typeof b.follow !== 'string'; // 打开一页也先发一帧（RBI_EARLY_OPEN）：他自己要一页、这一页要现收的那一回（预取来的、刷新、预取都不算）
-      const first = (EARLY_FRAME && p === '/rbi/act' && session && actions.length) || openEarly ? { take: null } : null; // 先发一帧的那一位（RBI_EARLY_FRAME / RBI_EARLY_OPEN，见 collectPage）：页内带着操作的、打开一页的
+      const first = (EARLY_FRAME && p === '/rbi/act' && (session || BARE) && actions.length) || openEarly ? { take: null } : null; // 先发一帧的那一位（RBI_EARLY_FRAME / RBI_EARLY_OPEN，见 collectPage）：页内带着操作的、打开一页的
       if (TYPE_STREAM && session && session.live && session.live.done !== true && session.live.earlyGiven === true) { const live = session.live; live.handOver(); await live.settled; if (KEEP_REAL && live.booked) await live.booked; } // 输字不等（RBI_TYPE_STREAM）：上一回先发的那一帧已经换上了、那一页还在等它静止——不等了，放开留给他，这一回接着用。接着用他留着的真页（RBI_KEEP_REAL）开着时再等上一回把他留着的那一页记好：那一回收完和记好差一刻，不等的话这一回读到的还是上一回之前的
       const real = KEEP_REAL && b.warm !== true && heldReal(session, b, want); // 他手上那一份是边缘发给他的真页、这一串都是在这一页上做的（接着用他留着的真页，RBI_KEEP_REAL；见 heldReal）
       const asking = pageFor(session, want, actions, pre, first, real, b.again === true);
