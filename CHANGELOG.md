@@ -1,3 +1,19 @@
+# v0.90.0
+
+高并发交互池化、跨子域与纯 localStorage SPA 零配置通用闭环、以及受控文件下载/上传通道。
+
+- **多 collector 水平池化与 `LIMIT` 队列退避重试（`edge/edge.js`、`edge/cluster.js`）**：
+  - 新增 `RBI_COLLECT_URLS=ws://c1:18136/ws,ws://c2:18136/ws,...`：按会话 ID 确定性哈希粘滞路由，留存冻页稳定命中同一 collector，单节点满载或不可达时自动故障转移到下一节点；
+  - `render(job)` 遇到 collector `LIMIT`/`BUSY` 不再直接向访客抛出 503，而是释放槽位并按退避抖动排队重试，彻底消除高并发点击下的 503 报错；
+  - 多副本集群按副本数自动收敛单 worker 并发额度（可用 `RBI_MAX_PAR_PER_WORKER` 覆盖），避免多 worker 叠加冲爆后端 collector。
+- **跨子域 API 白名单（`RBI_API_ORIGINS`，`edge/edge.js`、`service/collector.js`）**：
+  - 支持前后端分域架构（如 `app.example.com` 调用 `api.example.com`），显式白名单外仍严格 403 防 SSRF，且绝不把源站 Cookie 跨源发往 API 域。
+- **纯 `localStorage` JWT SPA 零配置登录接管（`lib/capture.js`、`service/channel.js`、`edge/edge.js`）**：
+  - 无 `site.js` 通用模式下，匿名登录表单触发页面写入任意自定义键名 JWT 到 `localStorage` 时，边缘自动捕获并替换为随机替身令牌（`xy_tok_*`），真令牌仅存边缘内存，回源 `Authorization` / `X-*` 时自动换回真令牌，访客浏览器只收到 HttpOnly `rbi_sid`。
+- **受控文件下载与上传通道（`GET /rbi/download`、`POST /rbi/upload`、`lib/input.js`、`edge/public/rbi.js`）**：
+  - 导出/下载链接通过 `/rbi/download` 使用边缘真凭证受控流式代理，强制 `Content-Disposition: attachment` + `nosniff` + `CSP: sandbox`，严禁内联执行且不泄露源站 `Set-Cookie`；
+  - `<input type="file">` 通过单次会话绑定令牌 `/rbi/upload`（限 10 MiB）转交隔离临时文件给真实 Puppeteer `uploadFile()`，`finally` 保证即刻清理。
+
 # v0.89.0
 
 通用零侵入反代能力闭环：通用指针拖拽与滚轮缩放、S2 自动入表与漂移自愈、用户手势写操作放行、零配置登录自动接管，以及多跳 SSO 重定向代理登录。
