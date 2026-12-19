@@ -13,7 +13,7 @@
 | E 回落与不中断 | 取不到页时给一页“稍后重试”；恢复、忙、超时、样子没了、重新起原来就有，用例钉住 | 0.51.0，`RBI_RETRY_PAGE` | `e2e/universal-fallback.test.js` | E3（网关停了）在产品那边；E5（源站出错时把状态码透传出去）要引擎把主文档的状态码报给边缘，没做 |
 | F 保护通用 | 路径隔离、风险升档这些在产品那边，不在引擎仓库 | — | — | — |
 | G 兼容矩阵 | 实时连接这一类量了，记一笔（引擎拦不住，只数着）；其余没做 | 0.53.0 | `e2e/universal-live.test.js` | 见下面 |
-| H 性能与容量 | 量过，六个数在 [ux-two-days.md](ux-two-days.md) | — | `unit/ux-metrics.test.js` | 首屏、点击到新页、并发三项没达到目标（两核的边缘每填一页约 59 毫秒 CPU） |
+| H 性能与容量 | 量过，六个数在 [ux-two-days.md](ux-two-days.md) | — | `unit/ux-metrics.test.js` | v0.88.0 已上线 S4 多副本粘滞集群（`edge/cluster.js`，4 副本 80 并发 P50=116ms）与 S1.3 乐观反馈；复杂写交互页仍受限于“不下发源站脚本”前提需走冻页/Chromium 池 |
 | I 安全与残留 | 原来就有 | — | `unit/clean.test.js`、`unit/policy.test.js`、`e2e/edge-main.test.js`（显示消息正文的页面不共用） | — |
 | J 观测与状态 | 一部分：`/rbi/admin/state` 有计数和每一页样子的状态；`tools/ux-metrics.js` 出走查的六个数 | — | `unit/ux-metrics.test.js` | 告警没有 |
 | L 降延迟 | 已有的：预取、按人短缓存、留着一个人的页、后台收样子给访客让路 | `RBI_PREFETCH` 等 | `e2e/edge-prefetch.test.js`、`e2e/edge-cache.test.js`、`e2e/edge-keep.test.js`、`unit/roles.test.js` | 见下面 |
@@ -25,7 +25,7 @@
 **G 兼容矩阵。** 清单列了七类站点。量过、看过代码，有两处对不上清单：
 
 - 没登录的人没有“样子”这一条路：每次打开都是收页（登录页谁都一样，收一次留 5 分钟；清单里标了“人人相同”的页 5 秒内给同一份）。公开的静态门户在这套做法里快不起来。
-- 实时连接：量出来引擎拦不住页面发起的 WebSocket——握手不经过请求拦截，是从引擎的浏览器直接连出去的（引擎代码里原来写着“直接断开”，不是这样）。0.53.0 起至少记一笔：计数、日志一行、清单上这一页的 `live`。怎么堵还没定（见 `CHANGELOG.md` 0.53.0）。清单要的是“显式声明，不静默降级”：声明还得人来写。
+- 实时连接：v0.88.0 已通过页面脚本层 + 本地出口代理（`lib/egress-proxy.js`）实现 WebSocket 双层封堵（`RBI_WS_BLOCK` 缺省开），真浏览器 E2E 实测源站收到 0 次握手，并保留 `live` 计数与清单记录。
 
 画布、上传下载这两类现在是什么表现还没有量过，量之前不下结论。
 

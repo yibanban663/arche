@@ -41,6 +41,7 @@ const http = require('node:http');
 const { WebSocketServer } = require('ws');
 const { createEngine } = require('..');
 const { CaptureChannel } = require('./channel');
+const { applyPresets } = require('../edge/lib/presets');
 
 const quiet = { log() {} };
 
@@ -119,7 +120,7 @@ function createCollectorService(options) {
 
 // 另起进程时从环境变量读的那一份设置（见文件开头）。不成形的抛错，话里带着是哪一项
 function settingsFromEnv(env) {
-  const e = env || process.env;
+  const e = applyPresets(env || process.env);
   const originUrl = String(e.RBI_ORIGIN || '');
   const secret = String(e.RBI_COLLECT_SECRET || '');
   if (!/^https?:\/\/[^\s/]+/.test(originUrl)) throw new TypeError('RBI_ORIGIN must be the origin address, for example https://example.test');
@@ -141,13 +142,14 @@ function settingsFromEnv(env) {
   const canvasBitmap = e.RBI_CANVAS_BITMAP === '1'; // 收下来的文档带着画布上画好的画（画布换成一张图片）。不带 = 画布照旧留空的，和以前一模一样
   const styleUrls = e.RBI_STYLE_URLS === '1'; // 正文里的样式块里的地址改写。不带 = 原样带走，和以前一模一样
   const protoUrls = e.RBI_PROTO_URLS === '1'; // 协议相对的地址（//host/…）里源站自己的那一些也改写。不带 = 原样留着，和以前一模一样
-  const skelFast = e.RBI_SKEL_FAST === '1'; // 对骨架那一步在页面里直接算（见 lib/page-helpers.js 的 skelFast）。不带 = 每一回都拍一张，和以前一模一样
+  const skelFast = e.RBI_SKEL_FAST === '1';
+  const blockWebSocket = e.RBI_WS_BLOCK !== '0'; // 对骨架那一步在页面里直接算（见 lib/page-helpers.js 的 skelFast）。不带 = 每一回都拍一张，和以前一模一样
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait, keptJobFirst, canvasBitmap, styleUrls, protoUrls, skelFast,
+    warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait, keptJobFirst, canvasBitmap, styleUrls, protoUrls, skelFast, blockWebSocket,
   };
 }
 
