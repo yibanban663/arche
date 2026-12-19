@@ -605,6 +605,14 @@ module.exports = function createRoleShapes(deps) {
       start();
     },
     dropAll: (why) => { S.shapes.clear(); S.links.clear(); S.go.clear(); S.lastBuild.clear(); S.stats.dropped++; D.log('shapes dropped:', String(why || '').slice(0, 40)); D.changed(); start(); },
+    dropPage: (sp) => {
+      let n = 0;
+      for (const [k] of S.shapes) {
+        if (k.split('\u0000')[1] === sp) { S.shapes.delete(k); n++; }
+      }
+      if (n) { S.stats.dropped += n; D.changed(); }
+      return n;
+    },
     // 存下来的这一份：v 是文件的版本。2：样子里的样式带着样式表正文（1：那时边缘不会去源站取，样式是空的）
     dump: () => ({ v: 2, shell: S.shell, shapes: [...S.shapes].filter(([, v]) => v.ok).map(([k, v]) => [k, v.shape]), links: [...S.links].map(([k, v]) => [k, [...v]]), go: [...S.go].map(([k, v]) => [k, v.to, v.hs]) }),
     state: () => {

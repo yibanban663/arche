@@ -293,6 +293,29 @@ function createCluster(options = {}) {
       }
       if (totalFilled > 0) merged.shapes.avgFillMs = Math.round(totalFillMs / totalFilled);
     }
+    const mergedCounters = {};
+    for (const r of results) {
+      if (r.json && r.json.counters && typeof r.json.counters === 'object') {
+        for (const [ck, cv] of Object.entries(r.json.counters)) {
+          mergedCounters[ck] = (mergedCounters[ck] || 0) + (Number(cv) || 0);
+        }
+      }
+    }
+    merged.counters = mergedCounters;
+    if (merged.observation && typeof merged.observation === 'object') {
+      const oList = results.map((r) => r.json && r.json.observation).filter(Boolean);
+      merged.observation.drifts = oList.reduce((a, x) => a + (Number(x.drifts) || 0), 0);
+      merged.observation.apis = Math.max(...oList.map((x) => Number(x.apis) || 0), 0);
+      merged.observation.pages = Math.max(...oList.map((x) => Number(x.pages) || 0), 0);
+    }
+    if (merged.heal && typeof merged.heal === 'object') {
+      const hList = results.map((r) => r.json && r.json.heal).filter(Boolean);
+      merged.heal.recovered = hList.reduce((a, x) => a + (Number(x.recovered) || 0), 0);
+      const staleSet = new Set();
+      for (const h of hList) for (const sp of (h.stalePages || [])) staleSet.add(sp);
+      merged.heal.stalePages = [...staleSet];
+      if (staleSet.size > 0) merged.heal.state = 'healing';
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(merged));
   }
@@ -315,7 +338,7 @@ function createCluster(options = {}) {
     const pathname = String(req.url || '/').split('?')[0];
     if (req.method === 'GET' && pathname === '/healthz') return handleHealthz(req, res);
     if (req.method === 'GET' && pathname === '/rbi/admin/state') return handleAdminState(req, res);
-    if (req.method === 'POST' && /^\/rbi\/admin\/(learn|per-person|share|forget|shell-check)$/.test(pathname)) return handleAdminBroadcast(req, res);
+    if (req.method === 'POST' && /^\/rbi\/admin\/(learn|per-person|share|forget|shell-check|observe)$/.test(pathname)) return handleAdminBroadcast(req, res);
 
     if (req.method === 'POST' && pathname === '/rbi/data') {
       let body;

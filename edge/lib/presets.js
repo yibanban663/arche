@@ -71,7 +71,15 @@ const FAST = Object.freeze(Object.assign({}, SAFE, {
   RBI_DELTA: '0',
 }));
 
-const PRESETS = Object.freeze({ safe: SAFE, compat: COMPAT, fast: FAST });
+const UNIVERSAL = Object.freeze(Object.assign({}, FAST, {
+  RBI_ZEROCONF: '1',
+  RBI_AUTOLEARN: '1',
+  RBI_SELFHEAL: '1',
+  RBI_USER_WRITES: '1',
+  RBI_PROXY_LOGIN: '1',
+}));
+
+const PRESETS = Object.freeze({ safe: SAFE, compat: COMPAT, fast: FAST, universal: UNIVERSAL });
 
 function applyPresets(env) {
   const src = env || process.env;
