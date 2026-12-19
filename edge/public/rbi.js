@@ -8,7 +8,8 @@
   //   ③ 把边缘给的新 DOM 换到页面上。
   // 登录页上只多做一件事：把用户名、密码交给边缘（/rbi/enter），之后的事都在边缘做。
   var META = function (name) { var m = document.querySelector('meta[name="' + name + '"]'); return m ? (m.getAttribute('content') || '') : ''; };
-  var LOGIN = META('rbi-mode') === 'login';
+  var BARE_LOGIN = META('rbi-bare-login') === '1';
+  var LOGIN = !BARE_LOGIN && META('rbi-mode') === 'login';
   var HELD = META('rbi-held') === '1'; // 空壳页面：只给看，不收操作
   var WARM = META('rbi-prefetch') === '1'; // 预取（docs/EDGE.md“预取”）：边缘开着，鼠标指着站内链接就先把那一页要来留着，点下去直接换上来
   var EAGER = META('rbi-prefetch-eager') === '1'; // 不等鼠标（docs/EDGE.md“预取”）：边缘开着，一页换上来就把这一页上的去处挨个要来备着（见 warmLinks）
@@ -715,15 +716,35 @@
     armClocks();
     if (EAGER) setTimeout(warmLinks, EAGER_GAP); // 不等鼠标：这一页换上来了，过一小会儿把这一页上的去处挨个要来备着（见 warmLinks）
     var catchUp = null; // 对不上骨架时先跟上（RBI_PRECHECK_AGAIN）：边缘说 again 的这一份换上了，这一串再交一回（见 next）。要的是发出去时那几个带着样子的操作——actions 是发给边缘的，不带样子（见 bare）；还排在手上最前面的就是它们
+    function byMarkUnique(mark) {
+      if (!mark) return null;
+      var hits = [];
+      var all = document.querySelectorAll('[data-xy-id]');
+      for (var i = 0; i < all.length; i++) {
+        if (clickOf(all[i]).mark === mark) { hits.push(all[i]); if (hits.length > 1) return null; }
+      }
+      return hits.length === 1 ? hits[0] : null;
+    }
+    function rematchClick(a) {
+      var el = byPath(a.path);
+      if (el && clickOf(el).mark === a.mark) return el;
+      return byMarkUnique(a.mark);
+    }
     if (PREAGAIN && j.again === true && same && onPage) {
       catchUp = [];
-      pending.slice(0, actions.length).forEach(function (a) { var el = a.kind === 'click' ? byPath(a.path) : null; if (a.kind === 'click' && (!el || clickOf(el).mark !== a.mark)) { lost++; return; } catchUp.push(a.kind === 'click' ? clickOf(el) : a); }); // 老位置上还得是他点的那个元素（标签、文字都一样）才再交，不然不替他点——和下面 rest 同一条规矩
+      pending.slice(0, actions.length).forEach(function (a) {
+        if (a.kind === 'drag' || a.kind === 'wheel') { catchUp.push(a); return; }
+        var el = a.kind === 'click' ? rematchClick(a) : null;
+        if (a.kind === 'click' && !el) { lost++; return; }
+        catchUp.push(a.kind === 'click' ? clickOf(el) : a);
+      });
     }
-    pending = onPage ? actions.slice() : []; // 这里的整理不算访客的新动作：version 不动。边缘说这些操作没有重放（给的是真实页面）：丢掉。这几步不是在这一页上做的：也不留（见 onPage）
+    pending = onPage ? actions.slice() : [];
     if (catchUp) { pending = catchUp; front = 0; againSend = catchUp.length > 0; }
     rest.forEach(function (a) {
-      var el = a.kind === 'click' ? byPath(a.path) : null; // 页面重新画过：老位置上还得是他点的那个元素（标签、文字都一样）才接着点，不然不替他点
-      if (a.kind === 'click' && (!el || clickOf(el).mark !== a.mark)) { lost++; return; }
+      if (a.kind === 'drag' || a.kind === 'wheel') { pending.push(a); return; }
+      var el = a.kind === 'click' ? rematchClick(a) : null;
+      if (a.kind === 'click' && !el) { lost++; return; }
       pending.push(a.kind === 'click' ? clickOf(el) : a);
     });
     if (!keep || pending.length === front) sent = version; // 没留下什么新的：不用再发一次
@@ -843,7 +864,156 @@
   }
 
   // ① 链接：有真实去处的站内链接 = 去那一页；没有去处的（#）是页面上另有用处的，重放这次点按
+
+  // ①-b 通用指针拖拽与画布平移（图视图 / SVG / Canvas / 滑块 / 节点拖拽）+ 滚轮缩放：
+  // 拖动过程中做本地纯 CSS 平移预览（0 源站 JS，收到真实快照后自然清除），松手后一次性交给边缘在留存 Chromium 中用 CDP 多步轨迹精准重放
+  var dragState = null;
+  var suppressClickUntil = 0;
+  function findDragSurface(node) {
+    var cur = node;
+    for (var depth = 0; cur && cur !== document.body && depth < 12; depth++, cur = cur.parentElement) {
+      if (cur.tagName && cur.tagName.toLowerCase() === 'svg') return cur;
+      if (cur.tagName === 'CANVAS') return cur;
+      if (cur.getAttribute && cur.getAttribute('draggable') === 'true') return cur;
+      var cls = typeof cur.className === 'string' ? cur.className : '';
+      if (/(?:react-flow|graph|canvas|viewport|cytoscape|panzoom|zoom|slider|splitter|resizer|board|draggable)/i.test(cls)) return cur;
+      try {
+        var cs = window.getComputedStyle(cur);
+        if (cs && (cs.cursor === 'grab' || cs.cursor === 'grabbing' || cs.cursor === 'move' || cs.cursor === 'ew-resize' || cs.cursor === 'ns-resize')) return cur;
+      } catch (e) {}
+    }
+    return null;
+  }
+  function findPreviewTarget(surface) {
+    if (!surface) return null;
+    if (surface.querySelector) {
+      var vp = surface.querySelector('.react-flow__viewport, [class*="viewport"], svg > g');
+      if (vp && vp.style) return vp;
+    }
+    return surface.style ? surface : null;
+  }
+  document.addEventListener('pointerdown', function (e) {
+    if (HELD || LOGIN || e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
+    var t = e.target;
+    if (!t || !t.tagName) return;
+    var tag = t.tagName.toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION' || t.isContentEditable) return;
+    var surface = findDragSurface(t);
+    var anchor = idOf(t) || (surface ? idOf(surface) : null);
+    if (!surface && !anchor) return;
+    dragState = {
+      pid: e.pointerId,
+      x1: e.clientX,
+      y1: e.clientY,
+      x2: e.clientX,
+      y2: e.clientY,
+      moved: false,
+      surface: surface,
+      previewEl: findPreviewTarget(surface),
+      origTransform: null,
+      anchor: anchor,
+      startedAt: Date.now(),
+    };
+  }, true);
+  document.addEventListener('pointermove', function (e) {
+    if (!dragState || e.pointerId !== dragState.pid) return;
+    dragState.x2 = e.clientX;
+    dragState.y2 = e.clientY;
+    var dx = dragState.x2 - dragState.x1;
+    var dy = dragState.y2 - dragState.y1;
+    var dist = Math.hypot(dx, dy);
+    if (!dragState.moved) {
+      if (dist < (dragState.surface ? 6 : 16)) return;
+      // 非画布区域如果用户在划词复制，不劫持为拖拽
+      var sel = window.getSelection ? window.getSelection() : null;
+      if (!dragState.surface && sel && !sel.isCollapsed) { dragState = null; return; }
+      dragState.moved = true;
+      if (dragState.previewEl) {
+        dragState.origTransform = dragState.previewEl.style.transform || '';
+        dragState.previewEl.style.willChange = 'transform';
+      }
+      if (dragState.surface && dragState.surface.style) dragState.surface.style.userSelect = 'none';
+    }
+    if (dragState.moved) {
+      if (dragState.surface) { try { e.preventDefault(); } catch (x) {} }
+      if (dragState.previewEl) {
+        dragState.previewEl.style.transform = (dragState.origTransform ? dragState.origTransform + ' ' : '') + 'translate(' + Math.round(dx) + 'px,' + Math.round(dy) + 'px)';
+      }
+    }
+  }, { capture: true, passive: false });
+  function finishDrag(e, cancelled) {
+    if (!dragState || (e && e.pointerId !== dragState.pid)) return;
+    var st = dragState;
+    dragState = null;
+    if (cancelled || !st.moved) {
+      if (st.previewEl && st.origTransform !== null) { st.previewEl.style.transform = st.origTransform; st.previewEl.style.willChange = ''; }
+      return;
+    }
+    suppressClickUntil = Date.now() + 350;
+    var dx = Math.round(st.x2 - st.x1);
+    var dy = Math.round(st.y2 - st.y1);
+    var vw = window.innerWidth || 1280;
+    var vh = window.innerHeight || 800;
+    var a = {
+      kind: 'drag',
+      dx: dx,
+      dy: dy,
+      rx1: Math.max(0, Math.min(1, st.x1 / vw)),
+      ry1: Math.max(0, Math.min(1, st.y1 / vh)),
+      rx2: Math.max(0, Math.min(1, st.x2 / vw)),
+      ry2: Math.max(0, Math.min(1, st.y2 / vh)),
+      steps: Math.max(8, Math.min(28, Math.ceil(Math.hypot(dx, dy) / 22))),
+    };
+    if (st.anchor && st.anchor.getBoundingClientRect) {
+      var b = st.anchor.getBoundingClientRect();
+      if (b.width > 0 && b.height > 0) {
+        a.ox = Math.max(0, Math.min(1, (st.x1 - b.left) / b.width));
+        a.oy = Math.max(0, Math.min(1, (st.y1 - b.top) / b.height));
+      }
+      var pth = pathOf(st.anchor);
+      if (pth) a.path = pth;
+      var xyId = st.anchor.getAttribute && st.anchor.getAttribute('data-xy-id');
+      if (xyId && /^\d+$/.test(xyId)) a.id = Number(xyId);
+    }
+    act(a);
+  }
+  document.addEventListener('pointerup', function (e) { finishDrag(e, false); }, true);
+  document.addEventListener('pointercancel', function (e) { finishDrag(e, true); }, true);
+
+  // 画布滚轮缩放（仅在图视图/画布容器内或按住 Ctrl/Meta 缩放时拦截，不影响普通页面上下滚动）
+  var wheelTimer = null, wheelAcc = null;
+  document.addEventListener('wheel', function (e) {
+    if (HELD || LOGIN) return;
+    var surface = findDragSurface(e.target);
+    if (!surface && !e.ctrlKey && !e.metaKey) return;
+    try { e.preventDefault(); } catch (x) {}
+    var anchor = idOf(e.target) || (surface ? idOf(surface) : null);
+    var vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+    if (!wheelAcc) {
+      wheelAcc = { kind: 'wheel', dx: 0, dy: 0, rx: Math.max(0, Math.min(1, e.clientX / vw)), ry: Math.max(0, Math.min(1, e.clientY / vh)) };
+      if (anchor && anchor.getBoundingClientRect) {
+        var b = anchor.getBoundingClientRect();
+        if (b.width > 0 && b.height > 0) {
+          wheelAcc.ox = Math.max(0, Math.min(1, (e.clientX - b.left) / b.width));
+          wheelAcc.oy = Math.max(0, Math.min(1, (e.clientY - b.top) / b.height));
+        }
+        var pth = pathOf(anchor);
+        if (pth) wheelAcc.path = pth;
+        var xyId = anchor.getAttribute && anchor.getAttribute('data-xy-id');
+        if (xyId && /^\d+$/.test(xyId)) wheelAcc.id = Number(xyId);
+      }
+    }
+    wheelAcc.dx += e.deltaX || 0;
+    wheelAcc.dy += e.deltaY || 0;
+    clearTimeout(wheelTimer);
+    wheelTimer = setTimeout(function () {
+      var w = wheelAcc; wheelAcc = null;
+      if (w && (Math.abs(w.dx) >= 1 || Math.abs(w.dy) >= 1)) act(w);
+    }, 120);
+  }, { capture: true, passive: false });
+
   document.addEventListener('click', function (e) {
+    if (Date.now() < suppressClickUntil) { e.preventDefault(); e.stopPropagation(); return; }
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     var t = e.target;
     var a = t && t.closest ? t.closest('a') : null;

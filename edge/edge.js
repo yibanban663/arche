@@ -27,6 +27,7 @@ const { CaptureChannel } = require('../service/channel');
 const shapeLib = require('./lib/shape');
 const standin = require('./lib/standin');
 const cookiejar = require('./lib/cookiejar');
+const { createAutoLearner } = require('./lib/autolearn');
 const pagecalls = require('./lib/pagecalls');
 const perturbLib = require('./lib/perturb');
 const clean = require('./lib/clean');
@@ -82,6 +83,11 @@ function siteConfig(s, bare) {
 // 带着模块时和原来一样，这个开关不起别的作用
 const ZEROCONF = process.env.RBI_ZEROCONF === '1';
 const PROXY_LOGIN = process.env.RBI_PROXY_LOGIN === '1';
+const AUTOLEARN = process.env.RBI_AUTOLEARN === '1'; // S2.2 首访自动入表（仅限同源只读 GET，排除登出/改密，带限速）
+const SELFHEAL = process.env.RBI_SELFHEAL === '1'; // S2.3 漂移检测与自愈（外壳/JSON 形态变化时自动失效旧模板并冷却重收）
+const USER_WRITES = process.env.RBI_USER_WRITES === '1'; // 通用反向代理模式：真实访客手势（/rbi/act）触发的同源写请求允许透传（永不入静态自动清单、不共享、写后清缓存）
+const SSO_ORIGINS = new Set(String(process.env.RBI_SSO_ORIGINS || '').split(',').map((s) => { try { return new URL(s.trim()).origin; } catch (e) { return ''; } }).filter(Boolean));
+const autoLearn = createAutoLearner({ healCooldownMs: Number(process.env.RBI_HEAL_COOLDOWN_MS || 30000) || 30000 });
 let SITE, BARE = false; // BARE：这一次就是没有模块、只给了回源地址
 try {
   if (!process.env.RBI_SITE) {
@@ -240,7 +246,7 @@ function safePath(wanted) {
 //   pages  给过的页面（按形态）与它用到的接口；rules  转过的接口（按“方法 + 形态”）；assets  页面、样式里引用到的资源
 //   share  操作员标成“人人相同”的页面：跨账号也给同一份（缺省一个都没有，见 /rbi/admin/share）
 //   perPerson  操作员标成“按人收”的页面形态：有样子也不用，照常为每个人收（两个账号核对不过的页这样退回去，见 /rbi/admin/per-person）
-let manifest = { learn: true, learnedAt: null, pages: {}, rules: {}, assets: {}, share: {}, perPerson: {} };
+let manifest = { learn: !AUTOLEARN, learnedAt: null, pages: {}, rules: {}, assets: {}, share: {}, perPerson: {} };
 let haveManifest = false;
 try {
   const j = JSON.parse(fs.readFileSync(MANIFEST_FILE, 'utf8'));
@@ -272,7 +278,13 @@ const roleOf = (session) => String((session && ((session.nav && session.nav.fp) 
 function pageAllowed(session, p, reach) {
   const sp = shape(p);
   if (SITE.held.includes(sp) || sp === SITE.loginPath || manifest.learn) return true; // 侦察模式：每页都给，照着学
-  if (!manifest.pages[sp]) return false;
+  if (!manifest.pages[sp]) {
+    if (AUTOLEARN && (session || BARE) && reach && autoLearn.canLearnPage(sp, manifest)) {
+      log('autolearn: first visit admitted:', sp.slice(0, 80));
+      return 'autolearn';
+    }
+    return false;
+  }
   if (!session || !roles) return true;
   if (sp === SITE.homePath) return true; // 登录后落地的那一页每个角色都给：照常为他收一页，顺手抠这个角色的样子
   const role = roleOf(session);
@@ -409,6 +421,8 @@ function collect(job) {
       const msgs = [];
       todo.forEach((a, i) => { // 后面还有一步的，这一步的最后一条消息上带 more：这一步带出来的数据请求都回来了再做下一步（见 service/channel.js）
         const one = a.kind === 'key' ? [{ type: 'key', key: a.key, text: a.text }, { type: 'key', key: a.key, action: 'up' }]
+          : a.kind === 'drag' ? [{ type: 'dom', kind: 'drag', path: a.path, id: a.path ? undefined : a.id, ox: a.ox, oy: a.oy, dx: a.dx, dy: a.dy, rx1: a.rx1, ry1: a.ry1, rx2: a.rx2, ry2: a.ry2, steps: a.steps }]
+          : a.kind === 'wheel' ? [{ type: 'dom', kind: 'wheel', path: a.path, id: a.path ? undefined : a.id, ox: a.ox, oy: a.oy, rx: a.rx, ry: a.ry, dx: a.dx, dy: a.dy }]
           : [{ type: 'dom', kind: a.kind, path: a.path, id: a.path ? undefined : a.id, value: a.value, html: a.html }]; // 有结构位置就用位置，引擎照它找元素
         if (i < todo.length - 1) one[one.length - 1].more = true;
         msgs.push(...one);
@@ -676,7 +690,7 @@ function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber 
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (PRECHECK_AGAIN ? '<meta name="rbi-precheck-again" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (OPTIMISTIC_UI ? '<meta name="rbi-optimistic" content="1">' : '') + (SKEL_B64 ? '<meta name="rbi-skel-b64" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (BARE && !SITE.loginRequest && USER_WRITES ? '<meta name="rbi-bare-login" content="1">' : '') + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (PRECHECK_AGAIN ? '<meta name="rbi-precheck-again" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (OPTIMISTIC_UI ? '<meta name="rbi-optimistic" content="1">' : '') + (SKEL_B64 ? '<meta name="rbi-skel-b64" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -802,7 +816,8 @@ function keptDone(job, full, list, landed, dropped, handed) {
 // warm（见 warmPage）：这一次不是访客要的，是替他先收着备用的。收的是同一个人、同一个会话的页，但他这会儿还看着别的页：
 //   不留页（留着他现在看着的那一个）、不动“他现在看的是哪一页”、不动骨架；接口个数、给抠样子用的照常记
 async function collectPage(session, full, anonymous, held, list, rec, pre, why, warm, early, real, rehand) { // real：他手上那一份是边缘发给他的真页（见 heldReal；RBI_KEEP_REAL 开着才算数）
-  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, cookies: session && session.cookies ? session.cookies : null, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
+  const anonJar = (anonymous && BARE && USER_WRITES && list.length > 0) ? new Map() : null;
+  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, cookies: (session && session.cookies) ? session.cookies : anonJar, anonJar, hasActions: list.length > 0, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: session ? SITE.storage(session) : {} };
   const his = !!session && !warm; // 他自己要的这一页
   if (his && list.length) { session.live = job; job.booked = new Promise((r) => { job.bookDone = r; }); } // 输字不等：他带着操作的这一回收完之前，又交了新的操作的话这一回要让路（见下面 /rbi/act、collect 的 handOver）。booked：这一回把他留着的那一页记好了（让路的那一位等的是这个，见 /rbi/act）
   if (warm) { job.speculative = true; job.entry = warm; }
@@ -850,7 +865,8 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
   if (his && session.skel) session.skel.delete(full); // 他现在看的是真实页面
   if (session && session.live === job) session.live = null;
   const page = Object.assign(await toPage(r, full), r.drop ? { drop: true } : {}, r.again ? { again: true } : {});
-  if (job.wrote) page.wrote = true; // 这一下带着写操作、源站收下了：告诉他——固定脚本手里备着的几页都是写之前收的，不要了（见 public/rbi.js 的 apply）
+  if (job.wrote) page.wrote = true;
+  if (job.anonJar && job.anonJar.size > 0) Object.defineProperty(page, '_anonJar', { value: job.anonJar, enumerable: false }); // 这一下带着写操作、源站收下了：告诉他——固定脚本手里备着的几页都是写之前收的，不要了（见 public/rbi.js 的 apply）
   job.page = page;
   if (ROLE_FP && session && !String(session.user.role || '')) { // 登录结果里没有说角色的：拿这一页导航的样子当他所在的组（见 lib/navfp.js）。还没有组的，页上有导航就分；有了的，看到链接更多的导航才换
     const nav = navfp.nextGroup(navfp.navFingerprint(page.html, shape), session.nav);
@@ -998,7 +1014,15 @@ async function pageFor_(session, wanted, actions, pre, visitor, early, real, reh
   const list = held ? [] : actions || [];
   const way = pageAllowed(session, full.split('?')[0], !list.length); // 不带操作的才是“打开一页”：只有这种可能走直达兜底
   if (!way) throw new Fail(404, 'not offered');
-  try { return await pageForBody(session, full, sp, held, list, pre, visitor, early, real, rehand); }
+  try {
+    const out = await pageForBody(session, full, sp, held, list, pre, visitor, early, real, rehand);
+    if (way === 'autolearn') {
+      if (!manifest.pages[sp]) { manifest.pages[sp] = { n: 1, rules: {}, auto: true }; saveManifest(); }
+      if (roles && session) roles.noteReached(roleOf(session), sp);
+    }
+    if (SELFHEAL) autoLearn.noteHealed(sp);
+    return out;
+  }
   catch (e) { if (way === 'reach') roles.reachFailed(roleOf(session), sp); throw e; } // 走了直达兜底的这一次没收成：这一页不算他走过的，过一段再试
 }
 async function pageForBody(session, full, sp, held, list, pre, visitor, early, real, rehand) {
@@ -1266,6 +1290,33 @@ function cleanActions(list) {
   for (const a of list.slice(0, 40)) {
     if (!a || typeof a !== 'object') continue;
     if (a.kind === 'key') { if (KEYS.has(a.key)) out.push({ kind: 'key', key: a.key, text: a.key === 'Enter' ? '\r' : undefined }); continue; }
+    if (a.kind === 'drag') {
+      const clamp = (v, lo, hi) => (typeof v === 'number' && Number.isFinite(v)) ? Math.max(lo, Math.min(hi, v)) : undefined;
+      const one = { kind: 'drag' };
+      if (typeof a.path === 'string' && /^\d{1,6}(\/\d{1,6}){0,60}$/.test(a.path)) one.path = a.path;
+      else if (Number.isInteger(a.id) && a.id >= 0 && a.id <= 1e9) one.id = a.id;
+      const ox = clamp(a.ox, 0, 1), oy = clamp(a.oy, 0, 1);
+      const dx = clamp(a.dx, -4000, 4000), dy = clamp(a.dy, -4000, 4000);
+      const rx1 = clamp(a.rx1, 0, 1), ry1 = clamp(a.ry1, 0, 1), rx2 = clamp(a.rx2, 0, 1), ry2 = clamp(a.ry2, 0, 1);
+      if (ox !== undefined) one.ox = ox; if (oy !== undefined) one.oy = oy;
+      if (dx !== undefined && dy !== undefined) { one.dx = Math.round(dx); one.dy = Math.round(dy); }
+      if (rx1 !== undefined && ry1 !== undefined) { one.rx1 = rx1; one.ry1 = ry1; }
+      if (rx2 !== undefined && ry2 !== undefined) { one.rx2 = rx2; one.ry2 = ry2; }
+      if (Number.isInteger(a.steps)) one.steps = Math.max(2, Math.min(28, a.steps));
+      if ((one.dx !== undefined && one.dy !== undefined) || (one.rx1 !== undefined && one.rx2 !== undefined)) out.push(one);
+      continue;
+    }
+    if (a.kind === 'wheel') {
+      const clamp = (v, lo, hi) => (typeof v === 'number' && Number.isFinite(v)) ? Math.max(lo, Math.min(hi, v)) : undefined;
+      const one = { kind: 'wheel', dx: Math.round(clamp(a.dx, -2400, 2400) || 0), dy: Math.round(clamp(a.dy, -2400, 2400) || 0) };
+      if (typeof a.path === 'string' && /^\d{1,6}(\/\d{1,6}){0,60}$/.test(a.path)) one.path = a.path;
+      else if (Number.isInteger(a.id) && a.id >= 0 && a.id <= 1e9) one.id = a.id;
+      const ox = clamp(a.ox, 0, 1), oy = clamp(a.oy, 0, 1), rx = clamp(a.rx, 0, 1), ry = clamp(a.ry, 0, 1);
+      if (ox !== undefined) one.ox = ox; if (oy !== undefined) one.oy = oy;
+      if (rx !== undefined) one.rx = rx; if (ry !== undefined) one.ry = ry;
+      if (one.dx !== 0 || one.dy !== 0) out.push(one);
+      continue;
+    }
     if (!KINDS.has(a.kind)) continue;
     const one = { kind: a.kind };
     if (typeof a.path === 'string' && /^\d{1,6}(\/\d{1,6}){0,60}$/.test(a.path)) one.path = a.path;
@@ -1298,6 +1349,8 @@ async function answerData(jobId, call) {
   else if (manifest.learn) { /* 侦察：都放行 */ }
   else if (manifest.rules[key]) { /* 全局清单 */ }
   else if (getish && pagecalls.allows(manifest, pageKey, key)) { /* 这一页在侦察时自己请求过 */ }
+  else if (AUTOLEARN && getish && !job.held && !job.replay && autoLearn.canLearnRule(manifest)) { job.autoLearnedRules = job.autoLearnedRules || new Set(); job.autoLearnedRules.add(key); }
+  else if (USER_WRITES && !getish && !job.held && !job.replay && job.hasActions && !autoLearn.isDangerousPath(u.pathname)) { /* 通用模式：访客显式手势触发的同源非危险写操作放行，绝不入静态清单 */ }
   else why = 'not in the manifest';
   if (why) { stats.denied++; stats.deniedBy[why] = (stats.deniedBy[why] || 0) + 1; if (job.denied !== undefined) job.denied++; return { deny: true, status: 403, why }; } // 被拒的按原因计数（原因是固定的一种叫法）
   const ch = (call && call.headers) || {};
@@ -1314,6 +1367,23 @@ async function answerData(jobId, call) {
   if (process.env.RBI_DEBUG === '1') { let shapeKeys = ''; try { shapeKeys = up.headers['content-type'].includes('json') ? Object.keys(JSON.parse(up.body.toString('utf8'))).join(',').slice(0, 80) : ''; } catch (e) { shapeKeys = 'non-json'; } log('call', key, up.status, up.body.length, shapeKeys); }
   if (!job.held && job.rules && getish) job.rules.add(key); // 这一页这一次转过的读接口：收页结束时记到页名下（见 recordPageCalls）。写的不记：按页放行本来就只认读的，记下来也只是噪声
   if (OFFERED && job.owner && /^(GET|HEAD)$/.test(method) && up.status === 200 && /json/i.test(String(up.headers['content-type'] || ''))) offered.json(job.owner, out); // 编号不用人写：转给他的答复里像编号的值，是这个站交给他的
+  if ((AUTOLEARN || SELFHEAL) && !job.held && getish && up.status < 500) {
+    const obs = autoLearn.observeApi({ page: pageKey, rule: key, status: up.status, contentType: up.headers['content-type'], size: out.length, bodyBuf: up.status === 200 ? out : null });
+    if (obs.sensitive && !manifest.perPerson[pageKey]) {
+      manifest.perPerson[pageKey] = { on: true, at: new Date().toISOString(), reason: 'sensitive-key' };
+      saveManifest();
+      log('autolearn: page marked per-person due to sensitive JSON key:', pageKey.slice(0, 80));
+    }
+    if (obs.drifted && SELFHEAL) {
+      log('selfheal: JSON schema drift detected:', key.slice(0, 80), 'affected=' + (obs.affectedPages || []).length);
+      if (roles && typeof roles.dropPage === 'function') for (const ap of obs.affectedPages || []) roles.dropPage(ap);
+    }
+    if (AUTOLEARN && job.autoLearnedRules && job.autoLearnedRules.has(key) && up.status < 400 && autoLearn.canLearnRule(manifest)) {
+      bump(manifest.rules, key, { lastStatus: up.status, auto: true });
+      if (pageKey) { if (!manifest.pages[pageKey]) manifest.pages[pageKey] = { n: 1, rules: {} }; if (!manifest.pages[pageKey].rules) manifest.pages[pageKey].rules = {}; manifest.pages[pageKey].rules[key] = { n: 1, auto: true }; }
+      saveManifest();
+    }
+  }
   if (manifest.learn && !job.held && getish) { // 侦察：读的同时记进全局清单。写的不记——写操作始终不进自动放行表：侦察时照旧转（见上面“侦察：都放行”），学完以后它不在清单里，照旧不转
     bump(manifest.rules, key, { lastStatus: up.status });
     saveManifest();
@@ -1372,6 +1442,41 @@ async function onEnter(req, res, body) {
 }
 
 
+
+// 允许源站与显式白名单 SSO IdP（RBI_SSO_ORIGINS）之间的受控回源请求（专供多跳 SSO 代理登录使用，严防 SSRF）
+function upstreamUrl(method, targetUrl, { headers = {}, body, timeoutMs = UPSTREAM_TIMEOUT_MS, maxBytes = 4 * 1024 * 1024 } = {}) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(targetUrl); } catch (e) { return resolve(null); }
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || (u.origin !== ORIGIN.origin && !SSO_ORIGINS.has(u.origin))) return resolve(null);
+    let settled = false;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const data = body === undefined || body === null ? null : Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+    const h = Object.assign({}, headers);
+    if (data) h['content-length'] = data.length;
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request({ hostname: u.hostname, port: u.port || (u.protocol === 'https:' ? 443 : 80), method, path: u.pathname + u.search, headers: h }, (res) => {
+      const ct = String(res.headers['content-type'] || '');
+      const chunks = [];
+      let size = 0;
+      res.on('data', (c) => { size += c.length; if (size > maxBytes) { res.destroy(); finish(null); } else chunks.push(c); });
+      res.on('end', () => finish({
+        status: res.statusCode,
+        url: u.href,
+        origin: u.origin,
+        headers: { 'content-type': ct || 'application/octet-stream', ...(res.headers.location ? { location: String(res.headers.location) } : {}) },
+        rawSetCookies: Array.isArray(res.headers['set-cookie']) ? res.headers['set-cookie'].slice() : (res.headers['set-cookie'] ? [String(res.headers['set-cookie'])] : []),
+        body: Buffer.concat(chunks),
+      }));
+      res.on('error', () => finish(null));
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('upstream timeout')));
+    req.on('error', () => finish(null));
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
 // ---------- 协议级代理登录（Cookie / 表单 / SSO 回调，不需要为每个站手写 site.js）----------
 // 边缘代访客向源站提交登录请求，把源站返回的 Set-Cookie（和可选的 Bearer token）截留在边缘内存，
 // 绝不把源站 Cookie 下发给访客浏览器，只发边缘自己的 HttpOnly rbi_sid。
@@ -1401,9 +1506,40 @@ async function onProxyLogin(req, res, body) {
     }
   }
   stats.enter++;
-  const up = await upstream(method, loginPath, { headers: payload !== undefined ? { 'content-type': ct, accept: 'application/json, text/html, */*' } : { accept: 'application/json, text/html, */*' }, body: payload });
+  // 支持多跳 SSO 重定向链（App → 302 IdP → 302 App callback → 302 landing）：每跳按 origin 隔离 Cookie 罐，绝不跨源泄露 IdP Cookie，也不下发给访客
+  const maxRedirects = b.followRedirects === false ? 0 : Math.min(6, Math.max(0, Number(b.maxRedirects !== undefined ? b.maxRedirects : 5) || 0));
+  const jarsByOrigin = new Map();
+  const jarOf = (org) => { let j = jarsByOrigin.get(org); if (!j) { j = new Map(); jarsByOrigin.set(org, j); } return j; };
+  let curUrl = new URL(loginPath, ORIGIN.origin).href;
+  let curMethod = method;
+  let curBody = payload;
+  let curCt = ct;
+  let up = null;
+  let hops = 0;
+  let finalRedirectOnOrigin = null;
+  for (let step = 0; step <= maxRedirects; step++) {
+    const curOrigin = new URL(curUrl).origin;
+    const reqHdrs = { accept: 'application/json, text/html, */*' };
+    if (curBody !== undefined) reqHdrs['content-type'] = curCt;
+    const ck = cookiejar.cookieHeader(jarOf(curOrigin));
+    if (ck) reqHdrs.cookie = ck;
+    up = await upstreamUrl(curMethod, curUrl, { headers: reqHdrs, body: curBody });
+    if (!up) break;
+    hops++;
+    if (up.rawSetCookies && up.rawSetCookies.length) cookiejar.parseSetCookies(up.rawSetCookies, jarOf(curOrigin));
+    const isRedir = up.status >= 300 && up.status < 400 && up.headers && up.headers.location;
+    if (!isRedir) break;
+    let nextUrl;
+    try { nextUrl = new URL(up.headers.location, curUrl); } catch (e) { break; }
+    if (nextUrl.origin === ORIGIN.origin) finalRedirectOnOrigin = nextUrl.pathname + nextUrl.search;
+    if (step === maxRedirects) break;
+    if (nextUrl.origin !== ORIGIN.origin && !SSO_ORIGINS.has(nextUrl.origin)) break;
+    if (curOrigin === ORIGIN.origin && nextUrl.origin === ORIGIN.origin && jarOf(ORIGIN.origin).size > 0 && !/callback|sso|auth|login/i.test(nextUrl.pathname)) break;
+    if (up.status === 301 || up.status === 302 || up.status === 303) { curMethod = 'GET'; curBody = undefined; }
+    curUrl = nextUrl.href;
+  }
   if (!up) { stats.enterFail++; return sendJson(res, 502, { ok: false, msg: '' }); }
-  const jar = cookiejar.parseSetCookies(up.rawSetCookies || [], new Map());
+  const jar = jarOf(ORIGIN.origin);
   let json = null;
   try { json = JSON.parse(up.body.toString('utf8')); } catch (e) { json = null; }
   const token = (json && typeof (json.token || json.access_token) === 'string' && (json.token || json.access_token)) || '';
@@ -1418,8 +1554,9 @@ async function onProxyLogin(req, res, body) {
     sessions.set(sid, { sid, token: token || null, cookies: jar, fake, claims, user, owner: uname, at: Date.now(), skel: new Map() });
     res.setHeader('set-cookie', 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000));
     let nextPath = SITE.homePath || '/';
-    if (up.headers && up.headers.location && /^\/[^/\\]/.test(up.headers.location)) nextPath = up.headers.location;
-    return sendJson(res, 200, { ok: true, to: nextPath, authMode: jar.size > 0 ? 'cookie' : 'bearer', cookiesCaptured: jar.size, user: { display_name: user.display_name, role: user.role } });
+    if (finalRedirectOnOrigin && /^\//.test(finalRedirectOnOrigin)) nextPath = finalRedirectOnOrigin;
+    else if (up.headers && up.headers.location && /^\/[^/\\]/.test(up.headers.location)) nextPath = up.headers.location;
+    return sendJson(res, 200, { ok: true, to: nextPath, authMode: jar.size > 0 ? 'cookie' : 'bearer', hops, cookiesCaptured: jar.size, user: { display_name: user.display_name, role: user.role } });
   }
   stats.enterFail++;
   return sendJson(res, up.status === 429 ? 429 : 200, { ok: false, status: up.status, msg: '' });
@@ -1548,7 +1685,29 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/rbi/admin/')) {
       const givenAdmin = String(req.headers['x-admin-secret'] || req.headers['x-collect-secret'] || '');
       if (!givenAdmin || givenAdmin !== ADMIN_SECRET) return sendJson(res, 403, { ok: false });
-      if (p === '/rbi/admin/state' && req.method === 'GET') return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, calls: callLog.state(), shapes: roles ? roles.state() : null });
+      if (p === '/rbi/admin/state' && req.method === 'GET') { const al = autoLearn.state(); return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, calls: callLog.state(), shapes: roles ? roles.state() : null, observation: al.observation, heal: al.heal }); }
+      if (p === '/rbi/admin/observe' && req.method === 'POST') {
+        const b = await readJson(req, 16384);
+        const method = String(b.method || 'GET').toUpperCase();
+        const rawPath = String(b.path || '');
+        const sp = /^\//.test(rawPath) ? shape(rawPath.split(/[?#]/)[0]) : '';
+        const pageSp = typeof b.page === 'string' && /^\//.test(b.page) ? shape(b.page.split(/[?#]/)[0]) : sp;
+        let shellChanged = false, obs = null;
+        if (b.shellHash) shellChanged = autoLearn.noteShellChange(b.shellHash);
+        if (sp && /^(GET|HEAD|OPTIONS)$/.test(method)) {
+          obs = autoLearn.observeApi({ page: pageSp, rule: method + ' ' + sp, status: Number(b.status) || 200, contentType: b.contentType, size: Number(b.size) || 0, schemaHash: b.schemaHash });
+          if (AUTOLEARN && !autoLearn.isDangerousPath(pageSp) && autoLearn.canLearnRule(manifest) && Number(b.status) >= 200 && Number(b.status) < 400) {
+            bump(manifest.rules, method + ' ' + sp, { lastStatus: Number(b.status) || 200, auto: true });
+            if (pageSp && !manifest.pages[pageSp] && autoLearn.canLearnPage(pageSp, manifest)) manifest.pages[pageSp] = { n: 1, rules: {} };
+            saveManifest();
+          }
+        }
+        if ((shellChanged || (obs && obs.drifted)) && SELFHEAL && roles && typeof roles.dropPage === 'function') {
+          if (shellChanged) { roles.setShell(String(b.shellHash)); }
+          else if (obs && obs.affectedPages) { for (const ap of obs.affectedPages) roles.dropPage(ap); }
+        }
+        return sendJson(res, 200, { ok: true, shellChanged, drifted: !!(obs && obs.drifted), ...autoLearn.state() });
+      }
       if (p === '/rbi/admin/learn' && req.method === 'POST') {
         const b = await readJson(req, 4096);
         manifest.learn = b.on === true;
@@ -1751,7 +1910,15 @@ const server = http.createServer(async (req, res) => {
         noteSent(session, got.r);
         if (d) return sendBuffer(res, req, 200, Buffer.from(deltaJson(got.r, d)), JSON_HEADERS, packOf);
       } else if (session && got && got.r) noteSent(session, got.r);
-      const full = textFor(b, u, got); return sendBuffer(res, req, 200, full.body, JSON_HEADERS, full.gz);
+      let actHeaders = JSON_HEADERS;
+      if (!session && BARE && USER_WRITES && got && got.r && got.r._anonJar && got.r._anonJar.size > 0) {
+        const sid = WORKER_PREFIX + newId(24);
+        const user = { username: 'user', display_name: 'user', role: 'user' };
+        sessions.set(sid, { sid, token: '', cookies: got.r._anonJar, fake: newId(18), user, owner: 'u:' + sid.slice(0, 12), at: Date.now() });
+        actHeaders = Object.assign({}, JSON_HEADERS, { 'set-cookie': 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000) });
+        log('zeroconf: promoted anonymous login to edge session, cookies=' + got.r._anonJar.size);
+      }
+      const full = textFor(b, u, got); return sendBuffer(res, req, 200, full.body, actHeaders, full.gz);
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { ok: false });
     if (p === '/favicon.ico') { res.writeHead(204, { 'cache-control': 'public, max-age=604800' }); return res.end(); } // 没有图标：让浏览器记着一个星期，别每次整页打开都来问

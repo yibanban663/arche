@@ -363,7 +363,11 @@ async function startStack(opts) {
   if (o.protoUrls) env.RBI_PROTO_URLS = '1'; else delete env.RBI_PROTO_URLS; // o.protoUrls 没有协议的地址（//host/…）里源站自己的也改写（RBI_PROTO_URLS，缺省关；引擎开在边缘自己进程里时边缘读它，经收 DOM 的服务时这里建引擎直接给）
   if (o.precheckAgain) env.RBI_PRECHECK_AGAIN = '1'; else delete env.RBI_PRECHECK_AGAIN;
   if (o.optimisticUi) env.RBI_OPTIMISTIC_UI = '1'; else delete env.RBI_OPTIMISTIC_UI;
-  if (o.uxMode) env.RBI_UX_MODE = String(o.uxMode); else delete env.RBI_UX_MODE; // o.precheckAgain 对不上骨架时先让访客跟上（RBI_PRECHECK_AGAIN，缺省关；只给边缘）
+  if (o.uxMode) env.RBI_UX_MODE = String(o.uxMode); else delete env.RBI_UX_MODE;
+  if (o.autolearn) env.RBI_AUTOLEARN = '1'; else delete env.RBI_AUTOLEARN;
+  if (o.selfheal) env.RBI_SELFHEAL = '1'; else delete env.RBI_SELFHEAL;
+  if (o.userWrites) env.RBI_USER_WRITES = '1'; else delete env.RBI_USER_WRITES;
+  if (o.ssoOrigins) env.RBI_SSO_ORIGINS = String(o.ssoOrigins); else delete env.RBI_SSO_ORIGINS; // o.precheckAgain 对不上骨架时先让访客跟上（RBI_PRECHECK_AGAIN，缺省关；只给边缘）
   if (!o.goLearn) delete env.RBI_GO; // o.goLearn 导航学习放宽（RBI_GO，缺省关）：任何页都把骨架带回，按人收的页也能学“点了只是去另一页”
   if (!o.actWarm) delete env.RBI_ACT_PREFETCH; // o.actWarm 动作预取（RBI_ACT_PREFETCH，缺省关）：鼠标停在可点元素上先预跑这一下
   if (!o.siteIds) delete env.SITE_IDS;
