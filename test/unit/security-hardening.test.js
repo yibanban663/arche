@@ -178,6 +178,9 @@ test('FAST preset enables kept-page TTL 90s, act prefetch, optimistic UI, tighte
   assert.equal(fast.RBI_QUIET_LOCAL_MS, '45');
   assert.equal(fast.RBI_PAGE_WATCH, '1');
   assert.equal(fast.RBI_SANITIZE_WORKERS, '1');
+  assert.equal(fast.RBI_LOCAL_VIEWPORT, '1');
+  assert.equal(fast.RBI_CLICK_FILTER, '1');
+  assert.equal(fast.RBI_SWR_CACHE, '1');
   assert.equal(fast.RBI_DELTA, '0');
 });
 

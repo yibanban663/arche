@@ -28,6 +28,9 @@
   var KEEP_REAL = META('rbi-keep-real') === '1';
   var TRACK_DOCS = DELTA_ON || KEEP_REAL;
   var OPTIMISTIC = META('rbi-optimistic') === '1';
+  var LOCAL_VP = META('rbi-local-viewport') === '1';
+  var CLICK_FILTER = META('rbi-click-filter') === '1';
+  var SWR_CACHE = META('rbi-swr-cache') === '1';
   var SKEL_B64 = META('rbi-skel-b64') === '1';
   var STREAM_SSE = META('rbi-stream') === '1';
   function b64url(s) { try { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } } // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：边缘开着，手上留着的、交回去的一串只有落到这一页以后做的——带他去别的页的那几步不留回手上（见 apply 的 onPage）
@@ -148,6 +151,113 @@
   // 手上在忙：顶上一条细的进度条，鼠标指着哪儿都是“忙”。看得出这一下交出去了、还在等（以前只有那一条细线，接着点的都被丢掉）
 
   var optRule = null, barTimer = null, earlyClicks = 0, earlyDown = null;
+  var localPans = 0, localZooms = 0, ignoredClicks = 0, swrHits = 0, selBeforeDown = '';
+  var silentReq = false, swrPendingKey = null, swrActiveKey = null;
+  var swrMap = Object.create(null), swrOrder = [], SWR_MAX = 12, SWR_TTL = 30000;
+  var vpStates = Object.create(null);
+  var LAYOUT_RESET_RE = /重新布局|查看全图|适应画布|重置视图|复位|fit\s*view|reset\s*view|auto\s*layout|center\s*view/i;
+  function swrClear() { swrMap = Object.create(null); swrOrder.length = 0; swrPendingKey = null; }
+  function swrPut(key, snap) {
+    if (!SWR_CACHE || !key || !snap || typeof snap.html !== 'string') return;
+    if (!swrMap[key]) {
+      swrOrder.push(key);
+      if (swrOrder.length > SWR_MAX) delete swrMap[swrOrder.shift()];
+    }
+    swrMap[key] = { at: Date.now(), j: snap };
+  }
+  function swrGet(key) {
+    if (!SWR_CACHE || !key) return null;
+    var ent = swrMap[key];
+    if (!ent) return null;
+    if (Date.now() - ent.at > SWR_TTL) { delete swrMap[key]; return null; }
+    return ent;
+  }
+  function snapshotCurrentForSwr(key) {
+    if (!SWR_CACHE || !key || !document.body) return;
+    try {
+      var clone = document.body.cloneNode(true);
+      var rm = clone.querySelectorAll('[data-rbi-bar],[data-rbi-note]');
+      for (var i = 0; i < rm.length; i++) if (rm[i].parentNode) rm[i].parentNode.removeChild(rm[i]);
+      var pend = clone.querySelectorAll('[data-rbi-pending],[data-rbi-opt-active]');
+      for (var j = 0; j < pend.length; j++) { pend[j].removeAttribute('data-rbi-pending'); pend[j].removeAttribute('aria-busy'); pend[j].removeAttribute('data-rbi-opt-active'); }
+      swrPut(key, { ok: true, path: base, title: document.title, html: clone.innerHTML, cssh: myCssHash || undefined, held: HELD });
+    } catch (e) {}
+  }
+  function parseTransformStr(str) {
+    var x = 0, y = 0, s = 1;
+    if (!str || str === 'none') return { x: 0, y: 0, s: 1 };
+    var mm = /^matrix\(([^)]+)\)/i.exec(str.trim());
+    if (mm) {
+      var p = mm[1].split(/[\s,]+/).map(Number);
+      if (p.length >= 6 && Number.isFinite(p[0]) && Number.isFinite(p[4]) && Number.isFinite(p[5])) {
+        return { x: p[4], y: p[5], s: Math.hypot(p[0], p[1]) || 1 };
+      }
+    }
+    var mt = /translate(?:3d)?\(\s*([-0-9.]+)(?:px)?(?:[\s,]+([-0-9.]+)(?:px)?)?/i.exec(str);
+    if (mt) { x = parseFloat(mt[1]) || 0; y = parseFloat(mt[2]) || 0; }
+    var ms = /scale\(\s*([-0-9.]+)/i.exec(str);
+    if (ms) { var sv = parseFloat(ms[1]); if (Number.isFinite(sv) && sv > 0.05) s = sv; }
+    return { x: x, y: y, s: s };
+  }
+  function readVpTransform(el, isSvgG) {
+    if (isSvgG) return parseTransformStr(el.getAttribute('transform') || '');
+    var inline = el.style && el.style.transform;
+    if (inline && inline !== 'none') return parseTransformStr(inline);
+    try { return parseTransformStr(window.getComputedStyle(el).transform); } catch (e) { return { x: 0, y: 0, s: 1 }; }
+  }
+  function writeVpTransform(el, isSvgG, st) {
+    if (isSvgG) {
+      el.setAttribute('transform', 'translate(' + st.x.toFixed(1) + ',' + st.y.toFixed(1) + ') scale(' + st.s.toFixed(4) + ')');
+    } else {
+      el.style.transformOrigin = '0 0';
+      el.style.transform = 'translate(' + st.x.toFixed(1) + 'px, ' + st.y.toFixed(1) + 'px) scale(' + st.s.toFixed(4) + ')';
+    }
+  }
+  function vpKeyOf(el) {
+    return base + '|' + (el.id || pathOf(el) || String((el.className && typeof el.className === 'string') ? el.className : 'vp').slice(0, 48));
+  }
+  function findLocalViewport(surface, startTarget) {
+    if (!LOCAL_VP || !surface) return null;
+    if (startTarget && startTarget.closest && startTarget.closest('[draggable="true"],[role="slider"],[role="separator"],input,textarea,select')) return null;
+    var scope = (surface.closest && (surface.closest('.react-flow, .react-flow__renderer') || surface.closest('[class*="graph"],[class*="panzoom"]'))) || surface;
+    var el = null;
+    if (surface.matches && surface.matches('.react-flow__viewport')) el = surface;
+    if (!el && scope.querySelector) {
+      el = scope.querySelector('.react-flow__viewport') || scope.querySelector('[class*="viewport"]:not(canvas):not(img),[class*="panzoom"]:not(canvas):not(img)');
+      if (!el && scope.parentElement && scope.parentElement !== document.body) {
+        el = scope.parentElement.querySelector('.react-flow__viewport, [class*="viewport"]:not(canvas):not(img)');
+      }
+      if (!el) {
+        var g = scope.querySelector('svg > g[transform]');
+        if (g) el = g;
+      }
+    }
+    if (!el && surface.tagName && surface.tagName.toUpperCase() === 'SVG' && surface.querySelector) {
+      el = surface.querySelector('g[transform]');
+    }
+    if (!el) return null;
+    var tg = String(el.tagName || '').toUpperCase();
+    if (tg === 'CANVAS' || tg === 'IMG') return null;
+    var isSvgG = tg === 'G' && el.namespaceURI === 'http://www.w3.org/2000/svg';
+    return { el: el, isSvgG: isSvgG, key: vpKeyOf(el), host: el.parentElement || scope };
+  }
+  function reapplyLocalViewports() {
+    if (!LOCAL_VP) return;
+    var keys = Object.keys(vpStates);
+    if (!keys.length) return;
+    var cands = document.querySelectorAll('.react-flow__viewport,[class*="viewport"]:not(canvas):not(img),[class*="panzoom"]:not(canvas):not(img),svg > g[transform]');
+    for (var i = 0; i < cands.length; i++) {
+      var el = cands[i], k = vpKeyOf(el), st = vpStates[k];
+      if (!st) continue;
+      var isSvgG = String(el.tagName || '').toUpperCase() === 'G' && el.namespaceURI === 'http://www.w3.org/2000/svg';
+      writeVpTransform(el, isSvgG, st);
+    }
+  }
+  function clearLocalViewportsForPage(pageBase) {
+    var pref = (pageBase || base) + '|';
+    var keys = Object.keys(vpStates);
+    for (var i = 0; i < keys.length; i++) if (keys[i].indexOf(pref) === 0) delete vpStates[keys[i]];
+  }
   function isNavOrTab(el) {
     if (!el || !el.getAttribute) return false;
     var role = String(el.getAttribute('role') || '').toLowerCase();
@@ -242,7 +352,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, optimistic: OPTIMISTIC, optimisticMarks: optimisticMarks, earlyClicks: earlyClicks, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, optimistic: OPTIMISTIC, optimisticMarks: optimisticMarks, earlyClicks: earlyClicks, localPans: localPans, localZooms: localZooms, ignoredClicks: ignoredClicks, swrHits: swrHits, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -255,7 +365,8 @@
   function act(a) { collectInputs(); clearTimeout(typeTimer); if (a.path === null) return; pending.push(a); version++; flush(); } // 点按自己就把输入一起带走：输入的停顿计时用不着了
   function flush() {
     if (busy || leaving || HELD || !pending.length) return;
-    busy = true; show(true);
+    busy = true;
+    if (!silentReq) show(true);
     var from = base; // 这串操作是在哪一页上做的（输字不等、接着用他留着的真页时后面换上来的帧要知道，见 settleFrame）
     var actions = pending.map(bare);
     sent = version;
@@ -404,7 +515,19 @@
     var kept = back ? null : takeWarmed(p); // 预取来的那一页还在、还能用：就是它，不用再要（浏览器的前进、后退不算：那是要回到刚离开的那一页）
     if (kept && CSS_ONCE && typeof kept.j.css !== 'string' && kept.j.cssh !== myCssHash) kept = null; // 样式只走一趟开着时：预取来的那一页没带样式正文，取它以后他去过样式不一样的别的页——放不上去，照常去要
     if (kept) { apply(kept.j, [], nav, kept.j.skel); refresh(p, kept); if (PREPARE_ON && kept.j.real !== true) prepare(p); return; }
-    busy = true; show(true);
+    var navKey = 'nav:' + p.split('#')[0];
+    snapshotCurrentForSwr('nav:' + base.split('#')[0]);
+    var swrHit = !back ? swrGet(navKey) : null;
+    swrPendingKey = navKey;
+    if (swrHit) {
+      swrHits++;
+      silentReq = true;
+      try { swap(swrHit.j.html, false); document.title = swrHit.j.title || document.title; reapplyLocalViewports(); } catch (e) {}
+      busy = true;
+    } else {
+      silentReq = false;
+      busy = true; show(true);
+    }
     call('/rbi/page?path=' + encodeURIComponent(p) + (back ? '&back=1' : '')).then(function (o) {
       if (expired(o.status)) return;
       if (queued) return; // 他又要去别处了：这一页换上来马上就得换掉，不换了
@@ -418,6 +541,7 @@
   // 一次请求完了：先去排队的那一页；没有的话，发出去之后访客又做了什么就接着发
   function next() {
     busy = false;
+    silentReq = false;
     if (leaving) return;
     var q = queued;
     if (q) { queued = null; go(q.p, q.nav, q.back); return; }
@@ -798,6 +922,18 @@
       window.scrollTo(0, 0);
     }
     document.title = j.title || document.title;
+    if (same) reapplyLocalViewports(); else clearLocalViewportsForPage(from);
+    if (j.wrote === true) { swrClear(); }
+    else if (SWR_CACHE && !j.drop && !j.again && typeof j.html === 'string') {
+      var cacheKey = swrPendingKey || ('nav:' + String(j.path || base).split('#')[0]);
+      swrActiveKey = cacheKey;
+      if (!j.early) {
+        swrPut(cacheKey, { ok: true, path: j.path || base, title: j.title, html: j.html, cssh: j.cssh || myCssHash || undefined, held: j.held });
+        swrPendingKey = null;
+      }
+    } else if (!j.early) {
+      swrPendingKey = null;
+    }
     armClocks();
     if (EAGER) setTimeout(warmLinks, EAGER_GAP); // 不等鼠标：这一页换上来了，过一小会儿把这一页上的去处挨个要来备着（见 warmLinks）
     var catchUp = null; // 对不上骨架时先跟上（RBI_PRECHECK_AGAIN）：边缘说 again 的这一份换上了，这一串再交一回（见 next）。要的是发出去时那几个带着样子的操作——actions 是发给边缘的，不带样子（见 bare）；还排在手上最前面的就是它们
@@ -990,6 +1126,7 @@
     return true;
   }
   document.addEventListener('pointerdown', function (e) {
+    try { var _s = window.getSelection && window.getSelection(); selBeforeDown = _s && !_s.isCollapsed ? String(_s.toString() || '') : ''; } catch (x) { selBeforeDown = ''; }
     if (HELD || LOGIN || e.button !== 0 || e.isPrimary === false || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     var t = e.target;
     if (!t || !t.tagName) return;
@@ -1017,16 +1154,33 @@
         var earlyEl = idOf(t);
         while (earlyEl && !(earlyEl instanceof HTMLElement) && earlyEl !== document.body) earlyEl = earlyEl.parentElement;
         if (isSafeEarlyControl(earlyEl)) {
+          var eTxt = String((earlyEl.getAttribute('aria-label') || '') + ' ' + (earlyEl.textContent || '')).trim().slice(0, 60);
+          if (LOCAL_VP && LAYOUT_RESET_RE.test(eTxt)) clearLocalViewportsForPage(base);
           earlyDown = { el: earlyEl, at: Date.now() };
           earlyClicks++;
+          var ea = clickOf(earlyEl);
+          var tabKey = 'tab:' + base + '|' + ea.path + '|' + ea.mark;
+          if (swrActiveKey && swrActiveKey !== tabKey) snapshotCurrentForSwr(swrActiveKey);
+          else if (!swrActiveKey) snapshotCurrentForSwr('nav:' + base.split('#')[0]);
+          var tabHit = swrGet(tabKey);
+          swrPendingKey = tabKey;
+          if (tabHit) {
+            swrHits++;
+            silentReq = true;
+            try { swap(tabHit.j.html, true); reapplyLocalViewports(); } catch (x) {}
+            act(ea);
+            return;
+          }
           markPending(earlyEl);
-          act(clickOf(earlyEl));
+          act(ea);
           return;
         }
       }
     }
+    var localVp = findLocalViewport(surface, t);
     var anchor = idOf(t) || (surface ? idOf(surface) : null);
     if (!surface && !anchor) return;
+    var vpInit = localVp ? (vpStates[localVp.key] ? Object.assign({}, vpStates[localVp.key]) : readVpTransform(localVp.el, localVp.isSvgG)) : null;
     dragState = {
       pid: e.pointerId,
       x1: e.clientX,
@@ -1035,7 +1189,10 @@
       y2: e.clientY,
       moved: false,
       surface: surface,
-      previewEl: findPreviewTarget(surface),
+      localVp: localVp,
+      vpInit: vpInit,
+      vpCur: vpInit ? Object.assign({}, vpInit) : null,
+      previewEl: localVp ? localVp.el : findPreviewTarget(surface),
       origTransform: null,
       anchor: anchor,
       startedAt: Date.now(),
@@ -1054,7 +1211,10 @@
       var sel = window.getSelection ? window.getSelection() : null;
       if (!dragState.surface && sel && !sel.isCollapsed) { dragState = null; return; }
       dragState.moved = true;
-      if (dragState.previewEl) {
+      if (dragState.localVp) {
+        try { if (dragState.surface && dragState.surface.setPointerCapture) dragState.surface.setPointerCapture(e.pointerId); } catch (x) {}
+        if (!dragState.localVp.isSvgG) dragState.localVp.el.style.willChange = 'transform';
+      } else if (dragState.previewEl) {
         dragState.origTransform = dragState.previewEl.style.transform || '';
         dragState.previewEl.style.willChange = 'transform';
       }
@@ -1062,7 +1222,10 @@
     }
     if (dragState.moved) {
       if (dragState.surface) { try { e.preventDefault(); } catch (x) {} }
-      if (dragState.previewEl) {
+      if (dragState.localVp && dragState.vpInit) {
+        dragState.vpCur = { x: dragState.vpInit.x + dx, y: dragState.vpInit.y + dy, s: dragState.vpInit.s };
+        writeVpTransform(dragState.localVp.el, dragState.localVp.isSvgG, dragState.vpCur);
+      } else if (dragState.previewEl) {
         dragState.previewEl.style.transform = (dragState.origTransform ? dragState.origTransform + ' ' : '') + 'translate(' + Math.round(dx) + 'px,' + Math.round(dy) + 'px)';
       }
     }
@@ -1071,6 +1234,18 @@
     if (!dragState || (e && e.pointerId !== dragState.pid)) return;
     var st = dragState;
     dragState = null;
+    if (st.localVp) {
+      try { if (st.surface && st.surface.releasePointerCapture && e) st.surface.releasePointerCapture(e.pointerId); } catch (x) {}
+      if (!st.localVp.isSvgG && st.localVp.el && st.localVp.el.style) st.localVp.el.style.willChange = '';
+      if (cancelled || !st.moved) {
+        if (cancelled && st.vpInit) writeVpTransform(st.localVp.el, st.localVp.isSvgG, st.vpInit);
+        return;
+      }
+      if (st.vpCur) vpStates[st.localVp.key] = st.vpCur;
+      localPans++;
+      suppressClickUntil = Date.now() + 100;
+      return;
+    }
     if (cancelled || !st.moved) {
       if (st.previewEl && st.origTransform !== null) { st.previewEl.style.transform = st.origTransform; st.previewEl.style.willChange = ''; }
       return;
@@ -1113,6 +1288,20 @@
     var surface = findDragSurface(e.target);
     if (!surface && !e.ctrlKey && !e.metaKey) return;
     try { e.preventDefault(); } catch (x) {}
+    var localVp = findLocalViewport(surface, e.target);
+    if (localVp) {
+      var cur = vpStates[localVp.key] ? Object.assign({}, vpStates[localVp.key]) : readVpTransform(localVp.el, localVp.isSvgG);
+      var factor = Math.exp(-(e.deltaY || 0) * 0.0018);
+      var ns = Math.max(0.15, Math.min(4.0, cur.s * factor));
+      var hb = localVp.host && localVp.host.getBoundingClientRect ? localVp.host.getBoundingClientRect() : { left: 0, top: 0 };
+      var mx = e.clientX - hb.left, my = e.clientY - hb.top;
+      var ratio = ns / cur.s;
+      var nextSt = { x: mx - (mx - cur.x) * ratio, y: my - (my - cur.y) * ratio, s: ns };
+      vpStates[localVp.key] = nextSt;
+      writeVpTransform(localVp.el, localVp.isSvgG, nextSt);
+      localZooms++;
+      return;
+    }
     var anchor = idOf(e.target) || (surface ? idOf(surface) : null);
     var vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
     if (!wheelAcc) {
@@ -1166,16 +1355,64 @@
       return;
     }
     if (HELD) return;
-    var el = idOf(t);
+    // 本次手势刚划词选中文本时不触发误点击加载（不影响早先残留选区后正常点按钮）
+    var sel = window.getSelection ? window.getSelection() : null;
+    var selNow = sel && !sel.isCollapsed ? String(sel.toString() || '').trim() : '';
+    if (selNow && selNow !== selBeforeDown.trim() && !(t && t.closest && t.closest('button,a,[role="button"],[role="tab"],[role="menuitem"]'))) { ignoredClicks++; return; }
+    var el = null;
+    if (CLICK_FILTER && document.querySelector('[data-xy-clk="1"]')) {
+      // 通用可交互元素解析：优先匹配服务端探针 data-xy-clk / 原生语义 / role / tabindex / cursor:pointer / 图谱节点
+      var cur = t;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (cur.nodeType === 1) {
+          var tg0 = String(cur.tagName || '').toUpperCase();
+          var role0 = String((cur.getAttribute && cur.getAttribute('role')) || '').toLowerCase();
+          var cls0 = typeof cur.className === 'string' ? cur.className : '';
+          var isClk = (cur.getAttribute && cur.getAttribute('data-xy-clk') === '1')
+            || tg0 === 'BUTTON' || tg0 === 'A' || tg0 === 'SUMMARY' || tg0 === 'OPTION' || tg0 === 'SELECT' || tg0 === 'INPUT' || tg0 === 'TEXTAREA' || tg0 === 'LABEL'
+            || /^(?:button|tab|menuitem|menuitemcheckbox|menuitemradio|link|option|treeitem|checkbox|switch|radio|combobox|listbox|slider|spinbutton|row|gridcell)$/.test(role0)
+            || (cur.hasAttribute && cur.hasAttribute('tabindex'))
+            || /react-flow__node/.test(cls0);
+          if (!isClk && cur instanceof HTMLElement) {
+            try { var cs0 = window.getComputedStyle(cur); if (cs0 && cs0.cursor === 'pointer') isClk = true; } catch (x) {}
+          }
+          if (isClk) {
+            // 跳过空画布底板（react-flow__pane）避免点空白画布触发无意义加载
+            if (/react-flow__pane/.test(cls0) && cur.getAttribute('data-xy-clk') !== '1') { cur = cur.parentElement; continue; }
+            el = idOf(cur);
+            break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      if (!el) { ignoredClicks++; return; }
+    } else {
+      el = idOf(t);
+    }
     if (!el) return;
-    // 点在内嵌图形上（svg 和它的子元素、数学公式里的元素）：这类元素在后面那一页上没有 click()。真实浏览器里这一下是冒泡到
-    // 外面那个 HTML 元素上的，所以交给边缘的是它外面最近的那个 HTML 元素
     while (el && !(el instanceof HTMLElement) && el !== document.body) el = el.parentElement;
     if (!el || el === document.body) return;
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'OPTION') return; // 输入控件：点按只聚焦，内容另走输入、选择、提交
     if (tag === 'BUTTON' && (!el.getAttribute('type') || el.type === 'submit') && el.form) return; // 提交按钮：等表单的提交事件
-    markPending(el); act(clickOf(el));
+    var txt = String((el.getAttribute('aria-label') || '') + ' ' + (el.textContent || '')).trim().slice(0, 60);
+    if (LOCAL_VP && LAYOUT_RESET_RE.test(txt)) clearLocalViewportsForPage(base);
+    var clkAct = clickOf(el);
+    if (SWR_CACHE && isSafeEarlyControl(el)) {
+      var cKey = 'tab:' + base + '|' + clkAct.path + '|' + clkAct.mark;
+      if (swrActiveKey && swrActiveKey !== cKey) snapshotCurrentForSwr(swrActiveKey);
+      else if (!swrActiveKey) snapshotCurrentForSwr('nav:' + base.split('#')[0]);
+      var cHit = swrGet(cKey);
+      swrPendingKey = cKey;
+      if (cHit) {
+        swrHits++;
+        silentReq = true;
+        try { swap(cHit.j.html, true); reapplyLocalViewports(); } catch (x) {}
+        act(clkAct);
+        return;
+      }
+    }
+    markPending(el); act(clkAct);
   }, true);
 
   // ② 输入：先留在访客自己的页面上；停顿一会儿，或者点按、提交、选择时，才连同其它操作一起交出去
