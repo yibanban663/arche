@@ -38,8 +38,9 @@ function createCallLog(opts) {
     dirty = false;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file + '.tmp', JSON.stringify({ shell, at: Date.now(), log: Object.fromEntries(log) }));
-      fs.renameSync(file + '.tmp', file);
+      const tmp = file + '.tmp' + (process.env.RBI_WORKER_PREFIX ? ('.' + process.env.RBI_WORKER_PREFIX + process.pid) : '');
+      fs.writeFileSync(tmp, JSON.stringify({ shell, at: Date.now(), log: Object.fromEntries(log) }));
+      fs.renameSync(tmp, file);
     } catch (e) { dirty = true; say('calls not saved: ' + String((e && e.message) || e).slice(0, 80)); }
   };
   const later = () => { // 记完一回不马上写：隔一会儿再写，连着来的几回并成一次

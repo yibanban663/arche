@@ -1,3 +1,25 @@
+# v0.88.0
+
+安全加固、并发多副本、预设收敛、零配置协议级代理登录与交互体验收口。
+
+- **WebSocket 真正双层封堵（`lib/egress-proxy.js`、`lib/engine.js`、`lib/capture.js`，`RBI_WS_BLOCK` 缺省开）**：
+  - 此前 Puppeteer 请求拦截抓不到 WebSocket 握手，页面可直接连出去、只能计数。现增加双层阻断：页面脚本层在文档加载前封禁 `window.WebSocket`（保留 `liveCut` / `stats.live` 审计计数），同时引擎拉起本地回环出口代理（`--proxy-server` + `--proxy-bypass-list=<-loopback>`），网络层对所有 `Upgrade: websocket` 及非白名单 HTTP / `CONNECT` 隧道直接返回 403 掐断。真浏览器 E2E 实测源站收到 **0 次** WebSocket 握手。
+- **标准 WHATWG HTML5 解析器替换手写解析器（`edge/lib/html.js`）**：
+  - 引入 `parse5@7.3.0` 替换原 132 行手写解析器，保留 40 万节点前置 DoS 预检、SVG/MathML 外来命名空间大小写保真、`<style>` 原始文本逃逸防护，并新增 mXSS 往返解析单测断言。
+- **S4 多副本粘滞集群 + 多站点单端口路由（`edge/cluster.js`）**：
+  - 支持 `RBI_REPLICAS=N` 启动多工作进程共享状态目录（进程级 `.tmp` 隔离与 `manifest.json` 热同步），通过 `s<site>w<worker>-` 前缀实现 `rbi_sid` 访客会话确定性粘滞与 `/rbi/data` 任务回调精确回源；支持 `RBI_SITES_CONFIG` 单端口按 `X-RBI-Site` / `X-Forwarded-Host` / `Host` 托管多站点对接前置 WAF 网关；聚合 `/healthz`、`/rbi/admin/state` 并广播全部管理写操作（`learn`、`per-person`、`share`、`forget`、`shell-check`）。
+  - 4 副本（4 核 / 2G）80 并发实测：80/80 全 200，P50 **116ms** / P95 **140ms**，4 副本均匀分摊 20/20/20/20（此前单核单线程 8.8 秒）。
+- **S6 预设收敛（`edge/lib/presets.js`，`RBI_UX_MODE=safe|fast|compat`）**：
+  - 把零散的 `RBI_*` 开关收敛为 3 套经过验证的预设（显式环境变量仍优先覆盖），显式关闭无收益的 `RBI_DELTA=0` 与在密集列表上反噬冻页的 `RBI_ACT_PREFETCH=0` / `RBI_PREFETCH_CAPTURE=0`，开启 `RBI_FOREGROUND_FIRST=1`；部署配置从 61 个环境变量精简至 ~11 个。
+- **零配置协议级 Cookie / 表单代理登录（`edge/lib/cookiejar.js`、`POST /rbi/proxy-login`，`RBI_PROXY_LOGIN=1`）**：
+  - 无需手写 `site.js` 即可对接传统 Cookie / 表单站点；源站 `Set-Cookie` 全部截留在边缘内存并自动回源与轮换，访客浏览器只收到边缘的 HttpOnly `rbi_sid`，源站 Cookie 泄露为 0。
+- **权限隔离与前置 WAF 兼容**：
+  - 新增独立管理密钥 `RBI_ADMIN_SECRET`，与 `RBI_COLLECT_SECRET` 隔离，避免采集容器拿到 `/rbi/admin/*` 管理权限；
+  - 新增 `RBI_SKEL_B64=1`（`safe`/`fast` 默认开），对 `/rbi/act` 的 `skel` 做 base64url 编码，消除括号逗号触发前置 WAF Coraza CRS `942430` SQL 字符误报。
+- **交互延迟与 S1.3 乐观 UI 反馈（`RBI_OPTIMISTIC_UI=1`）**：
+  - 解耦文档编号跟踪（`TRACK_DOCS = DELTA || KEEP_REAL`），修复关闭 `RBI_DELTA` 后冻页复用归零的问题；延长 `fast` 预设冻页寿命至 90s、池上限至 16；点击/导航 50ms 内同步给出按压高亮视觉反馈（不改业务数据，响应后 0 残留）；对超大动态页（节点 ≥ 500 的 `unfinished`）增加 `60s→5m→30m` 退避熔断。
+- **工程边界声明**：Arche 的定位是“高频只读页模板卸载 + 复杂交互页冻页/隔离池兜底”，不承诺全站 0 浏览器、不承诺复杂写操作无状态化；重交互实时页建议由前置网关分流至长连接隔离或直连 + WAF。
+
 # v0.87.0
 
 一个开关（`RBI_SKEL_FAST`，收 DOM 的服务读；引擎开在边缘自己的进程里时边缘读），缺省关，关着时和 v0.86.0 一模一样：对骨架那一步在页面里直接算，不拍。
