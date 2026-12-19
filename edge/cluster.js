@@ -8,6 +8,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { spawn } = require('node:child_process');
 
 const EDGE_SCRIPT = path.join(__dirname, 'edge.js');
@@ -117,7 +118,7 @@ function createCluster(options = {}) {
     child.on('exit', (code, sig) => {
       worker.ready = false;
       worker.child = null;
-      if (!closing) {
+      if (!closing && !pool.removed) {
         log(`worker ${tag} exited code=${code} sig=${sig}, restarting in 500ms`);
         setTimeout(() => spawnWorker(pool, worker), 500).unref();
       }
@@ -229,7 +230,7 @@ function createCluster(options = {}) {
       ok: okWorkers.length > 0,
       cluster: true,
       site: pool.site.id,
-      sites: pools.map((p) => p.site.id),
+      sites: pools.filter((p) => !p.removed).map((p) => p.site.id),
       replicas: pool.workers.length,
       ready: okWorkers.length,
       pages,
@@ -334,9 +335,110 @@ function createCluster(options = {}) {
     res.end(JSON.stringify((first && first.json) || { ok: false }));
   }
 
+
+  const clusterAdminSecret = String(env.RBI_ADMIN_SECRET || env.RBI_COLLECT_SECRET || '');
+  function checkClusterAdmin(req, res) {
+    const given = String(req.headers['x-admin-secret'] || req.headers['x-collect-secret'] || '');
+    if (!clusterAdminSecret || !given || given !== clusterAdminSecret) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, msg: 'forbidden' }));
+      return false;
+    }
+    return true;
+  }
+
+  function listSitesPayload() {
+    return pools.filter((p) => !p.removed).map((p) => ({
+      id: p.site.id,
+      idx: p.site.idx,
+      hosts: p.site.hosts,
+      origin: p.site.env.RBI_ORIGIN || '',
+      uxMode: p.site.env.RBI_UX_MODE || '',
+      replicas: p.workers.length,
+      ready: p.workers.filter((w) => w.ready).length,
+    }));
+  }
+
+  async function handleAdminSites(req, res, pathname) {
+    if (!checkClusterAdmin(req, res)) return;
+    if (req.method === 'GET' && pathname === '/rbi/admin/sites') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, sites: listSitesPayload() }));
+    }
+    if (req.method === 'POST' && pathname === '/rbi/admin/sites') {
+      let body;
+      try { body = JSON.parse((await readBody(req, 65536)).toString('utf8') || '{}'); }
+      catch (e) { res.writeHead(400, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ ok: false, msg: 'invalid json' })); }
+      const id = String(body.id || '').trim().replace(/[^a-zA-Z0-9._-]/g, '');
+      const origin = String(body.origin || '').trim();
+      const hosts = Array.isArray(body.hosts) ? body.hosts.map(parseHost).filter(Boolean) : [];
+      if (!id || !/^https?:\/\/\S+$/i.test(origin) || !hosts.length) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, msg: 'id, origin (http/https), and non-empty hosts[] are required' }));
+      }
+      // If a live pool with the same id exists, stop it cleanly first before replacing
+      const existing = pools.find((p) => !p.removed && p.site.id === id);
+      if (existing) {
+        existing.removed = true;
+        for (const h of existing.site.hosts) if (topo.hostMap.get(h) === existing.site.idx) topo.hostMap.delete(h);
+        if (topo.hostMap.get(id.toLowerCase()) === existing.site.idx) topo.hostMap.delete(id.toLowerCase());
+        for (const w of existing.workers) if (w.child && !w.child.killed) { try { w.child.stdout && w.child.stdout.destroy(); w.child.stderr && w.child.stderr.destroy(); w.child.kill('SIGKILL'); } catch (e) {} }
+      }
+      const idx = pools.length;
+      const replicas = Math.max(1, Math.min(8, Number(body.replicas || 1) || 1));
+      const stateDir = String(body.stateDir || path.join(os.tmpdir(), 'arche-site-' + id + '-' + idx));
+      try { fs.mkdirSync(stateDir, { recursive: true }); } catch (e) {}
+      const childEnv = Object.assign({}, env, body.env || {});
+      delete childEnv.RBI_SITES_CONFIG;
+      delete childEnv.RBI_REPLICAS;
+      delete childEnv.RBI_SITE;
+      childEnv.RBI_ORIGIN = origin;
+      childEnv.RBI_STATE = stateDir;
+      childEnv.RBI_UX_MODE = String(body.uxMode || 'universal');
+      if (body.site) childEnv.RBI_SITE = String(body.site);
+      else childEnv.RBI_ZEROCONF = '1';
+      if (Array.isArray(body.apiOrigins) && body.apiOrigins.length) childEnv.RBI_API_ORIGINS = body.apiOrigins.join(',');
+      if (Array.isArray(body.ssoOrigins) && body.ssoOrigins.length) childEnv.RBI_SSO_ORIGINS = body.ssoOrigins.join(',');
+      if (body.collectUrls) childEnv.RBI_COLLECT_URLS = String(body.collectUrls);
+      const site = { id, idx, hosts, replicas, env: childEnv };
+      const pool = { site, workers: [], rr: 0, removed: false };
+      for (let i = 0; i < replicas; i++) {
+        const worker = { idx: i, port: nextPort++, prefix: `s${idx}w${i}-`, child: null, ready: false };
+        pool.workers.push(worker);
+        spawnWorker(pool, worker);
+      }
+      pools.push(pool);
+      for (const h of hosts) topo.hostMap.set(h, idx);
+      topo.hostMap.set(id.toLowerCase(), idx);
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline && !pool.workers.some((w) => w.ready)) await new Promise((r) => setTimeout(r, 80));
+      log(`hot-added site=${id} idx=${idx} hosts=${hosts.join(',')} origin=${origin} ready=${pool.workers.filter((w) => w.ready).length}/${replicas}`);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, site: listSitesPayload().find((s) => s.idx === idx), sites: listSitesPayload() }));
+    }
+    if (req.method === 'DELETE' && pathname.startsWith('/rbi/admin/sites/')) {
+      const id = decodeURIComponent(pathname.slice('/rbi/admin/sites/'.length)).trim();
+      const pool = pools.find((p) => !p.removed && p.site.id === id);
+      if (!pool || pool.site.idx === topo.defaultSite) {
+        res.writeHead(pool ? 400 : 404, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, msg: pool ? 'cannot delete default site' : 'site not found' }));
+      }
+      pool.removed = true;
+      for (const h of pool.site.hosts) if (topo.hostMap.get(h) === pool.site.idx) topo.hostMap.delete(h);
+      if (topo.hostMap.get(id.toLowerCase()) === pool.site.idx) topo.hostMap.delete(id.toLowerCase());
+      for (const w of pool.workers) if (w.child && !w.child.killed) { try { w.child.stdout && w.child.stdout.destroy(); w.child.stderr && w.child.stderr.destroy(); w.child.kill('SIGKILL'); } catch (e) {} }
+      log(`hot-removed site=${id} idx=${pool.site.idx}`);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, removed: id, sites: listSitesPayload() }));
+    }
+    res.writeHead(405, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, msg: 'method not allowed' }));
+  }
+
   const server = http.createServer(async (req, res) => {
     const pathname = String(req.url || '/').split('?')[0];
     if (req.method === 'GET' && pathname === '/healthz') return handleHealthz(req, res);
+    if (pathname === '/rbi/admin/sites' || pathname.startsWith('/rbi/admin/sites/')) return handleAdminSites(req, res, pathname);
     if (req.method === 'GET' && pathname === '/rbi/admin/state') return handleAdminState(req, res);
     if (req.method === 'POST' && /^\/rbi\/admin\/(learn|per-person|share|forget|shell-check|observe)$/.test(pathname)) return handleAdminBroadcast(req, res);
 
@@ -345,14 +447,14 @@ function createCluster(options = {}) {
       try { body = await readBody(req, 4 * 1024 * 1024); } catch (e) { res.writeHead(413); return res.end(); }
       const m = /"job"\s*:\s*"(s\d+w\d+-)/.exec(body.toString('utf8', 0, Math.min(body.length, 512)));
       const route = m ? parseRoutePrefix(m[1]) : null;
-      const pool = (route && pools[route.siteIdx]) || pickSitePool(req);
+      const pool = (route && pools[route.siteIdx] && !pools[route.siteIdx].removed) ? pools[route.siteIdx] : pickSitePool(req);
       const worker = pickWorker(pool, route ? route.workerIdx : null);
       return proxyToWorker(worker, req, res, body);
     }
 
     const sid = parseSidCookie(req.headers.cookie);
     const route = parseRoutePrefix(sid);
-    const pool = (route && pools[route.siteIdx]) || pickSitePool(req);
+    const pool = (route && pools[route.siteIdx] && !pools[route.siteIdx].removed) ? pools[route.siteIdx] : pickSitePool(req);
     const worker = pickWorker(pool, route ? route.workerIdx : null);
     return proxyToWorker(worker, req, res);
   });
@@ -386,10 +488,11 @@ function createCluster(options = {}) {
 
   async function stop() {
     closing = true;
+    try { server.closeAllConnections(); } catch (e) {}
     await new Promise((resolve) => { try { server.close(() => resolve()); } catch (e) { resolve(); } });
     for (const p of pools) {
       for (const w of p.workers) {
-        if (w.child && !w.child.killed) { try { w.child.kill('SIGTERM'); } catch (e) {} }
+        if (w.child && !w.child.killed) { try { w.child.stdout && w.child.stdout.destroy(); w.child.stderr && w.child.stderr.destroy(); w.child.kill('SIGKILL'); } catch (e) {} }
       }
     }
   }

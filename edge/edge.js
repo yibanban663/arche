@@ -1550,6 +1550,42 @@ function upstreamUrl(method, targetUrl, { headers = {}, body, timeoutMs = UPSTRE
   });
 }
 
+
+// 解析 IdP 返回的 SAML / OIDC 自动提交 POST 表单（<form method="POST" action="..."><input type="hidden" name="..." value="..."></form>）
+function decodeHtmlAttr(s) {
+  return String(s || '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&#x27;/gi, "'");
+}
+function parseAutoPostForm(html, baseUrl) {
+  const txt = String(html || '');
+  const fm = /<form\b([^>]*)>([\s\S]*?)<\/form>/i.exec(txt);
+  if (!fm) return null;
+  const attrs = fm[1] || '';
+  const methodM = /\bmethod\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+  const method = String((methodM && (methodM[1] || methodM[2] || methodM[3])) || 'GET').toUpperCase();
+  if (method !== 'POST') return null;
+  const actionM = /\baction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+  const rawAction = decodeHtmlAttr((actionM && (actionM[1] || actionM[2] || actionM[3])) || '');
+  if (!rawAction) return null;
+  let actionUrl;
+  try { actionUrl = new URL(rawAction, baseUrl).href; } catch (e) { return null; }
+  const params = new URLSearchParams();
+  let hasSsoField = false;
+  const inputRe = /<input\b([^>]*)>/gi;
+  let im;
+  while ((im = inputRe.exec(fm[2])) !== null) {
+    const ia = im[1] || '';
+    const nm = /\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(ia);
+    const name = decodeHtmlAttr((nm && (nm[1] || nm[2] || nm[3])) || '');
+    if (!name) continue;
+    const vm = /\bvalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))/i.exec(ia);
+    const val = decodeHtmlAttr((vm && (vm[1] !== undefined ? vm[1] : vm[2] !== undefined ? vm[2] : vm[3])) || '');
+    params.append(name, val);
+    if (/saml|relaystate|id_token|code|wresult|assertion|ticket/i.test(name)) hasSsoField = true;
+  }
+  if (!hasSsoField) return null;
+  return { actionUrl, body: params.toString() };
+}
+
 // ---------- 协议级代理登录（Cookie / 表单 / SSO 回调，不需要为每个站手写 site.js）----------
 // 边缘代访客向源站提交登录请求，把源站返回的 Set-Cookie（和可选的 Bearer token）截留在边缘内存，
 // 绝不把源站 Cookie 下发给访客浏览器，只发边缘自己的 HttpOnly rbi_sid。
@@ -1601,7 +1637,24 @@ async function onProxyLogin(req, res, body) {
     hops++;
     if (up.rawSetCookies && up.rawSetCookies.length) cookiejar.parseSetCookies(up.rawSetCookies, jarOf(curOrigin));
     const isRedir = up.status >= 300 && up.status < 400 && up.headers && up.headers.location;
-    if (!isRedir) break;
+    if (!isRedir) {
+      // SAML / OIDC POST 表单自动提交跳（仅限 ORIGIN 与白名单 RBI_SSO_ORIGINS，严防 SSRF）
+      if (up.status === 200 && step < maxRedirects && /html/i.test(String((up.headers && up.headers['content-type']) || ''))) {
+        const pf = parseAutoPostForm(up.body.toString('utf8'), curUrl);
+        if (pf) {
+          let pUrl;
+          try { pUrl = new URL(pf.actionUrl); } catch (e) { pUrl = null; }
+          if (pUrl && (pUrl.origin === ORIGIN.origin || SSO_ORIGINS.has(pUrl.origin))) {
+            curUrl = pUrl.href;
+            curMethod = 'POST';
+            curCt = 'application/x-www-form-urlencoded';
+            curBody = pf.body;
+            continue;
+          }
+        }
+      }
+      break;
+    }
     let nextUrl;
     try { nextUrl = new URL(up.headers.location, curUrl); } catch (e) { break; }
     if (nextUrl.origin === ORIGIN.origin) finalRedirectOnOrigin = nextUrl.pathname + nextUrl.search;
@@ -1956,7 +2009,8 @@ const server = http.createServer(async (req, res) => {
         const full = textFor(b, u, got); return sendBuffer(res, req, 200, full.body, JSON_HEADERS, full.gz);
       }
       if (p === '/rbi/page' && b.prepare === true) { // 落页备真页（RBI_PREPARE_PAGE，见 preparePage）。缺省关着：404，什么也不做
-        if (!PREPARE_PAGE || !session) return sendJson(res, session ? 404 : 401, { ok: false });
+        if (!PREPARE_PAGE) return sendJson(res, 404, { ok: false });
+        if (!session) return BARE ? sendEmpty(res) : sendJson(res, 401, { ok: false });
         const code = await preparePage(session, want);
         return code === 204 ? sendEmpty(res) : sendJson(res, code, { ok: false });
       }

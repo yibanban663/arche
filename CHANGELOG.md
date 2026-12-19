@@ -1,3 +1,18 @@
+# v0.91.0
+
+产品化闭环：动态多站点热加载控制面 API、同源 `<iframe>` 安全内联渲染、SAML POST 表单式 SSO、原生 `confirm()` 可配置放行，以及真实访客浏览器全交互验证与 SVG 拖拽修复。
+
+- **动态多站点热加载 API（`edge/cluster.js`：`GET/POST/DELETE /rbi/admin/sites`）**：
+  - 支持前置 WAF / 控制面零重启在线增删业务站点（指定 `id`、`hosts`、`origin`、`uxMode`、`replicas`、`apiOrigins`、`ssoOrigins`），新站自动拉起隔离工作池并注册域名路由，不影响既有站点的任何在线会话。
+- **同源 `<iframe>` 安全拍平渲染（`lib/page-helpers.js`）**：
+  - 同源 `<iframe>` 内容安全拍平为 `<div data-rbi-iframe="1">` 并继续过 `parse5` + `clean.js` 全量净化（0 `<iframe>`、0 `srcdoc`、0 `<script>`、0 `on*`），内嵌同源报表/子系统不再留白。
+- **SAML / OIDC POST 表单式 SSO 自动提交支持（`edge/edge.js`）**：
+  - `POST /rbi/proxy-login` 除多跳 301/302/303/307/308 重定向链外，新增自动解析并提交白名单 IdP 返回的 SAML / OIDC 隐藏表单（`<form method="POST">`），严守 `ORIGIN` + `RBI_SSO_ORIGINS` 白名单与分源 Cookie 隔离。
+- **原生 `window.confirm()` 可配置放行（`RBI_DIALOG_ACCEPT=1`，`lib/capture.js`）**：
+  - 缺省仍安全 `dismiss()`，开启后可放行原生确认删除弹窗，避免老旧业务系统点不动确认。
+- **SVG 图视图拖拽实测修复（`edge/public/rbi.js`）**：
+  - 修复 SVG 元素 `className` 为 `SVGAnimatedString` 对象导致图视图容器识别遗漏的问题，真实访客浏览器鼠标长拖动与滚轮缩放实测 100% 生效；同时启动日志完整打印 `RBI_COLLECT_URLS`。
+
 # v0.90.0
 
 高并发交互池化、跨子域与纯 localStorage SPA 零配置通用闭环、以及受控文件下载/上传通道。

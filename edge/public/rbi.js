@@ -128,6 +128,9 @@
     var o = { kind: a.kind, id: a.id, path: a.path };
     if (a.value !== undefined) o.value = a.value;
     if (a.key !== undefined) { o.key = a.key; o.text = a.text; }
+    if (a.kind === 'drag') { o.dx = a.dx; o.dy = a.dy; o.rx1 = a.rx1; o.ry1 = a.ry1; o.rx2 = a.rx2; o.ry2 = a.ry2; o.steps = a.steps; if (a.ox !== undefined) o.ox = a.ox; if (a.oy !== undefined) o.oy = a.oy; }
+    if (a.kind === 'wheel') { o.dx = a.dx; o.dy = a.dy; o.rx = a.rx; o.ry = a.ry; if (a.ox !== undefined) o.ox = a.ox; if (a.oy !== undefined) o.oy = a.oy; }
+    if (a.kind === 'upload') { o.uploadId = a.uploadId; }
     return o;
   }
   // 源站的页面常把提交按钮先禁用、填好了才由脚本放开。镜像里没有那些脚本，按钮停在收下来时的样子（登录页就是这样，点了没反应）。
@@ -875,7 +878,7 @@
       if (cur.tagName && cur.tagName.toLowerCase() === 'svg') return cur;
       if (cur.tagName === 'CANVAS') return cur;
       if (cur.getAttribute && cur.getAttribute('draggable') === 'true') return cur;
-      var cls = typeof cur.className === 'string' ? cur.className : '';
+      var cls = (cur.getAttribute && cur.getAttribute('class')) || (typeof cur.className === 'string' ? cur.className : (cur.className && typeof cur.className.baseVal === 'string' ? cur.className.baseVal : ''));
       if (/(?:react-flow|graph|canvas|viewport|cytoscape|panzoom|zoom|slider|splitter|resizer|board|draggable)/i.test(cls)) return cur;
       try {
         var cs = window.getComputedStyle(cur);
