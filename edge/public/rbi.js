@@ -1023,7 +1023,12 @@
       try { u = new URL(href, location.href); } catch (x) { u = null; }
       var here = !!u && u.origin === location.origin && u.pathname === location.pathname && u.search === location.search && !u.hash; // 去处就是手上这一页
       var real = !!u && u.origin === location.origin && !/^(?:#|javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href) && !here;
-      if (real) { e.preventDefault(); markPending(a); go(u.pathname + u.search + u.hash, 'push'); return; }
+      if (real) {
+        e.preventDefault();
+        var isDl = a.hasAttribute('download') || /\.(?:xlsx|xls|csv|pdf|zip|docx|doc|pptx|tar|gz|tgz|7z)$/i.test(u.pathname) || /\/(?:export|download)(?:\/|$)/i.test(u.pathname);
+        if (isDl) { location.href = '/rbi/download?path=' + encodeURIComponent(u.pathname + u.search); return; }
+        markPending(a); go(u.pathname + u.search + u.hash, 'push'); return;
+      }
       if (/^(?:javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href)) { e.preventDefault(); return; } // 这些一律不当去处
       e.preventDefault();
       if (here) return; // 点的是“当前这一页”的链接：不用做什么（以前当一次点按重放，白等一回）
@@ -1076,6 +1081,28 @@
     armType(t); // 组完了：框里的字定了，从这一刻起计时
   }, true);
   document.addEventListener('change', function (e) {
+    var ft = e.target;
+    if (!HELD && !LOGIN && ft && ft.tagName === 'INPUT' && String(ft.type || '').toLowerCase() === 'file' && ft.files && ft.files.length > 0) {
+      var file = ft.files[0];
+      if (file.size > 10 * 1024 * 1024) { note('文件超过 10MB 限制'); return; }
+      var reader = new FileReader();
+      reader.onload = function () {
+        var res = String(reader.result || '');
+        var idx = res.indexOf(',');
+        var b64 = idx >= 0 ? res.slice(idx + 1) : '';
+        if (!b64) return;
+        call('/rbi/upload', { name: file.name || 'upload.bin', mime: file.type || 'application/octet-stream', b64: b64 }).then(function (o) {
+          if (o && o.j && o.j.ok && o.j.uploadId) {
+            var actObj = { kind: 'upload', uploadId: o.j.uploadId, path: pathOf(ft) };
+            var xyId = ft.getAttribute('data-xy-id');
+            if (xyId && /^\d+$/.test(xyId)) actObj.id = Number(xyId);
+            act(actObj);
+          } else note('文件上传失败');
+        }).catch(function () { note('文件上传失败'); });
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
     var t = e.target;
     if (!t || !t.getAttribute) return;
     armForm(t);

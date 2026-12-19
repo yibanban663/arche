@@ -65,14 +65,17 @@ function createAutoLearner(opts = {}) {
   let healSince = null;
   let recovered = 0;
 
+  const admittedPages = new Set();
   function canLearnPage(sp, manifest) {
     if (!sp || isDangerousPath(sp)) return false;
+    if (admittedPages.has(sp)) return true;
     const pageCount = Object.keys((manifest && manifest.pages) || {}).length;
     if (pageCount >= maxPages) return false;
     const now = Date.now();
     while (pageWindow.length && now - pageWindow[0] > 60000) pageWindow.shift();
     if (pageWindow.length >= maxPagesPerMin) return false;
     pageWindow.push(now);
+    admittedPages.add(sp);
     return true;
   }
 

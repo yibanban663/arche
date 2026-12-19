@@ -84,6 +84,7 @@ class CaptureChannel {
       return this.close();
     }
     this.page = String(m.path || '/');
+    this.captureStorage = c.captureStorage === true;
     const page = this.page;
     this.sess = await this.engine.open({
       path: page, storage: c.storage, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
@@ -186,7 +187,8 @@ class CaptureChannel {
     const settled = await settling;
     const shot = await this.shot();
     if (this.closed) return;
-    this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot)));
+    const storageCaptured = this.captureStorage && typeof this.sess.readStorage === 'function' ? await this.sess.readStorage() : null;
+    this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), storageCaptured ? { storageCaptured } : {}));
     this.emit({ type: 'collect-done', id: m.id, ok: true, settled, path: shot.path });
   }
 
