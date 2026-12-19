@@ -768,11 +768,11 @@ const forScript = (b, u, page, extra) => { // 发给固定脚本的一份整页�
   return wirePage(page, h, extra);
 };
 const pageBuf = (b, u, page, extra) => Buffer.from(JSON.stringify(forScript(b, u, page, extra)));
-function documentFor(r, mode, held, real, earlyToken, docNumber) { // docNumber = 这一份的编号（RBI_DELTA 开着才有）：文档里多一行 rbi-doc，固定脚本交操作时带着它，边缘拿这一份当底（见 deltaOf） // real = 这一页是先替他收着备用的那一份时正文指纹（只有字母数字）：文档里多一行 rbi-real，固定脚本隔一小会儿自己再要一份（见 public/rbi.js 的 refresh）；earlyToken = 这一份是打开一页先发的那一帧（RBI_EARLY_OPEN）：多一行 rbi-early 带着票，固定脚本拿着它去要停稳的那一张
+function documentFor(r, mode, held, real, earlyToken, docNumber, asked) { // asked = 访客要这一页时地址上的路径（带查询）：这一页是源站把人跳过来的、和他要的不是同一页时，文档里多一行 rbi-path，固定脚本以它为准。 // docNumber = 这一份的编号（RBI_DELTA 开着才有）：文档里多一行 rbi-doc，固定脚本交操作时带着它，边缘拿这一份当底（见 deltaOf） // real = 这一页是先替他收着备用的那一份时正文指纹（只有字母数字）：文档里多一行 rbi-real，固定脚本隔一小会儿自己再要一份（见 public/rbi.js 的 refresh）；earlyToken = 这一份是打开一页先发的那一帧（RBI_EARLY_OPEN）：多一行 rbi-early 带着票，固定脚本拿着它去要停稳的那一张
   if (typeof r.html !== 'string' || !r.html || /<script[\s>]/i.test(r.html)) throw new Fail(502, 'page not clean'); // 引擎本就不下发脚本；万一出现，这一页不给
   return (typeof r.docType === 'string' && /^<!DOCTYPE [^<>]{1,200}>$/i.test(r.docType) ? r.docType : '<!DOCTYPE html>')
     + '\n<html' + attrText(r.docAttrs) + (r.docClass ? ' class="' + esc(r.docClass) + '"' : '') + (r.docStyle ? ' style="' + esc(r.docStyle) + '"' : '') + '>'
-    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (typeof r.path === 'string' && /^\/[^\/\\]/.test(r.path) ? '<meta name="rbi-path" content="' + esc(r.path) + '">' : '') + (BARE && !SITE.loginRequest && USER_WRITES ? '<meta name="rbi-bare-login" content="1">' : '') + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (PRECHECK_AGAIN ? '<meta name="rbi-precheck-again" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (OPTIMISTIC_UI ? '<meta name="rbi-optimistic" content="1">' : '') + (LOCAL_VIEWPORT ? '<meta name="rbi-local-viewport" content="1">' : '') + (CLICK_FILTER ? '<meta name="rbi-click-filter" content="1">' : '') + (SWR_CACHE ? '<meta name="rbi-swr-cache" content="1">' : '') + (SKEL_B64 ? '<meta name="rbi-skel-b64" content="1">' : '') + (STREAM_SSE ? '<meta name="rbi-stream" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
+    + '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="rbi-mode" content="' + mode + '">' + (typeof r.path === 'string' && /^\/[^\/\\]/.test(r.path) && String(r.path).split('#')[0] !== String(asked).split('#')[0] ? '<meta name="rbi-path" content="' + esc(String(r.path).split('#')[0]) + '">' : '') + (BARE && !SITE.loginRequest && USER_WRITES ? '<meta name="rbi-bare-login" content="1">' : '') + (held ? '<meta name="rbi-held" content="1">' : '') + (PREFETCH ? '<meta name="rbi-prefetch" content="1">' : '') + (PREFETCH_EAGER ? '<meta name="rbi-prefetch-eager" content="1">' : '') + (MORPH ? '<meta name="rbi-morph" content="1">' : '') + (GO ? '<meta name="rbi-go" content="1">' : '') + (PRECHECK_AGAIN ? '<meta name="rbi-precheck-again" content="1">' : '') + (ACT_PREFETCH ? '<meta name="rbi-act-prefetch" content="1">' : '') + (DELTA ? '<meta name="rbi-delta" content="1">' : '') + (docNumber && /^[A-Za-z0-9]{8,64}$/.test(docNumber) ? '<meta name="rbi-doc" content="' + docNumber + '">' : '') + (TYPE_PAUSE_MS ? '<meta name="rbi-type-pause" content="' + TYPE_PAUSE_MS + '">' : '') + (TYPE_STREAM ? '<meta name="rbi-type-stream" content="1">' : '') + (PREPARE_PAGE ? '<meta name="rbi-prepare" content="1">' : '') + (KEEP_REAL ? '<meta name="rbi-keep-real" content="1">' : '') + (OPTIMISTIC_UI ? '<meta name="rbi-optimistic" content="1">' : '') + (LOCAL_VIEWPORT ? '<meta name="rbi-local-viewport" content="1">' : '') + (CLICK_FILTER ? '<meta name="rbi-click-filter" content="1">' : '') + (SWR_CACHE ? '<meta name="rbi-swr-cache" content="1">' : '') + (SKEL_B64 ? '<meta name="rbi-skel-b64" content="1">' : '') + (STREAM_SSE ? '<meta name="rbi-stream" content="1">' : '') + (CSS_ONCE ? '<meta name="rbi-css-once" content="1">' : '') + (CSS_ONCE && cssHash(r) ? '<meta name="rbi-css" content="' + cssHash(r) + '">' : '') + (real && /^[A-Za-z0-9]{1,32}$/.test(real) ? '<meta name="rbi-real" content="1;' + real + '">' : '') + (earlyToken && /^[A-Za-z0-9]{1,32}$/.test(earlyToken) ? '<meta name="rbi-early" content="' + earlyToken + '">' : '')
     + '<title>' + esc(r.title || '') + '</title>' + stylesOf(r.css) + '<script src="' + scriptSrc() + '" defer></script></head>'
     + '<body' + attrText(r.bodyAttrs) + (r.bodyClass ? ' class="' + esc(r.bodyClass) + '"' : '') + (r.bodyStyleAttr ? ' style="' + esc(r.bodyStyleAttr) + '"' : '') + '>'
     + r.html + '</body></html>';
@@ -1393,7 +1393,7 @@ function loginDocument() {
   if (loginCache.buf && Date.now() - loginCache.at < 5 * 60000) return Promise.resolve(loginCache);
   if (!loginCache.loading) { // 过期了重新收一次；同时来的人都等这一次。收不成（后面的服务没起来）就还给旧的那份
     loginCache.loading = pageFor(null, SITE.loginPath, []).then((got) => {
-      loginCache = { at: Date.now(), buf: Buffer.from(documentFor(got.r, 'login', false), 'utf8'), gz: null, loading: null };
+      loginCache = { at: Date.now(), buf: Buffer.from(documentFor(got.r, 'login', false, undefined, undefined, undefined, SITE.loginPath), 'utf8'), gz: null, loading: null };
       return loginCache;
     }, (e) => { loginCache.loading = null; if (loginCache.buf) return loginCache; throw e; });
   }
@@ -2229,7 +2229,7 @@ const server = http.createServer(async (req, res) => {
       if (to) { res.writeHead(302, { location: to, 'cache-control': 'no-store' }); return res.end(); }
       if (shape(p) === SITE.loginPath) { const lc = await loginDocument(); return sendBuffer(res, req, 200, lc.buf, { ...HTML_HEADERS, 'x-rbi-page': SITE.loginPath }, once(lc)); }
       const got = await pageFor(null, p + u.search, []);
-      if (got && got.r && !got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held), 'utf8');
+      if (got && got.r && !got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held, undefined, undefined, undefined, p + u.search), 'utf8');
       return sendHtml(res, req, got.doc, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docGz'));
     }
     if (p === '/') { res.writeHead(302, { location: session ? SITE.homePath : SITE.loginPath, 'cache-control': 'no-store' }); return res.end(); }
@@ -2251,7 +2251,7 @@ const server = http.createServer(async (req, res) => {
         noteDoc(session, p + u.search, page);
         if (process.env.RBI_DEBUG === '1') log('early', shape(p).slice(0, 80), 'ms=' + (Date.now() - tDoc), 'actions=0', 'doc=1', 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
         if (session) noteSent(session, page);
-        const doc = Buffer.from(documentFor(page, 'page', page.held, null, token, session && page.id), 'utf8');
+        const doc = Buffer.from(documentFor(page, 'page', page.held, null, token, session && page.id, p + u.search), 'utf8');
         return sendHtml(res, req, doc, shape(String(page.path || p).split('?')[0]), onceOn({}, 'docGz'));
       }
       got = { got: await asking };
@@ -2260,10 +2260,10 @@ const server = http.createServer(async (req, res) => {
     if (process.env.RBI_DEBUG === '1') log('doc', shape(p), 'ms=' + (Date.now() - tDoc), 'filled=' + (got && got.r && got.r.filled ? 1 : 0), 'early=' + (early ? 1 : 0), 'running=' + running, 'queued=' + queue.length, 'warming=' + speculating.size); // 整页打开取这一页用了多久（排查用：只有路径形态和数）
     if (got && got.r) { noteDoc(session, p + u.search, got.r); noteGiven(session, got.r); }
     if (early) { // 文档里多一行 rbi-real：固定脚本隔一小会儿自己再要一份，那一份才留页
-      if (!got.docReal) got.docReal = Buffer.from(documentFor(got.r, 'page', got.r.held, hashOf(got.r.html), null, docNumberOf(session, got.r)), 'utf8');
+      if (!got.docReal) got.docReal = Buffer.from(documentFor(got.r, 'page', got.r.held, hashOf(got.r.html), null, docNumberOf(session, got.r), p + u.search), 'utf8');
       return sendHtml(res, req, got.docReal, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docRealGz'));
     }
-    if (!got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held, null, null, docNumberOf(session, got.r)), 'utf8'); // 文档跟着缓存的那一份走：只拼一次、只压一次。编号是正文原样的指纹（同一份内容谁都一样，见 docNumberOf）
+    if (!got.doc) got.doc = Buffer.from(documentFor(got.r, 'page', got.r.held, null, null, docNumberOf(session, got.r), p + u.search), 'utf8'); // 文档跟着缓存的那一份走：只拼一次、只压一次。编号是正文原样的指纹（同一份内容谁都一样，见 docNumberOf）
     return sendHtml(res, req, got.doc, shape(String(got.r.path || p).split('?')[0]), onceOn(got, 'docGz'));
   } catch (e) {
     const status = e instanceof Fail ? e.status : 500;

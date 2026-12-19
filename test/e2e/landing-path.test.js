@@ -1,7 +1,7 @@
 'use strict';
 // 打开一个地址、页面自己的脚本把人带到别的页（单页应用常见：打开根地址，脚本一看没登录就换到登录页）：
-//   边缘给访客的是落地那一页。文档里写着它真正的路径（rbi-path），固定脚本以它为准：地址栏就是那一页的，之后在页里打字，
-//   换上来的帧算“还在这一页”——焦点不丢、每个字都到。
+//   边缘给访客的是落地那一页。落地页和他要的地址不一样时，文档里多写一行它真正的路径（rbi-path），固定脚本以它为准：地址栏就是那一页的，
+//   之后在页里打字，换上来的帧算“还在这一页”——焦点不丢、每个字都到。地址一样的（绝大多数请求）文档里没有这一行。
 //   不这样时：固定脚本按地址栏记的是打开的那个地址，第一帧回来说自己在登录页，被当成“去了别的页”，焦点不恢复、
 //   手上没发出去的输入全丢（打十个字只到一两个）。源站自己用 302 把人带走的（匿名访问受保护的页）边缘本来就是回 302，不在这条里。
 const test = require('node:test');
@@ -50,6 +50,10 @@ test('the page’s own script takes him to another page when it opens: the docum
   // 文档里写着它真正的路径（收下来的那一页在哪儿）
   const doc = await (await fetch('http://127.0.0.1:' + port + '/start')).text();
   assert.match(doc, /<meta name="rbi-path" content="\/login">/, 'the document says where it really is');
+
+  // 他照着自己的地址要的那一页：没有这一行（地址就是他要的；这样的文档和以前一个字节不差）
+  const plain = await (await fetch('http://127.0.0.1:' + port + '/login')).text();
+  assert.doesNotMatch(plain, /rbi-path/, 'a page he asked for by its own address carries no such line');
 
   // 真浏览器：打开 /start，落在登录页；地址栏是登录页的；在输入框里打字，字都在、焦点还在
   browser = await puppeteer.launch({ headless: true, args: ['--disable-gpu', '--disable-dev-shm-usage', '--no-sandbox'] });
