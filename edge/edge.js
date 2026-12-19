@@ -322,7 +322,7 @@ async function anonRedirect(full) {
   const loc = String(up.headers.location || '').split('#')[0];
   if (!/^\/[^/\\]/.test(loc) || loc.includes('://') || loc.includes('\\')) return null; // 站内的地址才带
   let safe;
-  try { safe = encodeURI(loc); } catch (e) { return null; } // 应答头里只能有拉丁字母一类的字符：别的字符写成百分号编码
+  try { safe = loc.replace(/[^\x21-\x7e]|%(?![0-9a-fA-F]{2})/g, encodeURIComponent); } catch (e) { return null; } // 应答头里只能有可打印的拉丁字符：别的字符、落单的百分号写成百分号编码；源站已经编码好的（%2F 一类）原样留着——再编一遍（encodeURI 会把 % 写成 %25），访客跟过去时源站收到的参数就对不上了
   if (/[^\x20-\x7e]/.test(safe) || shape(safe.split('?')[0]) === sp) return null;
   if (manifest.learn) { (manifest.pages[sp] || (manifest.pages[sp] = { n: 0, rules: {} })).anon = safe; saveManifest(); }
   stats.anonRedirect++;
