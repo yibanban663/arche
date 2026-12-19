@@ -38,7 +38,9 @@
   var myCssHash = CSS_ONCE ? (META('rbi-css') || null) : null; // 手上装的样式的记号：整页打开进来的文档里带着；页内换上来的答复带着样式正文时换成它的
   var DOCDOC = /^([A-Za-z0-9]{8,64})$/.exec(META('rbi-doc')); // 这一份文档的编号（整页打开进来的才有）：交操作时带着，边缘拿这一份当底（见 patched）
   if (DOCDOC) { var dm = document.querySelector('meta[name="rbi-doc"]'); if (dm && dm.parentNode) dm.parentNode.removeChild(dm); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
-  var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
+  var docPath = META('rbi-path'); // 这一份文档真正的路径（边缘写的，只在它和地址栏不一样时才有）。打开一个地址、源站把人跳到别的页时，边缘给的是落地那一页：以它为准，不然之后换上来的帧都像“去了别的页”
+  var base = typeof docPath === 'string' && /^\/[^\/\\]/.test(docPath) ? docPath.split('#')[0] : location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
+  if (base !== location.pathname + location.search) { try { history.replaceState({}, '', base); } catch (e) {} } // 地址栏跟着换成这一页真正的路径
   var pending = []; // 自这一页以来访客做过、还没换成新 DOM 的操作
   var version = 0; // 访客每做一步加一（换 DOM 自己的整理不算）：发出去之后访客又动了，回来要再发一次
   var busy = false, sent = -1, typeTimer = null, lastSent = [];
