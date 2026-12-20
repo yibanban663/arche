@@ -85,6 +85,7 @@ class CaptureChannel {
     }
     this.page = String(m.path || '/');
     this.captureStorage = c.captureStorage === true;
+    this.dehydrate = c.dehydrate === true;
     const page = this.page;
     this.sess = await this.engine.open({
       path: page, storage: c.storage, proxyDoc: c.proxyDoc === true, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
@@ -100,6 +101,10 @@ class CaptureChannel {
     let shot = inPlace ? this.sess.lastSnapshot() : null;
     if (!inPlace) {
       await this.sess.goto(); // 单页应用先是骨架，数据经宿主喂回来才上屏
+      if (c.checkpoint && typeof this.sess.restoreCheckpoint === 'function') {
+        await this.sess.settle();
+        if (await this.sess.restoreCheckpoint(c.checkpoint)) this._cpRestored = true;
+      }
       if (c.early === true && typeof this.sess.changed === 'function' && typeof this.sess.noteDom === 'function') {
         // 打开一页也先发一帧（RBI_EARLY_OPEN，宿主要了才做）：页面打开之后先记下此刻的样子当基准，和等静止同时看——页面变了、稳了一会儿（见 lib/capture.js 的 changed），
         //   就先拍一张、标着 early 发出去，然后照常等静止、拍停稳的那一张。页面在 EARLY_OPEN_WAIT_MS 里没变、或者先静止了：不拍，和没要一样
@@ -198,10 +203,13 @@ class CaptureChannel {
     const shot = canReuseEarly ? lastEarlyShot : await this.shot();
     if (this.closed) return;
     const storageCaptured = this.captureStorage && typeof this.sess.readStorage === 'function' ? await this.sess.readStorage() : null;
+    const checkpoint = this.dehydrate && typeof this.sess.captureCheckpoint === 'function' ? await this.sess.captureCheckpoint() : null;
+    const extraSnap = Object.assign({}, storageCaptured ? { storageCaptured } : {}, checkpoint ? { checkpoint } : {}, this._cpRestored ? { checkpointRestored: true } : {});
+    this._cpRestored = false;
     if (canReuseEarly && moreSent === 0) {
-      this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path, sameAsEarly: true }, pick(shot), storageCaptured ? { storageCaptured } : {}));
+      this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path, sameAsEarly: true }, pick(shot), extraSnap));
     } else {
-      this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), storageCaptured ? { storageCaptured } : {}));
+      this.emit(Object.assign({ type: 'dom-snapshot', path: shot.path }, pick(shot), extraSnap));
     }
     this.emit({ type: 'collect-done', id: m.id, ok: true, settled, path: shot.path });
   }

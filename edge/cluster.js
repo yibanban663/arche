@@ -296,6 +296,7 @@ function createCluster(options = {}) {
         }
         merged.collectors = [...byUrl.values()];
       }
+      if (merged.uistate && typeof merged.uistate === 'object') merged.uistate = sumNumObj(okRes.map((r) => r.json.uistate));
       merged.maxPar = pool.site.maxPar || okRes.reduce((acc, r) => acc + (Number(r.json.maxPar) || 0), 0);
       snaps.push(merged);
     }
@@ -363,6 +364,7 @@ function createCluster(options = {}) {
       }
       merged.collectors = [...byUrl.values()];
     }
+    if (merged.uistate && typeof merged.uistate === 'object') merged.uistate = sumNumObj(results.map((r) => r.json && r.json.uistate));
     if (pool.site.maxPar) merged.maxPar = pool.site.maxPar;
     if (merged.shapes && typeof merged.shapes === 'object') {
       const sList = results.map((r) => r.json && r.json.shapes).filter(Boolean);

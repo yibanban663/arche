@@ -265,7 +265,9 @@ module.exports = function createRoleShapes(deps) {
     S.stats.fill++;
     S.stats.fillMs += Date.now() - t0;
     S.stats.fillFetch += tFetch - t0; S.stats.fillBind += ms.bind; S.stats.fillDoc += ms.doc; // 填页的时间里取数、绑槽、拼文档各占多少（毫秒，加在一起；压缩在发的那一头，不在这里）。路 B 探路先量这个
-    return Object.assign(page, { ok: true, path: full, held: !!held, filled: true });
+    const _skey = key(roleOf(actor), spOf(full));
+    const _st = S.shapes.get(_skey);
+    return Object.assign(page, { ok: true, path: full, held: !!held, filled: true, _shapeKey: _skey + '@' + ((_st && _st.at) || 0) });
   }
 
   // ---------- 预取 ----------

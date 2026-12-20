@@ -52,7 +52,7 @@ function createCollectorService(options) {
   const edgeUrl = String(o.edgeUrl || 'http://rbi-edge:18135');
   const dataTimeoutMs = o.dataTimeoutMs || 14000;
   const logger = o.logger || quiet;
-  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, keepHotMs: o.keepHotMs, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, quietLocalMs: o.quietLocalMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch, keepWait: o.keepWait, keptJobFirst: o.keptJobFirst, canvasBitmap: o.canvasBitmap, styleUrls: o.styleUrls, protoUrls: o.protoUrls, skelFast: o.skelFast }); // 服务自己建引擎时要给（另起进程走的就是这一条）：页面脚本才装上那一道
+  const engine = o.engine || createEngine({ originUrl: o.originUrl, maxConcurrent: o.maxConcurrent, requestOrigins: o.requestOrigins, logger: quiet, keepAliveMs: o.keepAliveMs, keepAliveMax: o.keepAliveMax, keepHotMs: o.keepHotMs, leanMedia: o.leanMedia, v8MaxOldSpaceMb: o.v8MaxOldSpaceMb, browserMaxRenders: o.browserMaxRenders, warmPages: o.warmPages, warmPrepare: o.warmPrepare, quietMs: o.quietMs, quietLongMs: o.quietLongMs, quietLocalMs: o.quietLocalMs, earlyHoldMs: o.earlyHoldMs, tornShare: o.tornShare, thawVisible: o.thawVisible, thawQuiet: o.thawQuiet, pageWatch: o.pageWatch, keepWait: o.keepWait, keptJobFirst: o.keptJobFirst, canvasBitmap: o.canvasBitmap, styleUrls: o.styleUrls, protoUrls: o.protoUrls, skelFast: o.skelFast }); // 服务自己建引擎时要给（另起进程走的就是这一条）：页面脚本才装上那一道
   const stats = { refused: 0, dataCalls: 0, denied: 0, failed: 0 }; // 只有计数。denied = 边缘不转（403、410）；failed = 边缘没答上来（连不上、超时、答的不是那回事）
   const live = new Set();
 
@@ -177,7 +177,7 @@ function settingsFromEnv(env) {
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
     requestOrigins: [...new Set([String(e.RBI_REQUEST_ORIGINS || ''), String(e.RBI_API_ORIGINS || '')].join(',').split(',').map((s) => s.trim()).filter(Boolean))],
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
-    keepHotMs: whole('RBI_KEEP_HOT_MS', 0), quietLocalMs: whole('RBI_QUIET_LOCAL_MS', 0),
+    keepHotMs: whole('RBI_KEEP_HOT_MS', 0), leanMedia: e.RBI_LEAN_MEDIA === '1', v8MaxOldSpaceMb: whole('RBI_V8_MAX_OLD_SPACE_MB', 0), browserMaxRenders: whole('RBI_BROWSER_MAX_RENDERS', 0), quietLocalMs: whole('RBI_QUIET_LOCAL_MS', 0),
     warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait, keptJobFirst, canvasBitmap, styleUrls, protoUrls, skelFast, blockWebSocket,
   };
 }

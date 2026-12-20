@@ -77,6 +77,13 @@ const FAST = Object.freeze(Object.assign({}, SAFE, {
   RBI_PRECHECK_SKEL: '1',
   RBI_SKEL_FAST: '1',
   RBI_PRECHECK_SKIP: '1',
+  RBI_LEAN_MEDIA: '1',
+  RBI_V8_MAX_OLD_SPACE_MB: '192',
+  RBI_BROWSER_MAX_RENDERS: '1500',
+  RBI_FAST_FILL: '1',
+  RBI_UISTATE: '1',
+  RBI_LOCAL_UI: '1',
+  RBI_DEHYDRATE: '1',
   RBI_DELTA: '0',
 }));
 

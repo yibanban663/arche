@@ -48,6 +48,7 @@ function serializeSession(s) {
     user: s.user || {},
     owner: s.owner || '',
     nav: s.nav || null,
+    checkpoint: s.checkpoint || null,
     test: s.test === true ? true : undefined,
     at: Number(s.at) || Date.now(),
   };
@@ -69,6 +70,7 @@ function deserializeSession(raw) {
   if (raw.fakeStorage && typeof raw.fakeStorage === 'object') out.fakeStorage = raw.fakeStorage;
   if (Array.isArray(raw.tokenSwaps)) out.tokenSwaps = raw.tokenSwaps;
   if (raw.nav) out.nav = raw.nav;
+  if (raw.checkpoint && typeof raw.checkpoint === 'object') out.checkpoint = raw.checkpoint;
   if (raw.test === true) out.test = true;
   return out;
 }
