@@ -50,6 +50,7 @@ for (const type of ['hello', 'dom', 'key', 'collect', 'release', 'dom-snapshot',
 // ⑤ 依赖
 require('puppeteer');
 require('ws');
+require('parse5');
 console.log('deps ok');
 
 // ⑥ README 里不写死版本号：版本只在 package.json 和 CHANGELOG.md 里。以前两份 README 里写着一个数，发了几十个版本也没有人改

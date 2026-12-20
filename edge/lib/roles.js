@@ -137,7 +137,9 @@ module.exports = function createRoleShapes(deps) {
     }
     let wait = retryMs;
     const pair = PAIR_TROUBLE.has(reason);
-    if (pair) { const n = Math.min(7, (S.again.get(skey) || 0) + 1); S.again.set(skey, n); wait = Math.min(retryMs, 5000 * Math.pow(3, n - 1)); } // 5 秒、15 秒、45 秒……最长跟别的重试一样
+    const hugeUnfinished = reason === 'unfinished' && /(?:kids|el|size)=(\d+)/.test(String((e && e.info) || '')) && Number(RegExp.$1) >= 500;
+    if (hugeUnfinished) { const n = Math.min(7, (S.again.get(skey) || 0) + 1); S.again.set(skey, n); wait = Math.min(retryMs, 60000 * Math.pow(5, n - 1)); } // 超大动态页（如地图 3721 节点）直接熔断冷却（60s→5m→30m），避免每 5s 后台重抠抢浏览器
+    else if (pair) { const n = Math.min(7, (S.again.get(skey) || 0) + 1); S.again.set(skey, n); wait = Math.min(retryMs, 5000 * Math.pow(3, n - 1)); } // 5 秒、15 秒、45 秒……最长跟别的重试一样
     else S.again.delete(skey);
     S.stats.rejected++;
     S.stats.reasons[reason] = (S.stats.reasons[reason] || 0) + 1;

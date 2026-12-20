@@ -10,7 +10,7 @@ const path = require('node:path');
 const inflight = new Map(); // 文件 → 正在写的那一回（again：写着的时候又要写了一回）
 
 function writeStateFile(dir, name, text, log, async, io) {
-  const f = io || fs, file = path.join(dir, name), tmp = file + '.tmp';
+  const f = io || fs, file = path.join(dir, name), suf = process.env.RBI_WORKER_PREFIX ? ('.' + process.env.RBI_WORKER_PREFIX + process.pid) : '', tmp = file + '.tmp' + suf;
   const say = (e) => { try { if (log) log(String((e && e.message) || e).slice(0, 120)); } catch (e2) {} };
   if (!async) {
     try { f.mkdirSync(dir, { recursive: true }); f.writeFileSync(tmp, text()); f.renameSync(tmp, file); return true; } catch (e) { say(e); return false; }

@@ -200,7 +200,7 @@ test('what a job asks for on top (settle) is still waited on top of the long win
 const recordingPage = () => {
   const calls = [];
   const cdp = { send: async (m) => { calls.push('cdp:' + m); }, on: (ev) => { calls.push('cdpOn:' + ev); } };
-  const what = (fn) => (typeof fn === 'string' ? 'helpers' : /__xyEarlyShadow/.test(String(fn)) ? 'early' : 'open');
+  const what = (fn) => (typeof fn === 'string' ? 'helpers' : /__xyEarlyShadow/.test(String(fn)) ? 'early' : /__xyWsSealed/.test(String(fn)) ? 'wsblock' : 'open');
   return {
     calls, cdp,
     isClosed: () => false,
@@ -214,7 +214,7 @@ const recordingPage = () => {
   };
 };
 const cfg = (extra) => { const c = normalizeEngineOptions(Object.assign({ originUrl: 'http://127.0.0.1:1/', logger: quiet }, extra)); c.helpers = 'var helpers'; return c; }; // 辅助脚本的正文是引擎建引擎时按配置写好放上去的（lib/engine.js）：这里给一段假的
-const PREPARED = ['timeout:20000', 'newDoc:early', 'newDoc:helpers', 'newDoc:open', 'eval', 'cdp:Network.enable', 'intercept:true', 'bind:__xyCanvasOps', 'cdp:Network.setBypassServiceWorker'];
+const PREPARED = ['timeout:20000', 'newDoc:early', 'newDoc:helpers', 'newDoc:open', 'newDoc:wsblock', 'eval', 'cdp:Network.enable', 'intercept:true', 'bind:__xyWsBlocked', 'bind:__xyCanvasOps', 'cdp:Network.setBypassServiceWorker'];
 const OWN = ['on:dialog', 'ctxOn:targetcreated', 'cdpOn:Network.webSocketCreated', 'on:request', 'newDoc:seeding', 'cdp:Emulation.setDeviceMetricsOverride', 'cdp:Emulation.setLocaleOverride', 'cdp:Emulation.setTimezoneOverride', 'eval', 'cdp:Emulation.setUserAgentOverride'];
 
 test('prepare installs on a blank page, once, the part of the set-up that does not depend on the capture — and gives back the page’s CDP session to keep with it', async () => {

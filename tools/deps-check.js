@@ -4,5 +4,6 @@
   const p = require('puppeteer');
   require('fs').accessSync(await p.executablePath());
   require('ws');
+  require('parse5');
   console.log('deps ok');
 })().catch((e) => { console.error(e.message); process.exit(1); });

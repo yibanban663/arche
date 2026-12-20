@@ -24,7 +24,11 @@
   var PREPARE_ON = META('rbi-prepare') === '1'; // 落页备真页（docs/EDGE.md“落页备真页”）：边缘开着，落在照样子填的一页上之后隔一小会儿，叫边缘替他先收一页留着（见 prepare）
   var DELTA_ON = META('rbi-delta') === '1'; // 只发变了的那一块（docs/EDGE.md“只发变了的那一块”）：边缘开着，页内操作回来时只发变了的那几处，这里照着放到手上的页面上（见 patched）
   var STREAM = META('rbi-type-stream') === '1'; // 输字不等（docs/EDGE.md“输字不等”）：边缘开着，一串字的头一下就交、不等停顿；先发的那一帧换上了就放开忙（见 armType、followLater）
-  var KEEP_REAL = META('rbi-keep-real') === '1'; // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：边缘开着，手上留着的、交回去的一串只有落到这一页以后做的——带他去别的页的那几步不留回手上（见 apply 的 onPage）
+  var KEEP_REAL = META('rbi-keep-real') === '1';
+  var TRACK_DOCS = DELTA_ON || KEEP_REAL;
+  var OPTIMISTIC = META('rbi-optimistic') === '1';
+  var SKEL_B64 = META('rbi-skel-b64') === '1';
+  function b64url(s) { try { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } } // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：边缘开着，手上留着的、交回去的一串只有落到这一页以后做的——带他去别的页的那几步不留回手上（见 apply 的 onPage）
   var CSS_ONCE = META('rbi-css-once') === '1'; // 样式只走一趟（docs/EDGE.md“样式只走一趟”）：边缘开着，每次请求带上手上样式的记号（cssh）；记号一样的答复不带样式正文（见 call、apply）
   var myCssHash = CSS_ONCE ? (META('rbi-css') || null) : null; // 手上装的样式的记号：整页打开进来的文档里带着；页内换上来的答复带着样式正文时换成它的
   var DOCDOC = /^([A-Za-z0-9]{8,64})$/.exec(META('rbi-doc')); // 这一份文档的编号（整页打开进来的才有）：交操作时带着，边缘拿这一份当底（见 patched）
@@ -56,7 +60,7 @@
   var lastTypeSend = 0, settling = null, lateSettled = null; // 输字不等：上一次“马上交”是什么时候（两次之间至少隔 TYPE_GAP）；停稳的那一张还在要的那一回（不占着忙，见 followLater）；
   //   回来了可手上还有一次没完：先留着，忙完了再放（见 next）
   var TYPE_GAP = 300;
-  var myDoc = DELTA_ON && DOCDOC ? DOCDOC[1] : null, patches = 0, patchFail = 0, patchBytes = 0; // 只发变了的那一块：手上这一份的编号（边缘给的，整页打开的文档里带着；交操作时带回去让边缘拿它当底）、照着放了几回、放不上去要整份几回、放上去的一共多少字节
+  var myDoc = TRACK_DOCS && DOCDOC ? DOCDOC[1] : null, patches = 0, patchFail = 0, patchBytes = 0, optimisticMarks = 0, optEls = []; // 只发变了的那一块：手上这一份的编号（边缘给的，整页打开的文档里带着；交操作时带回去让边缘拿它当底）、照着放了几回、放不上去要整份几回、放上去的一共多少字节
 
   // 元素的结构位置：从 body 往下数子元素的序号（与引擎的 pathOf 同一算法）。不用元素编号：编号按出现先后发，
   // 前面多一个少一个元素就整体错位；结构位置只看目标自己这条线上的兄弟次序
@@ -137,6 +141,34 @@
     for (i = 0; i < list.length; i++) if (list[i].hasAttribute('disabled')) { list[i].removeAttribute('disabled'); list[i].setAttribute('data-rbi-armed', '1'); }
   }
   // 手上在忙：顶上一条细的进度条，鼠标指着哪儿都是“忙”。看得出这一下交出去了、还在等（以前只有那一条细线，接着点的都被丢掉）
+
+  var optRule = null;
+  function markPending(el) {
+    if (!OPTIMISTIC || !el || el.nodeType !== 1) return;
+    if (!optRule) {
+      optRule = document.createElement('style');
+      optRule.setAttribute('data-rbi-opt-style', '1');
+      optRule.textContent = '[data-rbi-pending="1"]{opacity:.62!important;transform:scale(.985);transition:opacity .08s,transform .08s;outline:2px solid rgba(74,144,217,.45);outline-offset:1px}';
+      (document.head || document.documentElement).appendChild(optRule);
+    }
+    try {
+      el.setAttribute('data-rbi-pending', '1');
+      el.setAttribute('aria-busy', 'true');
+      optEls.push(el);
+      optimisticMarks++;
+      show(true);
+    } catch (e) {}
+  }
+  function clearPending() {
+    if (!optEls.length) return;
+    for (var i = 0; i < optEls.length; i++) {
+      try {
+        optEls[i].removeAttribute('data-rbi-pending');
+        optEls[i].removeAttribute('aria-busy');
+      } catch (e) {}
+    }
+    optEls.length = 0;
+  }
   function show(on) {
     if (on) {
       if (!bar) {
@@ -158,6 +190,7 @@
     } else {
       if (bar) { bar.style.display = 'none'; bar.style.width = '35%'; }
       document.documentElement.removeAttribute('data-rbi-busy');
+      clearPending();
     }
   }
   function note(text) {
@@ -190,7 +223,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, optimistic: OPTIMISTIC, optimisticMarks: optimisticMarks, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -209,7 +242,9 @@
     sent = version;
     lastSent = actions.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); });
     var againNow = rehand; rehand = false; // 跟上以后再交的那一回（见 apply 的 again）：请求里带 again，只带这一回
-    call('/rbi/act', { base: base, actions: actions, skel: mySkel || (GO ? curSkel() : undefined), doc: DELTA_ON && myDoc ? myDoc : undefined, here: KEEP_REAL ? true : undefined, again: againNow ? true : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）。
+    var _sk = mySkel || (GO ? curSkel() : undefined);
+    var _skB64 = SKEL_B64 && _sk ? b64url(_sk) : '';
+    call('/rbi/act', { base: base, actions: actions, skel: _skB64 ? undefined : _sk, skelB64: _skB64 || undefined, doc: TRACK_DOCS && myDoc ? myDoc : undefined, here: KEEP_REAL ? true : undefined, again: againNow ? true : undefined }).then(function (o) { // 手上是预取来的那一页：骨架带回去，点之前对骨架（见 takeWarmed）。手上这一份的编号也带回去：边缘拿它当底，只发变了的那几处（见 patched）。
       //   here：这一串都是落到这一页以后做的（接着用他留着的真页开着时才说，见 apply）——边缘就着他留着的真页只做还没做的
       if (expired(o.status)) return;
       if (queued) return; // 他要去别的页了：这一份换上来马上就得换掉，不换了
@@ -248,7 +283,7 @@
   function follow(token, actions, from) {
     show(false); // 手上已经是换过的页面：进度条、忙的鼠标都收了（busy 还占着：后面的操作等停稳的那一张到了再发）
     early++;
-    return call('/rbi/page', { follow: token, doc: DELTA_ON && myDoc ? myDoc : undefined }).then(function (o) { // 手上这一份的编号也带回去：停稳的那一张拿它当底比
+    return call('/rbi/page', { follow: token, doc: TRACK_DOCS && myDoc ? myDoc : undefined }).then(function (o) { // 手上这一份的编号也带回去：停稳的那一张拿它当底比
       if (expired(o.status) || queued || !o.j || o.j.ok !== true || o.j.same === true) return;
       var again = moreOf(o.j); // 接着发（RBI_MORE_FRAMES）：这是中间的一帧，后面还有——换了以后拿着新票接着要
       try { if (apply(o.j, actions, 'push', undefined, from) === 'full') return fullCopy(o.j, actions, from); } catch (e) {} // 放不上去：要整份
@@ -664,7 +699,7 @@
     var whole;
     if (delta) { whole = false; if (!patched(delta)) return 'full'; } // 照着放（见 patched）；放不上去：要整份。进度条、提示条还在原地
     else whole = swap(j.html, same);
-    myDoc = DELTA_ON && typeof j.id === 'string' && /^[A-Za-z0-9]{1,32}$/.test(j.id) ? j.id : null; // 手上换成这一份了：记下它的编号，下一次交操作时带回去（整份的、只发了那几处的都带）
+    myDoc = TRACK_DOCS && typeof j.id === 'string' && /^[A-Za-z0-9]{1,32}$/.test(j.id) ? j.id : null; // 手上换成这一份了：记下它的编号，下一次交操作时带回去（整份的、只发了那几处的都带）
     if (whole) { clearTimeout(toastT); toastT = null; bar = null; toast = null; } // 整页换：提示条跟着旧 DOM 一起没了（让它淡出的那一下也不用了）。原地换：它还在原地
     HELD = j.held === true;
     var hm = document.querySelector('meta[name="rbi-held"]'); // 页面上的标记跟着变（外面看得出来这一页只给看）
@@ -818,11 +853,11 @@
       try { u = new URL(href, location.href); } catch (x) { u = null; }
       var here = !!u && u.origin === location.origin && u.pathname === location.pathname && u.search === location.search && !u.hash; // 去处就是手上这一页
       var real = !!u && u.origin === location.origin && !/^(?:#|javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href) && !here;
-      if (real) { e.preventDefault(); go(u.pathname + u.search + u.hash, 'push'); return; }
+      if (real) { e.preventDefault(); markPending(a); go(u.pathname + u.search + u.hash, 'push'); return; }
       if (/^(?:javascript:|mailto:|tel:|about:|data:|blob:)/i.test(href)) { e.preventDefault(); return; } // 这些一律不当去处
       e.preventDefault();
       if (here) return; // 点的是“当前这一页”的链接：不用做什么（以前当一次点按重放，白等一回）
-      if (!HELD && idOf(a)) act(clickOf(a));
+      if (!HELD && idOf(a)) { markPending(a); act(clickOf(a)); }
       return;
     }
     if (HELD) return;
@@ -835,7 +870,7 @@
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'OPTION') return; // 输入控件：点按只聚焦，内容另走输入、选择、提交
     if (tag === 'BUTTON' && (!el.getAttribute('type') || el.type === 'submit') && el.form) return; // 提交按钮：等表单的提交事件
-    act(clickOf(el));
+    markPending(el); act(clickOf(el));
   }, true);
 
   // ② 输入：先留在访客自己的页面上；停顿一会儿，或者点按、提交、选择时，才连同其它操作一起交出去
