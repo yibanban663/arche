@@ -87,7 +87,7 @@ class CaptureChannel {
     this.captureStorage = c.captureStorage === true;
     const page = this.page;
     this.sess = await this.engine.open({
-      path: page, storage: c.storage, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
+      path: page, storage: c.storage, proxyDoc: c.proxyDoc === true, dpr: m.dpr, width: m.w, height: m.h, lang: m.lang, langs: m.langs, tz: m.tz,
       data: (call) => this.answer(c.job, page, call),
       key: c.sid, again: c.again === true ? true : null, // 接着用这个人留着的那一页（见 lib/engine.js 的 keep）
       quiet: c.quiet, // 这一次收页的静止窗口（毫秒）：宿主为抠样子的任务自己带上，不跟着引擎的 quietMs 缩
