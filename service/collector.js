@@ -147,7 +147,7 @@ function settingsFromEnv(env) {
   return {
     originUrl, secret,
     edgeUrl: e.RBI_EDGE_URL, maxConcurrent: Number(e.RBI_MAX_PAGES || 16),
-    requestOrigins: String(e.RBI_REQUEST_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean),
+    requestOrigins: [...new Set([String(e.RBI_REQUEST_ORIGINS || ''), String(e.RBI_API_ORIGINS || '')].join(',').split(',').map((s) => s.trim()).filter(Boolean))],
     keepAliveMs: whole('RBI_KEEP_PAGE_MS', 20000), keepAliveMax: whole('RBI_KEEP_PAGE_MAX', 8),
     warmPages: whole('RBI_WARM_PAGES', 0), warmPrepare: e.RBI_WARM_PREPARE === '1', quietMs, quietLongMs, earlyHoldMs, tornShare, thawVisible, thawQuiet, pageWatch, keepWait, keptJobFirst, canvasBitmap, styleUrls, protoUrls, skelFast, blockWebSocket,
   };
