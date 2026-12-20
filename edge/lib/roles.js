@@ -612,6 +612,13 @@ module.exports = function createRoleShapes(deps) {
     noteLinks: (role, list) => noteLinks(String(role || ''), list || []),
     setTemplates: (map) => { S.templates = map && typeof map === 'object' ? map : null; },
     // 源站外壳的资源文件名变了：所有角色的样子都作废（每个角色、每一页重新收一次，不是每个账号收一次）
+    syncSaved: (saved) => {
+      if (!saved || typeof saved !== 'object') return false;
+      if (S.shell && saved.shell && saved.shell !== S.shell) return false;
+      if (!S.shell && saved.shell) S.shell = saved.shell;
+      load(saved);
+      return true;
+    },
     setShell: (fp, saved) => {
       if (!fp) return;
       if (!S.shell) {

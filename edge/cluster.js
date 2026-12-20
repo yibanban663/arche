@@ -277,6 +277,10 @@ function createCluster(options = {}) {
     if (merged.stats && typeof merged.stats === 'object') {
       merged.stats = sumNumObj(results.map((r) => r.json && r.json.stats));
     }
+    if (merged.redis && merged.redis.enabled) {
+      merged.redis = sumNumObj(results.map((r) => r.json && r.json.redis));
+      merged.redis.connected = results.some((r) => r.json && r.json.redis && r.json.redis.connected);
+    }
     if (merged.shapes && typeof merged.shapes === 'object') {
       const sList = results.map((r) => r.json && r.json.shapes).filter(Boolean);
       const sumFields = ['filled', 'fillCalls', 'fillFetch', 'fillBind', 'fillDoc', 'built', 'rejected', 'precollected', 'dropped', 'go', 'goHit'];

@@ -28,6 +28,7 @@ const shapeLib = require('./lib/shape');
 const standin = require('./lib/standin');
 const cookiejar = require('./lib/cookiejar');
 const { createAutoLearner } = require('./lib/autolearn');
+const { createStateStore } = require('./lib/statestore');
 const pagecalls = require('./lib/pagecalls');
 const perturbLib = require('./lib/perturb');
 const clean = require('./lib/clean');
@@ -107,7 +108,10 @@ const MAX_UPLOAD_BYTES = Math.max(1024, Number(process.env.RBI_MAX_UPLOAD_BYTES 
 const pendingUploads = new Map(); // uploadId -> { sid, name, mime, b64, at }
 const SECRET = process.env.RBI_COLLECT_SECRET || '';
 const ADMIN_SECRET_RAW = String(process.env.RBI_ADMIN_SECRET || '').trim();
-const ADMIN_SECRET = ADMIN_SECRET_RAW || SECRET; // 独立管理密钥：配了 RBI_ADMIN_SECRET 后，collector 持有的 RBI_COLLECT_SECRET 无法访问 /rbi/admin/*
+const ADMIN_SECRET = ADMIN_SECRET_RAW || SECRET;
+const REDIS_URL = String(process.env.RBI_REDIS_URL || '').trim();
+const REDIS_PREFIX = String(process.env.RBI_REDIS_PREFIX || ('arche:' + ORIGIN.host.replace(/[^A-Za-z0-9._-]/g, '_') + ':')).trim();
+const SESSION_SECRET = String(process.env.RBI_SESSION_SECRET || SECRET); // 独立管理密钥：配了 RBI_ADMIN_SECRET 后，collector 持有的 RBI_COLLECT_SECRET 无法访问 /rbi/admin/*
 const STATE = process.env.RBI_STATE_DIR || '/state';
 const MANIFEST_FILE = path.join(STATE, 'manifest.json');
 const SCRIPT_FILE = path.join(__dirname, 'public', 'rbi.js');
@@ -224,6 +228,7 @@ if (ADMIN_SECRET_RAW && ADMIN_SECRET_RAW.length < 16) { console.error('RBI_ADMIN
 if (ENGINE_MODE === 'remote' && (!COLLECT_URLS.length || COLLECT_URLS.some((u) => !/^wss?:\/\/\S+$/.test(u)))) { console.error('RBI_COLLECT_URL / RBI_COLLECT_URLS must be ws://host:port/ws addresses, or set RBI_ENGINE=local'); process.exit(2); }
 
 const log = (...a) => { try { console.log(new Date().toISOString(), ...a); } catch (e) {} };
+const stateStore = REDIS_URL ? createStateStore({ redisUrl: REDIS_URL, secret: SESSION_SECRET, prefix: REDIS_PREFIX, log }) : null;
 const stats = { enter: 0, enterFail: 0, renders: 0, renderOk: 0, renderFail: 0, renderMs: 0, bgRenders: 0, bgStopped: 0, busy: 0, calls: 0, denied: 0, deniedBy: {}, writes: 0, anon: 0, anonRedirect: 0, retry: 0, roleFp: 0, live: 0, cacheHit: 0, cacheWait: 0, leftHit: 0, warm: 0, warmOk: 0, warmHit: 0, warmSkip: 0, warmReal: 0, warmYield: 0, againIn: 0, againFresh: 0, early: 0, earlySame: 0, delta: 0, deltaFull: 0, handOver: 0, prepared: 0, preparedSkip: 0, preparedNo: 0, preparedFail: 0, assets: 0, assetDenied: 0, assetBytes: 0, precheck: 0, precheckNow: 0, precheckAgain: 0, precheckSkel: 0, precheckSkelAgain: 0, precheckSkelFast: 0, precheckSkip: 0, sheets: { hit: 0, miss: 0, fail: 0, bytes: 0 }, clean: clean.blank(), timing: { n: 0, ctx: 0, setup: 0, goto: 0, settle: 0, shot: 0, act: 0, wait: 0, calls: 0, callMs: 0, queue: 0, sheets: 0, tidy: 0, pack: 0, packBytes: 0, short: 0 }, captured: {} }; // timing：访客等着的每一次收页各段用了多少毫秒，加在一起（只有数，见 noteTiming）；captured：访客的一页为什么是收的、不是填的，按原因各几次（见 pageForBody）；deniedBy：边缘不转的请求按原因各几次（见 answerData） // sheets：样式表正文取了几次（缓存里有的、去源站取的、没取到的）；clean：发出去之前从文档里拿掉了哪些（只有个数）；warm*：预取要了几次、填好的、短缓存里现成的、没什么可预取的；again*：带着操作的请求接着用他留着的那一页几次（againIn：只做还没做的；againFresh：对不上，那一页重新打开从头做）；early*：先发一帧发了几回、停稳的那一张和先发的一模一样的几回（见 collectPage 的 early）；prepared*：落页备真页几回、已经有了不用收的几回、清单里没有的几回、没收成的几回（见 preparePage）；anon*：只给回源地址时空手问了几次源站、照问出来的带过去几次；retry：给过几页“稍后重试”
 const counters = Object.create(null); // 运行期按接口形态的计数（不落盘）
 // 一段用了多久：毫秒加到 stats.timing[key] 上（这一段出错了也算）。访客等着的和填好的页都走这里的几段（取样式、净化）
@@ -267,10 +272,21 @@ try {
   }
 } catch (e) {}
 let saveT = null;
+function mergeManifestObj(disk) {
+  if (!disk || typeof disk !== 'object') return;
+  if (disk.rules && typeof disk.rules === 'object') Object.assign(manifest.rules, disk.rules);
+  if (disk.pages && typeof disk.pages === 'object') Object.assign(manifest.pages, disk.pages);
+  if (disk.assets && typeof disk.assets === 'object') Object.assign(manifest.assets, disk.assets);
+  if (disk.share && typeof disk.share === 'object') Object.assign(manifest.share, disk.share);
+  if (disk.perPerson && typeof disk.perPerson === 'object') manifest.perPerson = Object.assign({}, manifest.perPerson, disk.perPerson);
+  if (typeof disk.learn === 'boolean') manifest.learn = disk.learn;
+  haveManifest = true;
+}
 const saveManifest = () => {
   if (saveT) return;
   saveT = setTimeout(() => {
     saveT = null;
+    if (stateStore) stateStore.saveJson('manifest', manifest).catch(() => {});
     if (STATE_ASYNC) return stateFile.writeStateFile(STATE, 'manifest.json', () => JSON.stringify(manifest, null, 1), (m) => log('manifest not saved:', m), true); // 写在别的线程上做（RBI_STATE_ASYNC）
     try { fs.mkdirSync(STATE, { recursive: true }); const tmpM = MANIFEST_FILE + '.tmp' + (WORKER_PREFIX ? ('.' + WORKER_PREFIX + process.pid) : ''); fs.writeFileSync(tmpM, JSON.stringify(manifest, null, 1)); fs.renameSync(tmpM, MANIFEST_FILE); } catch (e) { log('manifest not saved:', e.message); }
   }, 500);
@@ -333,14 +349,35 @@ async function anonRedirect(full) {
 const sessions = new Map();
 const newId = (n) => crypto.randomBytes(n).toString('hex');
 // 替身令牌现在由 lib/standin.js 按真令牌的结构生成（随机串只作兜底，见 randomFake）
-function sessionOf(req) {
+function sidFromReq(req) {
   const m = /(?:^|;\s*)rbi_sid=((?:s\d+w\d+-)?[0-9a-f]{48})(?:;|$)/.exec(String(req.headers.cookie || ''));
-  if (!m) return null;
-  const s = sessions.get(m[1]);
+  return m ? m[1] : null;
+}
+function sessionOf(req) {
+  const sid = sidFromReq(req);
+  if (!sid) return null;
+  const s = sessions.get(sid);
   if (!s) return null;
-  if (Date.now() - s.at > SESSION_TTL_MS) { sessions.delete(m[1]); return null; }
+  if (Date.now() - s.at > SESSION_TTL_MS) { sessions.delete(sid); return null; }
   s.at = Date.now();
   return s;
+}
+async function loadSession(req) {
+  const local = sessionOf(req);
+  if (local || !stateStore) return local;
+  const sid = sidFromReq(req);
+  if (!sid) return null;
+  const remote = await stateStore.loadSession(sid);
+  if (!remote) return null;
+  if (Date.now() - remote.at > SESSION_TTL_MS) { stateStore.deleteSession(sid).catch(() => {}); return null; }
+  remote.at = Date.now();
+  if (sessions.size >= MAX_SESSIONS) { let oldest = null; for (const x of sessions.values()) if (!oldest || x.at < oldest.at) oldest = x; if (oldest) sessions.delete(oldest.sid); }
+  sessions.set(sid, remote);
+  return remote;
+}
+function persistSession(sess) {
+  if (!stateStore || !sess) return Promise.resolve(false);
+  return stateStore.saveSession(sess, SESSION_TTL_MS);
 }
 setInterval(() => { const now = Date.now(); for (const [k, s] of sessions) if (now - s.at > SESSION_TTL_MS) sessions.delete(k); }, 60000).unref();
 
@@ -988,7 +1025,7 @@ async function collectPage(session, full, anonymous, held, list, rec, pre, why, 
   job.page = page;
   if (ROLE_FP && session && !String(session.user.role || '')) { // 登录结果里没有说角色的：拿这一页导航的样子当他所在的组（见 lib/navfp.js）。还没有组的，页上有导航就分；有了的，看到链接更多的导航才换
     const nav = navfp.nextGroup(navfp.navFingerprint(page.html, shape), session.nav);
-    if (nav) { session.nav = nav; stats.roleFp++; }
+    if (nav) { session.nav = nav; stats.roleFp++; persistSession(session).catch(() => {}); }
   }
   if (kept) { kept.page = page; noteKeptDoc(kept); } // 留着他回到刚离开的这一页时用（见 leftPage）
   if (job.record && roles) { try { roles.notePage(session, job); if (list.length && !job.wrote && !perPersonOnly(shape(String(job.landed || '').split(/[?#]/)[0]))) roles.noteAction(session, job); } catch (e) { log('note for shapes failed:', String(e && e.message || e).slice(0, 120)); } } // 给样子用的收尾出错，不挡访客。操作之后落地的那一页：没带写操作才另找时间重走一遍来抠
@@ -1291,7 +1328,7 @@ async function fetchJson(session, url, held) {
   else if (Array.isArray(session.tokenSwaps) && session.tokenSwaps.length) fh.authorization = 'Bearer ' + session.tokenSwaps[0][1];
   if (session.cookies && session.cookies.size) fh.cookie = cookiejar.cookieHeader(session.cookies);
   const up = await upstream('GET', u.pathname + u.search, { headers: fh });
-  if (up && up.rawSetCookies && up.rawSetCookies.length && session.cookies) cookiejar.parseSetCookies(up.rawSetCookies, session.cookies);
+  if (up && up.rawSetCookies && up.rawSetCookies.length && session.cookies) { cookiejar.parseSetCookies(up.rawSetCookies, session.cookies); persistSession(session).catch(() => {}); }
   if (!up || up.status !== 200) return null;
   try { const j = JSON.parse(up.body.toString('utf8')); if (OFFERED) offered.answer(session.owner, j); return j && typeof j === 'object' ? j : null; } catch (e) { return null; } // 编号不用人写：照样子填页时转给他的答复，也是这个站交给他的
 }
@@ -1341,6 +1378,7 @@ const saveShapes = () => {
   if (!roles || shapeSaveT) return;
   shapeSaveT = setTimeout(() => {
     shapeSaveT = null;
+    if (stateStore) stateStore.saveJson('shapes', roles.dump()).catch(() => {});
     if (STATE_ASYNC) return stateFile.writeStateFile(STATE, 'shapes.json', () => JSON.stringify(roles.dump()), (m) => log('shapes not saved:', m), true); // 写在别的线程上做（RBI_STATE_ASYNC）。内容函数写真要写的时候才调：排着的这一会儿样子又长了，写出的是最新的
     try { fs.mkdirSync(STATE, { recursive: true }); const tmpS = SHAPE_FILE + '.tmp' + (WORKER_PREFIX ? ('.' + WORKER_PREFIX + process.pid) : ''); fs.writeFileSync(tmpS, JSON.stringify(roles.dump())); fs.renameSync(tmpS, SHAPE_FILE); } catch (e) { log('shapes not saved:', e.message); }
   }, 2000);
@@ -1496,7 +1534,7 @@ async function answerData(jobId, call) {
   const up = isApiOrigin
     ? await upstreamUrl(method, u.href, { headers, body: call.body == null ? undefined : String(call.body).slice(0, 1024 * 1024) })
     : await upstream(method, u.pathname + u.search, { headers, body: call.body == null ? undefined : String(call.body).slice(0, 1024 * 1024) });
-  if (!isApiOrigin && up && up.rawSetCookies && up.rawSetCookies.length && job.cookies) cookiejar.parseSetCookies(up.rawSetCookies, job.cookies);
+  if (!isApiOrigin && up && up.rawSetCookies && up.rawSetCookies.length && job.cookies) { cookiejar.parseSetCookies(up.rawSetCookies, job.cookies); if (job.session) persistSession(job.session).catch(() => {}); }
   if (!up) return { deny: true, status: 502, why: 'origin did not answer' };
   let out = up.body;
   if (job.perturb && /^(GET|HEAD)$/.test(method) && up.status === 200 && !/^(?:image|font|audio|video|model)\//i.test(String(up.headers['content-type'] || ''))) out = job.perturb.body(out); // 换了数据收的那一遍：交给页面的答复换成假数据，源站那边不变
@@ -1569,7 +1607,9 @@ async function onEnter(req, res, body) {
   if (got.token) {
     if (sessions.size >= MAX_SESSIONS) { let oldest = null; for (const s of sessions.values()) if (!oldest || s.at < oldest.at) oldest = s; if (oldest) sessions.delete(oldest.sid); }
     const sid = WORKER_PREFIX + newId(24);
-    sessions.set(sid, { sid, token: got.token, fake: standin.standIn(got.token, got.user, { salt: String(got.user.username || '') }), claims: standin.claimsOf(got.token), user: got.user, owner: String(got.user.username || ''), at: Date.now(), skel: new Map() });
+    const created = { sid, token: got.token, fake: standin.standIn(got.token, got.user, { salt: String(got.user.username || '') }), claims: standin.claimsOf(got.token), user: got.user, owner: String(got.user.username || ''), at: Date.now(), skel: new Map() };
+    sessions.set(sid, created);
+    await persistSession(created);
     res.setHeader('set-cookie', 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000));
     return sendJson(res, 200, { ok: true, to: SITE.homePath, user: { display_name: got.user.display_name, role: got.user.role } }); // 令牌不出边缘
   }
@@ -1740,7 +1780,9 @@ async function onProxyLogin(req, res, body) {
     const user = { username: uname, display_name: String((json && (json.display_name || (json.user && json.user.display_name))) || uname), role };
     const fake = token ? standin.standIn(token, user, { salt: uname }) : '';
     const claims = token ? standin.claimsOf(token) : null;
-    sessions.set(sid, { sid, token: token || null, cookies: jar, fake, claims, user, owner: uname, at: Date.now(), skel: new Map() });
+    const created = { sid, token: token || null, cookies: jar, fake, claims, user, owner: uname, at: Date.now(), skel: new Map() };
+    sessions.set(sid, created);
+    await persistSession(created);
     res.setHeader('set-cookie', 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000));
     let nextPath = SITE.homePath || '/';
     if (finalRedirectOnOrigin && /^\//.test(finalRedirectOnOrigin)) nextPath = finalRedirectOnOrigin;
@@ -1874,7 +1916,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/rbi/admin/')) {
       const givenAdmin = String(req.headers['x-admin-secret'] || req.headers['x-collect-secret'] || '');
       if (!givenAdmin || givenAdmin !== ADMIN_SECRET) return sendJson(res, 403, { ok: false });
-      if (p === '/rbi/admin/state' && req.method === 'GET') { const al = autoLearn.state(); return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, calls: callLog.state(), shapes: roles ? roles.state() : null, observation: al.observation, heal: al.heal }); }
+      if (p === '/rbi/admin/state' && req.method === 'GET') { const al = autoLearn.state(); return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, calls: callLog.state(), shapes: roles ? roles.state() : null, observation: al.observation, heal: al.heal, redis: stateStore ? stateStore.stats() : { enabled: false } }); }
       if (p === '/rbi/admin/observe' && req.method === 'POST') {
         const b = await readJson(req, 16384);
         const method = String(b.method || 'GET').toUpperCase();
@@ -1973,7 +2015,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/rbi/enter') return await onEnter(req, res, await readJson(req, 8192));
     if (req.method === 'POST' && p === '/rbi/proxy-login') return await onProxyLogin(req, res, await readJson(req, 16384));
     if (req.method === 'POST' && p === '/rbi/upload') {
-      const session = sessionOf(req);
+      const session = await loadSession(req);
       if (!session && !BARE) return sendJson(res, 401, { ok: false, msg: 'login required' });
       const b = await readJson(req, Math.ceil(MAX_UPLOAD_BYTES * 1.45) + 4096);
       const b64 = typeof b.b64 === 'string' ? b.b64 : '';
@@ -1989,7 +2031,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, uploadId, size: rawBytes });
     }
         if (req.method === 'GET' && p === '/rbi/stream') {
-      const session = sessionOf(req);
+      const session = await loadSession(req);
       const tok = String(u.searchParams.get('follow') || '');
       const expectedSid = session ? session.sid : 'anonymous';
       const f = (session || BARE) && tok.length <= 64 ? follows.get(tok) : null;
@@ -2037,7 +2079,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && p === '/rbi/download') {
-      const session = sessionOf(req);
+      const session = await loadSession(req);
       if (!session && !BARE) return sendJson(res, 401, { ok: false, msg: 'login required' });
       const rawTarget = String(u.searchParams.get('path') || '').trim();
       if (!rawTarget) return sendJson(res, 400, { ok: false, msg: 'missing path' });
@@ -2065,7 +2107,7 @@ const server = http.createServer(async (req, res) => {
       };
       return sendBytes(res, 200, dlHeaders, up.body, false);
     }
-        if (req.method === 'POST' && p === '/rbi/leave') { const s = sessionOf(req); if (s) sessions.delete(s.sid); res.setHeader('set-cookie', 'rbi_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'); return sendJson(res, 200, { ok: true }); }
+        if (req.method === 'POST' && p === '/rbi/leave') { const s = await loadSession(req); const sid = s ? s.sid : sidFromReq(req); if (sid) { sessions.delete(sid); if (stateStore) await stateStore.deleteSession(sid); } res.setHeader('set-cookie', 'rbi_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'); return sendJson(res, 200, { ok: true }); }
     const numbered = /^\/rbi-([0-9a-f]{12})\.js$/.exec(p); // 带编号的地址：编号对得上，这一份内容就不会再变，让浏览器一直留着
     if (p === '/rbi.js' || numbered) {
       const sc = scriptNow();
@@ -2076,8 +2118,8 @@ const server = http.createServer(async (req, res) => {
     }
     if ((req.method === 'POST' && (p === '/rbi/act' || p === '/rbi/page')) || (req.method === 'GET' && p === '/rbi/page')) {
       const b = req.method === 'POST' ? await readJson(req, 1024 * 1024) : { path: u.searchParams.get('path') || '/', back: u.searchParams.get('back') === '1' }; // GET 是固定脚本要一页（应用内换页）；back=1 是浏览器的前进、后退
-      if (tooFast('act', String((sessionOf(req) || {}).sid || req.socket.remoteAddress), 240, 60000)) return sendJson(res, 429, { ok: false, msg: 'too many requests' });
-      const session = sessionOf(req);
+      const session = await loadSession(req);
+      if (tooFast('act', String((session || {}).sid || req.socket.remoteAddress), 240, 60000)) return sendJson(res, 429, { ok: false, msg: 'too many requests' });
       const want = p === '/rbi/page' ? String(b.path || '/') : String(b.base || SITE.loginPath); // 没登录的人只有登录页
       if (!session && !BARE && shape(want.split(/[?#]/)[0]) !== SITE.loginPath) return sendJson(res, 401, { ok: false, msg: 'login required' }); // 只给了回源地址时没登录的人也能要页、交操作（页内换页）：源站怎么对待不带凭证的人，他就得到什么
       const actions = p === '/rbi/act' ? cleanActions(b.actions) : [];
@@ -2209,7 +2251,9 @@ const server = http.createServer(async (req, res) => {
         const sid = WORKER_PREFIX + newId(24);
         const user = { username: 'user', display_name: 'user', role: 'user' };
         const stInfo = got.r._capturedStorage ? buildZeroConfStorage(got.r._capturedStorage) : { fakeStorage: null, tokenSwaps: [] };
-        sessions.set(sid, { sid, token: '', cookies: got.r._anonJar || new Map(), fakeStorage: stInfo.fakeStorage, tokenSwaps: stInfo.tokenSwaps, fake: newId(18), user, owner: 'u:' + sid.slice(0, 12), at: Date.now() });
+        const promoted = { sid, token: '', cookies: got.r._anonJar || new Map(), fakeStorage: stInfo.fakeStorage, tokenSwaps: stInfo.tokenSwaps, fake: newId(18), user, owner: 'u:' + sid.slice(0, 12), at: Date.now(), skel: new Map() };
+        sessions.set(sid, promoted);
+        await persistSession(promoted);
         actHeaders = Object.assign({}, JSON_HEADERS, { 'set-cookie': 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000) });
         log('zeroconf: promoted anonymous login to edge session, cookies=' + (got.r._anonJar ? got.r._anonJar.size : 0) + ' storageSwaps=' + stInfo.tokenSwaps.length);
       }
@@ -2223,7 +2267,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/rbi/')) return sendJson(res, 404, { ok: false }); // /rbi/ 下只有上面这些入口，其余的从不当成页面
     // 打开一个页面
     pageAsk = true; back = p + u.search;
-    const session = sessionOf(req);
+    const session = await loadSession(req);
     if (!session && BARE) { // 只给了回源地址：没登录的人要哪一页都给（源站怎么对待不带凭证的人，他就得到什么）。先问一次源站（见 anonRedirect）；登录页谁都一样
       const to = await anonRedirect(p + u.search);
       if (to) { res.writeHead(302, { location: to, 'cache-control': 'no-store' }); return res.end(); }
@@ -2307,9 +2351,29 @@ if (STATE_SYNC_MS > 0) {
     } catch (e) {}
   }, STATE_SYNC_MS).unref();
 }
+let redisShapesCache = null;
+if (stateStore) {
+  log('stateless redis store enabled prefix=' + REDIS_PREFIX);
+  stateStore.loadJson('manifest').then((m) => {
+    if (m && typeof m === 'object') { mergeManifestObj(m); log('redis: hydrated manifest rules=' + Object.keys(manifest.rules).length + ' pages=' + Object.keys(manifest.pages).length); }
+    else if (haveManifest) stateStore.saveJson('manifest', manifest).catch(() => {});
+  }).catch(() => {});
+  stateStore.loadJson('shapes').then((sh) => {
+    if (sh && typeof sh === 'object') { redisShapesCache = sh; if (roles && typeof roles.syncSaved === 'function') roles.syncSaved(sh); }
+  }).catch(() => {});
+  stateStore.onSync((ev) => {
+    if (!ev || typeof ev !== 'object') return;
+    if (ev.kind === 'logout' && typeof ev.sid === 'string') { sessions.delete(ev.sid); return; }
+    if (ev.kind === 'manifest') { stateStore.loadJson('manifest').then((m) => { if (m) mergeManifestObj(m); }).catch(() => {}); return; }
+    if (ev.kind === 'shapes' && roles && typeof roles.syncSaved === 'function') {
+      stateStore.loadJson('shapes').then((sh) => { if (sh) { redisShapesCache = sh; roles.syncSaved(sh); } }).catch(() => {});
+    }
+  });
+  for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => { try { stateStore.close(); } catch (e) {} });
+}
 if (roles || CALLS_FILE) {
   startShellCheck({
-    readSaved: () => JSON.parse(fs.readFileSync(SHAPE_FILE, 'utf8')),
+    readSaved: () => { if (redisShapesCache) return redisShapesCache; return JSON.parse(fs.readFileSync(SHAPE_FILE, 'utf8')); },
     fingerprint: shellFingerprint,
     apply: (fp, saved) => { if (roles) roles.setShell(fp, saved); if (CALLS_FILE) callLog.setShell(fp); }, // 外壳对得上才用留下来的样子
     retryMs: SHELL_START_RETRY_MS, tries: SHELL_START_TRIES, intervalMs: SHELL_CHECK_MS,
