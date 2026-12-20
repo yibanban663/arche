@@ -2226,13 +2226,25 @@ const server = http.createServer(async (req, res) => {
       if (got.first) { // 操作之后头一张变了的样子先到：就是它先给他；停稳的那一张记下，他拿着票来要（见 followNote）
         const page = await got.first.catch(() => null); // 净化好了的那一张（净化不了的不要：照旧等停稳的）
         if (page) {
+          let earlyHeaders = JSON_HEADERS;
+          let effSession = session;
+          if (!effSession && BARE && USER_WRITES && ((page._anonJar && page._anonJar.size > 0) || (page._capturedStorage && Object.keys(page._capturedStorage).length > 0))) {
+            const sid = WORKER_PREFIX + newId(24);
+            const user = { username: 'user', display_name: 'user', role: 'user' };
+            const stInfo = page._capturedStorage ? buildZeroConfStorage(page._capturedStorage) : { fakeStorage: null, tokenSwaps: [] };
+            effSession = { sid, token: '', cookies: page._anonJar || new Map(), fakeStorage: stInfo.fakeStorage, tokenSwaps: stInfo.tokenSwaps, fake: newId(18), user, owner: 'u:' + sid.slice(0, 12), at: Date.now(), skel: new Map() };
+            sessions.set(sid, effSession);
+            await persistSession(effSession);
+            earlyHeaders = Object.assign({}, JSON_HEADERS, { 'set-cookie': 'rbi_sid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL_MS / 1000) });
+            log('zeroconf: promoted anonymous login on early frame to edge session, cookies=' + (page._anonJar ? page._anonJar.size : 0) + ' storageSwaps=' + stInfo.tokenSwaps.length);
+          }
           const token = newId(12);
-          followNote(session, token, asking, page, first.job, 0);
+          followNote(effSession, token, asking, page, first.job, 0);
           stats.early++;
           if (process.env.RBI_DEBUG === '1') log('early', shape(want.split('?')[0]).slice(0, 80), 'ms=' + (Date.now() - tReq), 'actions=' + actions.length, 'running=' + running); // 先发的那一帧给了多快（排查用：只有路径形态和数）
-          if (session) noteSent(session, page);
-          const d = session ? deltaOf(session, page, b) : null; // 只发变了的那一块（RBI_DELTA）：先发的那一帧拿访客点之前手上那一份当底比
-          return sendBuffer(res, req, 200, d ? Buffer.from(deltaJson(page, d, { early: true, follow: token })) : pageBuf(b, u, page, { early: true, follow: token }), JSON_HEADERS, once({}));
+          if (effSession) noteSent(effSession, page);
+          const d = effSession ? deltaOf(effSession, page, b) : null; // 只发变了的那一块（RBI_DELTA）：先发的那一帧拿访客点之前手上那一份当底比
+          return sendBuffer(res, req, 200, d ? Buffer.from(deltaJson(page, d, { early: true, follow: token })) : pageBuf(b, u, page, { early: true, follow: token }), earlyHeaders, once({}));
         }
         got = { got: await asking };
       }
