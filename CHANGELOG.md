@@ -1,3 +1,15 @@
+# v0.92.0
+
+模板命中率提升与 AI 对话 SSE 实时逐字流式增量推送（`/rbi/stream`）。
+
+- **复杂详情页模板命中率提升（`edge/lib/roles.js`）**：
+  - 新增跨页同形态具体路径记忆（`S.knownUrls`）：从列表页进入带 ID 详情页（如 `/projects/*`、`/orders/*`）时，自动利用列表页见过的同类兄弟路径完成双样本对照，消除 `reason=no-second` 导致的模板拒建；
+  - 单条记录场景下回退单 URL 数据扰动对照（仍经 `fromPair` 零残留严检，绝不破安全红线）；`/rbi/admin/state` 新增 `knownSiblings` 与 `hitRate` 指标。
+- **AI 对话 SSE 实时逐字流式增量推送（`GET /rbi/stream`、`edge/edge.js`、`edge/public/rbi.js`、`edge/lib/presets.js`）**：
+  - `FAST` / `UNIVERSAL` 预设默认开启 `RBI_STREAM_SSE=1` 并将中间增量帧上限从 2 提升至 24（最高 40）；
+  - 新增 `GET /rbi/stream?follow=<token>`（`text/event-stream` + `X-Accel-Buffering: no`），持续推送已净化的增量 DOM 帧（`event: frame` → `event: done`）；
+  - 访客脚本通过 `EventSource` 实时接收并用 `morph` 原地无闪烁刷新 DOM（兼容 `POST /rbi/page { follow }` 自动回退），在 0 源站 JS / 0 源站 JSON / 0 凭据泄露前提下实现接近原生的 AI 流式打字机体验。
+
 # v0.91.0
 
 产品化闭环：动态多站点热加载控制面 API、同源 `<iframe>` 安全内联渲染、SAML POST 表单式 SSO、原生 `confirm()` 可配置放行，以及真实访客浏览器全交互验证与 SVG 拖拽修复。

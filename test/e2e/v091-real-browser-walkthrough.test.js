@@ -103,6 +103,7 @@ test('real visitor Chromium walkthrough: human mouse drag & wheel on SVG React-F
       RBI_EARLY_FRAME: '0',
       RBI_QUIET_MS: '180',
       RBI_DIALOG_ACCEPT: '1',
+      RBI_LOCAL_VIEWPORT: '0',
     }),
   });
   await cluster.start();
