@@ -104,6 +104,20 @@ function renderPrometheusMetrics(siteSnapshots) {
     }
   }
 
+  emitHeader('arche_uistate_hits_total', 'counter', 'Interactive clicks served directly from learned zero-Chromium UI transition cache.');
+  emitHeader('arche_uistate_rules', 'gauge', 'Number of verified pure-UI transition rules currently loaded.');
+  emitHeader('arche_fast_fills_total', 'counter', 'Template-filled pages served via verified zero-parse5 fast-fill path.');
+  emitHeader('arche_dehydrated_restores_total', 'counter', 'Evicted sessions seamlessly rehydrated from Tier-3 checkpoints.');
+  for (const s of list) {
+    const site = s.site || 'default';
+    const st = (s.stats && typeof s.stats === 'object') ? s.stats : {};
+    const ui = (s.uistate && typeof s.uistate === 'object') ? s.uistate : {};
+    emit('arche_uistate_hits_total', ui.hits, { site });
+    emit('arche_uistate_rules', ui.rules, { site });
+    emit('arche_fast_fills_total', st.fastFills, { site });
+    emit('arche_dehydrated_restores_total', st.dehydratedRestores, { site });
+  }
+
   return lines.join('\n') + '\n';
 }
 

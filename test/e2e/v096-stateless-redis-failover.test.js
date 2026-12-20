@@ -20,6 +20,7 @@ function startMockRedis() {
   const conns = new Set();
   const server = net.createServer((sock) => {
     conns.add(sock);
+    sock.on('error', () => {});
     sock.on('close', () => conns.delete(sock));
     let buf = Buffer.alloc(0);
     let db = 0;

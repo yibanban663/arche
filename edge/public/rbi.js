@@ -31,6 +31,9 @@
   var LOCAL_VP = META('rbi-local-viewport') === '1';
   var CLICK_FILTER = META('rbi-click-filter') === '1';
   var SWR_CACHE = META('rbi-swr-cache') === '1';
+  var LOCAL_UI = META('rbi-local-ui') === '1';
+  var SWR_FRESH_MS = Math.max(0, Number(META('rbi-swr-fresh') || 0) || 0);
+  var localUiHits = 0, swrFreshSkips = 0;
   var SKEL_B64 = META('rbi-skel-b64') === '1';
   var STREAM_SSE = META('rbi-stream') === '1';
   function b64url(s) { try { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } } // 接着用他留着的真页（docs/EDGE.md“接着用他留着的真页”）：边缘开着，手上留着的、交回去的一串只有落到这一页以后做的——带他去别的页的那几步不留回手上（见 apply 的 onPage）
@@ -99,12 +102,12 @@
     return tag + (kids.length ? '(' + kids.join(',') + ')' : '');
   }
   function curSkel() {
-    var out = [], last = '', i, c, s;
+    var out = [], i, c, s;
     for (i = 0; i < document.body.children.length; i++) {
       c = document.body.children[i];
       if (SKIP[c.tagName] || c.hasAttribute('data-rbi-bar') || c.hasAttribute('data-rbi-note')) continue;
       s = skelEl(c);
-      if (s && s !== last) { out.push(s); last = s; }
+      if (s) out.push(s);
     }
     return out.join(',');
   }
@@ -396,7 +399,7 @@
       .then(function (r) { return r.json().catch(function () { return null; }).then(function (j) { return { status: r.status, j: j }; }); });
   }
   function expired(status) { if (status === 401) { leaving = true; location.href = '/login'; return true; } return false; }
-  window.__rbiDebug = function () { return { busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, optimistic: OPTIMISTIC, optimisticMarks: optimisticMarks, earlyClicks: earlyClicks, localPans: localPans, localZooms: localZooms, ignoredClicks: ignoredClicks, swrHits: swrHits, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
+  window.__rbiDebug = function () { return { localUiHits: localUiHits, swrFreshSkips: swrFreshSkips, busy: busy, pending: pending.length, version: version, sent: sent, base: base, held: HELD, login: LOGIN, dirty: dirty().length, lastSent: lastSent, queued: queued ? queued.p : null, warmKept: warmKept, warmOff: warmOff, warmFail: warmFail, warming: warming, warmReal: warmReal, eager: EAGER, early: early, prepared: prepared, skel: mySkel ? mySkel.length : 0, refreshed: refreshed, swaps: swaps, morphs: morphs, morphFail: morphFail, patches: patches, patchFail: patchFail, patchBytes: patchBytes, doc: !!myDoc, optimistic: OPTIMISTIC, optimisticMarks: optimisticMarks, earlyClicks: earlyClicks, localPans: localPans, localZooms: localZooms, ignoredClicks: ignoredClicks, swrHits: swrHits, css: myCssHash ? 1 : 0, stream: STREAM, settling: !!settling, pendingNow: pending.map(function (a) { return a.kind + ':' + (a.path || a.id) + ':' + (a.value === undefined ? '-' : a.value.length); }) }; }; // 只读的状态（给排查用：只有种类、位置、长度）
   // 边缘没给页面时的话：按情况说人话，不把内部的说法原样给访客看
   function fail(msg, status) {
     var t = '';
@@ -1182,6 +1185,36 @@
     var tag = t.tagName.toUpperCase();
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION' || t.isContentEditable) return;
     var surface = findDragSurface(t);
+  function isLocalUiTarget(el) {
+    if (!LOCAL_UI || !el || !(el instanceof HTMLElement)) return false;
+    var sumEl = el.tagName === 'SUMMARY' ? el : (el.closest ? el.closest('summary') : null);
+    if (sumEl && sumEl.parentElement && sumEl.parentElement.tagName === 'DETAILS' && !el.closest('a[href]')) return true;
+    var tabEl = (el.getAttribute && el.getAttribute('role') === 'tab') ? el : (el.closest ? el.closest('[role="tab"]') : null);
+    if (tabEl && tabEl.getAttribute('aria-controls') && !tabEl.hasAttribute('data-rbi-write')) {
+      var panelId = tabEl.getAttribute('aria-controls');
+      var targetPanel = panelId ? document.getElementById(panelId) : null;
+      var tabList = tabEl.closest && tabEl.closest('[role="tablist"]');
+      if (targetPanel && targetPanel.getAttribute('role') === 'tabpanel' && tabList) {
+        var tabs = tabList.querySelectorAll('[role="tab"][aria-controls]');
+        if (tabs.length >= 2) {
+          var ok = true;
+          for (var i = 0; i < tabs.length; i++) {
+            var pid = tabs[i].getAttribute('aria-controls');
+            if (!pid || !document.getElementById(pid)) { ok = false; break; }
+          }
+          if (ok) return true;
+        }
+      }
+    }
+    var expEl = (el.hasAttribute && el.hasAttribute('aria-expanded') && el.hasAttribute('aria-controls')) ? el : (el.closest ? el.closest('[aria-expanded][aria-controls]') : null);
+    if (expEl && !expEl.closest('a[href]') && !(expEl.tagName === 'BUTTON' && expEl.form) && !expEl.hasAttribute('data-rbi-write')) {
+      var ctrlId = expEl.getAttribute('aria-controls');
+      var ctrlTarget = ctrlId ? document.getElementById(ctrlId) : null;
+      if (ctrlTarget && (ctrlTarget.hasAttribute('hidden') || ctrlTarget.hasAttribute('data-rbi-local-ctrl') || ctrlTarget.getAttribute('aria-hidden') === 'true' || ctrlTarget.getAttribute('aria-hidden') === 'false')) return true;
+    }
+    return false;
+  }
+
     // Universal safe pointerdown early-fire: only on non-drag read-only nav links and nav/tab items
     if (OPTIMISTIC && !surface && !busy && !leaving) {
       var aLink = t.closest ? t.closest('a') : null;
@@ -1202,7 +1235,7 @@
       } else {
         var earlyEl = idOf(t);
         while (earlyEl && !(earlyEl instanceof HTMLElement) && earlyEl !== document.body) earlyEl = earlyEl.parentElement;
-        if (isSafeEarlyControl(earlyEl)) {
+        if (isSafeEarlyControl(earlyEl) && !isLocalUiTarget(earlyEl)) {
           earlyDown = { el: earlyEl, at: Date.now() };
           earlyClicks++;
           var ea = clickOf(earlyEl);
@@ -1215,6 +1248,12 @@
             swrHits++;
             silentReq = true;
             try { swap(tabHit.j.html, true); reapplyLocalViewports(); } catch (x) {}
+            if (SWR_FRESH_MS > 0 && (Date.now() - tabHit.at) <= SWR_FRESH_MS) {
+              swrFreshSkips++;
+              swrActiveKey = tabKey;
+              silentReq = false;
+              return;
+            }
             act(ea);
             return;
           }
@@ -1453,6 +1492,63 @@
     var tag = el.tagName;
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'OPTION') return; // 输入控件：点按只聚焦，内容另走输入、选择、提交
     if (tag === 'BUTTON' && (!el.getAttribute('type') || el.type === 'submit') && el.form) return; // 提交按钮：等表单的提交事件
+    // W3C Standard Zero-Chromium Local Pure-UI Offload (v0.98.0): 0ms, 0 requests, 0 Collector slots!
+    if (LOCAL_UI) {
+      var sumEl = el.tagName === 'SUMMARY' ? el : (el.closest ? el.closest('summary') : null);
+      if (sumEl && sumEl.parentElement && sumEl.parentElement.tagName === 'DETAILS' && !el.closest('a[href]')) {
+        e.preventDefault();
+        sumEl.parentElement.open = !sumEl.parentElement.open;
+        localUiHits++;
+        return;
+      }
+      var tabEl = (el.getAttribute && el.getAttribute('role') === 'tab') ? el : (el.closest ? el.closest('[role="tab"]') : null);
+      if (tabEl && tabEl.getAttribute('aria-controls') && !tabEl.hasAttribute('data-rbi-write')) {
+        var panelId = tabEl.getAttribute('aria-controls');
+        var targetPanel = panelId ? document.getElementById(panelId) : null;
+        if (targetPanel && targetPanel.getAttribute('role') === 'tabpanel') {
+          var tabList = tabEl.closest('[role="tablist"]');
+          if (tabList) {
+            var tabs = tabList.querySelectorAll('[role="tab"][aria-controls]');
+            var allPreRendered = tabs.length >= 2;
+            for (var ti = 0; ti < tabs.length; ti++) {
+              var pid = tabs[ti].getAttribute('aria-controls');
+              if (!pid || !document.getElementById(pid)) { allPreRendered = false; break; }
+            }
+            if (allPreRendered) {
+              for (var tj = 0; tj < tabs.length; tj++) {
+                var isCur = tabs[tj] === tabEl;
+                tabs[tj].setAttribute('aria-selected', isCur ? 'true' : 'false');
+                var pNode = document.getElementById(tabs[tj].getAttribute('aria-controls'));
+                if (pNode) {
+                  if (isCur) { pNode.removeAttribute('hidden'); if (pNode.style.display === 'none') pNode.style.display = ''; }
+                  else { pNode.setAttribute('hidden', ''); }
+                }
+              }
+              localUiHits++;
+              return;
+            }
+          }
+        }
+      }
+      var expEl = (el.hasAttribute && el.hasAttribute('aria-expanded') && el.hasAttribute('aria-controls')) ? el : (el.closest ? el.closest('[aria-expanded][aria-controls]') : null);
+      if (expEl && !expEl.closest('a[href]') && !(expEl.tagName === 'BUTTON' && expEl.form) && !expEl.hasAttribute('data-rbi-write')) {
+        var ctrlId = expEl.getAttribute('aria-controls');
+        var ctrlTarget = ctrlId ? document.getElementById(ctrlId) : null;
+        if (ctrlTarget && (ctrlTarget.hasAttribute('hidden') || ctrlTarget.hasAttribute('data-rbi-local-ctrl') || ctrlTarget.getAttribute('aria-hidden') === 'true' || ctrlTarget.getAttribute('aria-hidden') === 'false')) {
+          var nowOpen = expEl.getAttribute('aria-expanded') === 'true';
+          var nextOpen = !nowOpen;
+          expEl.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+          ctrlTarget.setAttribute('data-rbi-local-ctrl', '1');
+          if (ctrlTarget.hasAttribute('hidden') || !nextOpen) {
+            if (nextOpen) ctrlTarget.removeAttribute('hidden');
+            else ctrlTarget.setAttribute('hidden', '');
+          }
+          if (ctrlTarget.getAttribute('aria-hidden')) ctrlTarget.setAttribute('aria-hidden', nextOpen ? 'false' : 'true');
+          localUiHits++;
+          return;
+        }
+      }
+    }
     var clkAct = clickOf(el);
     if (SWR_CACHE && isSafeEarlyControl(el)) {
       var cKey = 'tab:' + base + '|' + clkAct.path + '|' + clkAct.mark;
@@ -1464,6 +1560,13 @@
         swrHits++;
         silentReq = true;
         try { swap(cHit.j.html, true); reapplyLocalViewports(); } catch (x) {}
+        if (SWR_FRESH_MS > 0 && (Date.now() - cHit.at) <= SWR_FRESH_MS) {
+          swrFreshSkips++;
+          swrActiveKey = cKey;
+          swrPendingKey = null;
+          silentReq = false;
+          return;
+        }
         act(clkAct);
         return;
       }
