@@ -29,6 +29,8 @@ const standin = require('./lib/standin');
 const cookiejar = require('./lib/cookiejar');
 const { createAutoLearner } = require('./lib/autolearn');
 const { createStateStore } = require('./lib/statestore');
+const { createCollectorPool } = require('./lib/pool');
+const { renderPrometheusMetrics } = require('./lib/metrics');
 const pagecalls = require('./lib/pagecalls');
 const perturbLib = require('./lib/perturb');
 const clean = require('./lib/clean');
@@ -102,6 +104,10 @@ const ORIGIN = new URL(SITE.origin);
 const ENGINE_MODE = process.env.RBI_ENGINE === 'local' ? 'local' : 'remote'; // local：引擎开在本进程里；缺省经收 DOM 的服务
 const COLLECT_URL = process.env.RBI_COLLECT_URL || 'ws://rbi-collector:18136/ws';
 const COLLECT_URLS = String(process.env.RBI_COLLECT_URLS || COLLECT_URL).split(',').map((s) => s.trim()).filter(Boolean);
+const PROXY_DOC = process.env.RBI_PROXY_DOC;
+const METRICS_PUBLIC = process.env.RBI_METRICS_PUBLIC === '1';
+const BREAKER_FAILS = Math.max(1, Number(process.env.RBI_BREAKER_FAILS || 2) || 2);
+const BREAKER_COOLDOWN_MS = Math.max(200, Number(process.env.RBI_BREAKER_COOLDOWN_MS || 5000) || 5000);
 const API_ORIGINS = new Set(String(process.env.RBI_API_ORIGINS || '').split(',').map((s) => { try { return new URL(s.trim()).origin; } catch (e) { return ''; } }).filter(Boolean));
 const MAX_DOWNLOAD_BYTES = Math.max(1024, Number(process.env.RBI_MAX_DOWNLOAD_BYTES || 50 * 1024 * 1024) || 50 * 1024 * 1024);
 const MAX_UPLOAD_BYTES = Math.max(1024, Number(process.env.RBI_MAX_UPLOAD_BYTES || 10 * 1024 * 1024) || 10 * 1024 * 1024);
@@ -420,12 +426,9 @@ function engineHere() {
 //   remote（缺省）  引擎在收 DOM 的服务那一头，消息经 WebSocket 走；数据请求由那边经 /rbi/data 转回来
 //   local           引擎在本进程里，消息直接递过去；数据请求直接调 answerData
 // 两种都给回 { send(消息), kill() }
+const collectorPool = createCollectorPool(COLLECT_URLS, { failThreshold: BREAKER_FAILS, baseCooldownMs: BREAKER_COOLDOWN_MS });
 function pickCollector(sid, attempt) {
-  if (COLLECT_URLS.length <= 1) return COLLECT_URLS[0];
-  let h = 2166136261;
-  const s = String(sid || 'anon');
-  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
-  return COLLECT_URLS[(h + (attempt || 0)) % COLLECT_URLS.length];
+  return collectorPool.pick(sid, attempt);
 }
 const wsPool = new Map();
 let nextMuxCid = 0;
@@ -468,16 +471,33 @@ function channelRemote(onMessage, sid, attempt) {
   const conn = getMuxConn(targetUrl);
   const cid = ++nextMuxCid;
   let released = false;
-  conn.channels.set(cid, onMessage);
+  let finished = false;
+  collectorPool.onStart(targetUrl);
+  const markDone = (ok, countFailure) => {
+    if (finished) return;
+    finished = true;
+    if (ok) collectorPool.onSuccess(targetUrl);
+    else collectorPool.onError(targetUrl, countFailure);
+  };
+  conn.channels.set(cid, (msg) => {
+    if (msg && msg.type === 'error') {
+      const connErr = msg.code === 'COLLECTOR_UNREACHABLE' || msg.code === 'COLLECTOR_CLOSED' || msg.code === 'TIMEOUT';
+      markDone(false, connErr);
+    } else if (msg && (msg.type === 'dom-snapshot' || msg.type === 'sync-ready' || msg.type === 'collect-done')) {
+      markDone(true);
+    }
+    onMessage(msg);
+  });
   return {
     send: (m) => {
-      if (m && m.type === 'release') released = true;
+      if (m && m.type === 'release') { released = true; markDone(true); }
       if (conn.dead) return;
       const raw = JSON.stringify({ ch: cid, m });
       if (conn.ws.readyState === WebSocket.OPEN) { try { conn.ws.send(raw); } catch (e) {} }
       else conn.waiting.push(raw);
     },
     kill: () => {
+      markDone(true);
       if (!released && !conn.dead && conn.ws.readyState === WebSocket.OPEN) {
         released = true;
         try { conn.ws.send(JSON.stringify({ ch: cid, m: { type: 'release', keep: false } })); } catch (e) {}
@@ -593,7 +613,7 @@ function collect(job) {
     };
     chan = ENGINE_MODE === 'local' ? channelLocal(onMessage) : channelRemote(onMessage, job.sid, job.collectorAttempt || 0);
     timer = setTimeout(() => finish(new Fail(504, 'render timeout')), JOB_TIMEOUT_MS);
-    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, captureStorage: job.captureStorage === true ? true : undefined, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls, early: job.onEarly && !(EARLY_OPEN_PAGES_ONLY && (job.actions || []).length) ? true : undefined, more: job.onEarly && MORE_FRAMES > 0 ? MORE_FRAMES : undefined } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）；early：打开一页也先发一帧（页面打开之后变了、稳了一会儿就先拍一张标着 early 来，见 service/channel.js 的 hello）；more：接着发最多再发几帧
+    chan.send({ type: 'hello', dpr: 1, w: VIEW.w, h: VIEW.h, path: job.path, lang: SITE.lang, tz: SITE.tz, collector: { sid: job.sid, job: id, storage: job.storage, captureStorage: job.captureStorage === true ? true : undefined, proxyDoc: job.proxyDoc === true ? true : undefined, again: job.again || null, fresh: job.fresh ? true : null, quiet: job.quiet, expectCalls: job.expectCalls, early: job.onEarly && !(EARLY_OPEN_PAGES_ONLY && (job.actions || []).length) ? true : undefined, more: job.onEarly && MORE_FRAMES > 0 ? MORE_FRAMES : undefined } }); // quiet：为抠样子的任务自己带的静止窗口；expectCalls：这一页往常有几个数据请求（到了这个数只等短的窗口）；early：打开一页也先发一帧（页面打开之后变了、稳了一会儿就先拍一张标着 early 来，见 service/channel.js 的 hello）；more：接着发最多再发几帧
   });
 }
 
@@ -645,9 +665,12 @@ async function render(job) {
         r = await withSlot(() => { waited = Date.now() - t0; return collect(job); }, job);
         break;
       } catch (err) {
-        const retryable = err && err.status === 503 && RETRYABLE_COLLECT_ERR.test(String(err.message || '')) && !job.stopped && !job.handed && (Date.now() - t0) < Math.max(QUEUE_MAX_MS, 25000);
+        const msg = String(err && err.message || '');
+        const isConnFail = err && err.status === 502 && /^(?:COLLECTOR_UNREACHABLE|COLLECTOR_CLOSED)$/.test(msg) && COLLECT_URLS.length > 1 && attempt < Math.min(COLLECT_URLS.length, 4);
+        const isBusy = err && err.status === 503 && /^(?:LIMIT|BUSY)$/.test(msg);
+        const retryable = (isBusy || isConnFail) && !job.stopped && !job.handed && (Date.now() - t0) < Math.max(QUEUE_MAX_MS, 25000);
         if (!retryable || attempt === 11) throw err;
-        const delayMs = Math.min(600, 120 + attempt * 60 + Math.floor(Math.random() * 90));
+        const delayMs = isConnFail ? 15 : Math.min(600, 120 + attempt * 60 + Math.floor(Math.random() * 90));
         await new Promise((res) => setTimeout(res, delayMs));
       }
     }
@@ -966,7 +989,8 @@ function applyTokenSwaps(val, swaps) {
 async function collectPage(session, full, anonymous, held, list, rec, pre, why, warm, early, real, rehand) { // real：他手上那一份是边缘发给他的真页（见 heldReal；RBI_KEEP_REAL 开着才算数）
   const anonJar = (anonymous && BARE && USER_WRITES && list.length > 0) ? new Map() : null;
   const seededStorage = session ? Object.assign({}, SITE.storage(session), session.fakeStorage || {}) : {};
-  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, cookies: (session && session.cookies) ? session.cookies : anonJar, anonJar, captureStorage: !!(anonymous && BARE && USER_WRITES && list.length > 0), hasActions: list.length > 0, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: seededStorage };
+  const proxyDoc = PROXY_DOC === '0' ? false : (PROXY_DOC === '1' || !!((session && session.cookies && session.cookies.size > 0) || (anonymous && BARE && USER_WRITES && list.length > 0)));
+  const job = { sid: anonymous ? 'anonymous' : session.sid, session, token: session ? session.token : null, cookies: (session && session.cookies) ? session.cookies : anonJar, anonJar, proxyDoc, captureStorage: !!(anonymous && BARE && USER_WRITES && list.length > 0), hasActions: list.length > 0, owner: session ? session.owner : '', role: session ? String(session.user.role || '') : '', held: held || (anonymous && !BARE), page: full, path: full, pagePath: full, actions: list, storage: seededStorage };
   const his = !!session && !warm; // 他自己要的这一页
   if (his && list.length) { session.live = job; job.booked = new Promise((r) => { job.bookDone = r; }); } // 输字不等：他带着操作的这一回收完之前，又交了新的操作的话这一回要让路（见下面 /rbi/act、collect 的 handOver）。booked：这一回把他留着的那一页记好了（让路的那一位等的是这个，见 /rbi/act）
   if (warm) { job.speculative = true; job.entry = warm; }
@@ -1510,9 +1534,18 @@ async function answerData(jobId, call) {
   counters[key] = (counters[key] || 0) + 1;
   let why = null;
   const getish = /^(GET|HEAD|OPTIONS)$/.test(method);
+  const isDoc = call && call.type === 'document';
   const pageKey = shape(String(job.pagePath || job.page || '').split(/[?#]/)[0]);
-  const isApiOrigin = u.origin !== ORIGIN.origin && API_ORIGINS.has(u.origin);
+  const isApiOrigin = !isDoc && u.origin !== ORIGIN.origin && API_ORIGINS.has(u.origin);
   if (u.origin !== ORIGIN.origin && !isApiOrigin) why = 'other origin';
+  else if (isDoc) {
+    if (job.replay && !getish) why = 'replay';
+    else if (getish) {
+      if (!(manifest.learn || BARE || AUTOLEARN || pageAllowed(job.session, u.pathname))) why = 'not in the manifest';
+    } else if (!(manifest.learn || (USER_WRITES && !job.held && !job.replay && job.hasActions && !autoLearn.isDangerousPath(u.pathname)))) {
+      why = 'not in the manifest';
+    }
+  }
   else if (job.held && !SITE.shellRules.includes(key)) why = 'held page';
   else if (job.replay && !getish) why = 'replay'; // 给样子重走一遍操作时只读：不替访客再做一次写操作
   else if (manifest.learn) { /* 侦察：都放行 */ }
@@ -1539,11 +1572,11 @@ async function answerData(jobId, call) {
   if (!isApiOrigin && up && up.rawSetCookies && up.rawSetCookies.length && job.cookies) { cookiejar.parseSetCookies(up.rawSetCookies, job.cookies); if (job.session) persistSession(job.session).catch(() => {}); }
   if (!up) return { deny: true, status: 502, why: 'origin did not answer' };
   let out = up.body;
-  if (job.perturb && /^(GET|HEAD)$/.test(method) && up.status === 200 && !/^(?:image|font|audio|video|model)\//i.test(String(up.headers['content-type'] || ''))) out = job.perturb.body(out); // 换了数据收的那一遍：交给页面的答复换成假数据，源站那边不变
+  if (!isDoc && job.perturb && /^(GET|HEAD)$/.test(method) && up.status === 200 && !/^(?:image|font|audio|video|model)\//i.test(String(up.headers['content-type'] || ''))) out = job.perturb.body(out); // 换了数据收的那一遍：交给页面的答复换成假数据，源站那边不变
   if (process.env.RBI_DEBUG === '1') { let shapeKeys = ''; try { shapeKeys = up.headers['content-type'].includes('json') ? Object.keys(JSON.parse(up.body.toString('utf8'))).join(',').slice(0, 80) : ''; } catch (e) { shapeKeys = 'non-json'; } log('call', key, up.status, up.body.length, shapeKeys); }
-  if (!job.held && job.rules && getish) job.rules.add(key); // 这一页这一次转过的读接口：收页结束时记到页名下（见 recordPageCalls）。写的不记：按页放行本来就只认读的，记下来也只是噪声
-  if (OFFERED && job.owner && /^(GET|HEAD)$/.test(method) && up.status === 200 && /json/i.test(String(up.headers['content-type'] || ''))) offered.json(job.owner, out); // 编号不用人写：转给他的答复里像编号的值，是这个站交给他的
-  if ((AUTOLEARN || SELFHEAL) && !job.held && getish && up.status < 500) {
+  if (!isDoc && !job.held && job.rules && getish) job.rules.add(key); // 这一页这一次转过的读接口：收页结束时记到页名下（见 recordPageCalls）。写的不记：按页放行本来就只认读的，记下来也只是噪声
+  if (!isDoc && OFFERED && job.owner && /^(GET|HEAD)$/.test(method) && up.status === 200 && /json/i.test(String(up.headers['content-type'] || ''))) offered.json(job.owner, out); // 编号不用人写：转给他的答复里像编号的值，是这个站交给他的
+  if (!isDoc && (AUTOLEARN || SELFHEAL) && !job.held && getish && up.status < 500) {
     const obs = autoLearn.observeApi({ page: pageKey, rule: key, status: up.status, contentType: up.headers['content-type'], size: out.length, bodyBuf: up.status === 200 ? out : null });
     if (obs.sensitive && !manifest.perPerson[pageKey]) {
       manifest.perPerson[pageKey] = { on: true, at: new Date().toISOString(), reason: 'sensitive-key' };
@@ -1560,17 +1593,26 @@ async function answerData(jobId, call) {
       saveManifest();
     }
   }
-  if (manifest.learn && !job.held && getish) { // 侦察：读的同时记进全局清单。写的不记——写操作始终不进自动放行表：侦察时照旧转（见上面“侦察：都放行”），学完以后它不在清单里，照旧不转
+  if (!isDoc && manifest.learn && !job.held && getish) { // 侦察：读的同时记进全局清单。写的不记——写操作始终不进自动放行表：侦察时照旧转（见上面“侦察：都放行”），学完以后它不在清单里，照旧不转
     bump(manifest.rules, key, { lastStatus: up.status });
     saveManifest();
   }
-  if (job.record && /^(GET|HEAD)$/.test(method) && up.status === 200) { // 这一次转发过的接口和答复正文，留给抠样子用。只留在内存里，用完即丢，不写进清单
+  if (!isDoc && job.record && /^(GET|HEAD)$/.test(method) && up.status === 200) { // 这一次转发过的接口和答复正文，留给抠样子用。只留在内存里，用完即丢，不写进清单
     const k = u.pathname + u.search;
     if (job.record.has(k)) { const r = job.record.get(k); if (r.more.length < 2 && r.body.length <= 262144 && !r.more.some((b) => b.equals(out))) r.more.push(r.body); r.body = out; } // 同一个地址又取了一次：按最后一次算，前面几次的也留着对照（页面上的字可能是照早的那一次画的）
     else if (job.record.size < 300) job.record.set(k, { url: k, body: out, more: [] });
   }
   if (!/^(GET|HEAD|OPTIONS)$/.test(method) && up.status < 400) { stats.writes++; job.wrote = true; cacheInvalidate(job.owner || ''); } // 写成功了：收下的页面不再作数；带写操作的那一次不重走
-  return { status: up.status, headers: up.headers, body: out };
+  const resHeaders = Object.assign({}, up.headers);
+  delete resHeaders['set-cookie'];
+  if (isDoc && up.status >= 300 && up.status < 400 && resHeaders.location) {
+    try {
+      const lu = new URL(String(resHeaders.location), u.href);
+      if (lu.origin === ORIGIN.origin) resHeaders.location = lu.pathname + lu.search;
+      else delete resHeaders.location;
+    } catch (e) { delete resHeaders.location; }
+  }
+  return { status: up.status, headers: resHeaders, body: out };
 }
 // 收 DOM 的服务转来的那一份：正文按 base64 传
 async function onData(req, res, body) {
@@ -1918,7 +1960,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/rbi/admin/')) {
       const givenAdmin = String(req.headers['x-admin-secret'] || req.headers['x-collect-secret'] || '');
       if (!givenAdmin || givenAdmin !== ADMIN_SECRET) return sendJson(res, 403, { ok: false });
-      if (p === '/rbi/admin/state' && req.method === 'GET') { const al = autoLearn.state(); return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, calls: callLog.state(), shapes: roles ? roles.state() : null, observation: al.observation, heal: al.heal, redis: stateStore ? stateStore.stats() : { enabled: false } }); }
+      if (p === '/rbi/admin/state' && req.method === 'GET') { const al = autoLearn.state(); return sendJson(res, 200, { learn: manifest.learn, haveManifest, manifest, stats, counters, sessions: sessions.size, testSessions: TEST_SESSIONS ? [...sessions.values()].filter((s) => s.test).length : 0, jobs: jobs.size, running, queued: queue.length, maxPar: MAX_PAR, cache: pageCache.size, cacheBytes: pageCacheBytes, pageTtlMs: PAGE_TTL_MS, calls: callLog.state(), shapes: roles ? roles.state() : null, observation: al.observation, heal: al.heal, redis: stateStore ? stateStore.stats() : { enabled: false }, collectors: collectorPool.stats() }); }
       if (p === '/rbi/admin/observe' && req.method === 'POST') {
         const b = await readJson(req, 16384);
         const method = String(b.method || 'GET').toUpperCase();
@@ -2277,6 +2319,15 @@ const server = http.createServer(async (req, res) => {
     if (p === '/favicon.ico') { res.writeHead(204, { 'cache-control': 'public, max-age=604800' }); return res.end(); } // 没有图标：让浏览器记着一个星期，别每次整页打开都来问
     if (p.startsWith('/m/') || ASSET_EXT.has(path.posix.extname(p).toLowerCase())) return await asset(req, res, p);
     if (/\.[A-Za-z0-9]{1,8}$/.test(p.split('/').pop())) return sendBytes(res, 404, { 'content-type': 'text/plain' }, Buffer.from('not found'), req.method === 'HEAD'); // 像静态文件的地址：不给（源站的脚本文件在这里）
+    if (req.method === 'GET' && p === '/metrics') {
+      const auth = String(req.headers.authorization || '');
+      const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const given = String(req.headers['x-admin-secret'] || bearer || (ADMIN_SECRET_IS_SHARED ? (req.headers['x-collect-secret'] || '') : ''));
+      if (!METRICS_PUBLIC && (!given || given !== ADMIN_SECRET)) return sendJson(res, 403, { ok: false });
+      const snap = { site: 'default', sessions: sessions.size, running, queued: queue.length, maxPar: MAX_PAR, stats, shapes: roles ? roles.state() : null, redis: stateStore ? stateStore.stats() : { enabled: false }, collectors: collectorPool.stats() };
+      res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(renderPrometheusMetrics([snap]));
+    }
     if (p === '/healthz') return sendJson(res, 200, { ok: true, pages: stats.renders, sessions: sessions.size });
     if (p.startsWith('/rbi/')) return sendJson(res, 404, { ok: false }); // /rbi/ 下只有上面这些入口，其余的从不当成页面
     // 打开一个页面

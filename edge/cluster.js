@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { spawn } = require('node:child_process');
+const { renderPrometheusMetrics } = require('./lib/metrics');
 
 const EDGE_SCRIPT = path.join(__dirname, 'edge.js');
 const PORT = Number(process.env.RBI_PORT || 18135);
@@ -98,6 +99,7 @@ function createCluster(options = {}) {
       RBI_BIND: '127.0.0.1',
       RBI_WORKER_PREFIX: worker.prefix,
     });
+    if (Number.isFinite(worker.maxPar) && worker.maxPar > 0) childEnv.RBI_MAX_PAR = String(worker.maxPar);
     delete childEnv.RBI_REPLICAS;
     delete childEnv.RBI_SITES_CONFIG;
     const child = spawn(process.execPath, [EDGE_SCRIPT], {
@@ -238,6 +240,69 @@ function createCluster(options = {}) {
     }));
   }
 
+  const sumNumObj = (objs) => {
+    const out = {};
+    for (const o of objs) {
+      if (!o || typeof o !== 'object') continue;
+      for (const [k, v] of Object.entries(o)) {
+        if (typeof v === 'number') out[k] = (out[k] || 0) + v;
+        else if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = sumNumObj([out[k], v]);
+        else if (out[k] === undefined) out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  async function handleMetrics(req, res) {
+    const metricsPublic = env.RBI_METRICS_PUBLIC === '1';
+    if (!metricsPublic) {
+      const auth = String(req.headers.authorization || '');
+      const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const given = String(req.headers['x-admin-secret'] || bearer || '');
+      const expected = String(env.RBI_ADMIN_SECRET || env.RBI_COLLECT_SECRET || '');
+      if (!expected || given !== expected) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false }));
+      }
+    }
+    const hdrs = { 'x-admin-secret': String(env.RBI_ADMIN_SECRET || env.RBI_COLLECT_SECRET || '') };
+    const snaps = [];
+    for (const pool of pools) {
+      if (pool.removed) continue;
+      const results = await Promise.all(pool.workers.map((w) => fetchWorkerJson(w, '/rbi/admin/state', hdrs)));
+      const okRes = results.filter((r) => r.status === 200 && r.json);
+      if (!okRes.length) continue;
+      const merged = JSON.parse(JSON.stringify(okRes[0].json));
+      merged.site = pool.site.id;
+      for (const k of ['sessions', 'running', 'queued', 'jobs', 'cache', 'cacheBytes']) {
+        merged[k] = okRes.reduce((acc, r) => acc + (Number(r.json[k]) || 0), 0);
+      }
+      if (merged.stats && typeof merged.stats === 'object') merged.stats = sumNumObj(okRes.map((r) => r.json.stats));
+      if (merged.redis && merged.redis.enabled) {
+        merged.redis = sumNumObj(okRes.map((r) => r.json.redis));
+        merged.redis.connected = okRes.some((r) => r.json.redis && r.json.redis.connected);
+      }
+      if (Array.isArray(merged.collectors)) {
+        const byUrl = new Map();
+        for (const r of okRes) {
+          for (const c of (Array.isArray(r.json.collectors) ? r.json.collectors : [])) {
+            let acc = byUrl.get(c.url);
+            if (!acc) { acc = { url: c.url, healthy: true, inFlight: 0, errors: 0, trips: 0 }; byUrl.set(c.url, acc); }
+            if (!c.healthy) acc.healthy = false;
+            acc.inFlight += Number(c.inFlight) || 0;
+            acc.errors += Number(c.errors) || 0;
+            acc.trips += Number(c.trips) || 0;
+          }
+        }
+        merged.collectors = [...byUrl.values()];
+      }
+      merged.maxPar = pool.site.maxPar || okRes.reduce((acc, r) => acc + (Number(r.json.maxPar) || 0), 0);
+      snaps.push(merged);
+    }
+    res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(renderPrometheusMetrics(snaps));
+  }
+
   async function handleAdminState(req, res) {
     const pool = pickSitePool(req);
     const hdrs = {};
@@ -281,6 +346,24 @@ function createCluster(options = {}) {
       merged.redis = sumNumObj(results.map((r) => r.json && r.json.redis));
       merged.redis.connected = results.some((r) => r.json && r.json.redis && r.json.redis.connected);
     }
+    if (Array.isArray(merged.collectors)) {
+      const byUrl = new Map();
+      for (const r of results) {
+        const cols = (r.json && Array.isArray(r.json.collectors)) ? r.json.collectors : [];
+        for (const c of cols) {
+          let acc = byUrl.get(c.url);
+          if (!acc) { acc = { url: c.url, healthy: true, state: 'closed', inFlight: 0, completed: 0, errors: 0, trips: 0, openRemainingMs: 0 }; byUrl.set(c.url, acc); }
+          if (!c.healthy) { acc.healthy = false; acc.state = 'open'; }
+          acc.inFlight += Number(c.inFlight) || 0;
+          acc.completed += Number(c.completed) || 0;
+          acc.errors += Number(c.errors) || 0;
+          acc.trips += Number(c.trips) || 0;
+          acc.openRemainingMs = Math.max(acc.openRemainingMs, Number(c.openRemainingMs) || 0);
+        }
+      }
+      merged.collectors = [...byUrl.values()];
+    }
+    if (pool.site.maxPar) merged.maxPar = pool.site.maxPar;
     if (merged.shapes && typeof merged.shapes === 'object') {
       const sList = results.map((r) => r.json && r.json.shapes).filter(Boolean);
       const sumFields = ['filled', 'fillCalls', 'fillFetch', 'fillBind', 'fillDoc', 'built', 'rejected', 'precollected', 'dropped', 'go', 'goHit'];
@@ -360,6 +443,7 @@ function createCluster(options = {}) {
       uxMode: p.site.env.RBI_UX_MODE || '',
       replicas: p.workers.length,
       ready: p.workers.filter((w) => w.ready).length,
+      maxPar: p.site.maxPar || Number(p.site.env && p.site.env.RBI_MAX_PAR) || undefined,
     }));
   }
 
@@ -404,10 +488,15 @@ function createCluster(options = {}) {
       if (Array.isArray(body.apiOrigins) && body.apiOrigins.length) childEnv.RBI_API_ORIGINS = body.apiOrigins.join(',');
       if (Array.isArray(body.ssoOrigins) && body.ssoOrigins.length) childEnv.RBI_SSO_ORIGINS = body.ssoOrigins.join(',');
       if (body.collectUrls) childEnv.RBI_COLLECT_URLS = String(body.collectUrls);
-      const site = { id, idx, hosts, replicas, env: childEnv };
+      const defaultSiteQuota = Math.max(0, Number(env.RBI_SITE_MAX_PAR || 0) || 0);
+      const reqMaxPar = Math.max(0, Number(body.maxPar !== undefined ? body.maxPar : defaultSiteQuota) || 0);
+      const site = { id, idx, hosts, replicas, maxPar: reqMaxPar || undefined, env: childEnv };
       const pool = { site, workers: [], rr: 0, removed: false };
+      const baseSlice = reqMaxPar > 0 ? Math.floor(reqMaxPar / replicas) : 0;
+      const remSlice = reqMaxPar > 0 ? (reqMaxPar % replicas) : 0;
       for (let i = 0; i < replicas; i++) {
-        const worker = { idx: i, port: nextPort++, prefix: `s${idx}w${i}-`, child: null, ready: false };
+        const wQuota = reqMaxPar > 0 ? Math.max(1, baseSlice + (i < remSlice ? 1 : 0)) : undefined;
+        const worker = { idx: i, port: nextPort++, prefix: `s${idx}w${i}-`, maxPar: wQuota, child: null, ready: false };
         pool.workers.push(worker);
         spawnWorker(pool, worker);
       }
@@ -443,6 +532,7 @@ function createCluster(options = {}) {
     const pathname = String(req.url || '/').split('?')[0];
     if (req.method === 'GET' && pathname === '/healthz') return handleHealthz(req, res);
     if (pathname === '/rbi/admin/sites' || pathname.startsWith('/rbi/admin/sites/')) return handleAdminSites(req, res, pathname);
+    if (req.method === 'GET' && pathname === '/metrics') return handleMetrics(req, res);
     if (req.method === 'GET' && pathname === '/rbi/admin/state') return handleAdminState(req, res);
     if (req.method === 'POST' && /^\/rbi\/admin\/(learn|per-person|share|forget|shell-check|observe)$/.test(pathname)) return handleAdminBroadcast(req, res);
 
