@@ -1,3 +1,22 @@
+# v0.89.0
+
+通用零侵入反代能力闭环：通用指针拖拽与滚轮缩放、S2 自动入表与漂移自愈、用户手势写操作放行、零配置登录自动接管，以及多跳 SSO 重定向代理登录。
+
+- **通用指针拖拽与滚轮缩放（`lib/input.js`、`lib/capture.js`、`edge/edge.js`、`edge/public/rbi.js`）**：
+  - 访客侧自动识别图视图 / SVG / Canvas / `cursor: grab|move` / 可拖拽元素，拖动过程中提供本地纯 CSS 平移预览（0 源站 JS，不干扰划词复制），松手后抑制伪 `click` 并发送 `drag` 动作；
+  - 引擎侧通过 CDP `Input.dispatchMouseEvent` 真实派发 `mousePressed → 多步插值 mouseMoved → mouseReleased` 轨迹，以及 `mouseWheel` 滚轮缩放，兼容 React Flow / D3 / Cytoscape / Canvas / 滑块等任意前端框架。
+- **S2.1 / S2.2 首访自动入表与元数据观察（`edge/lib/autolearn.js`、`RBI_AUTOLEARN=1`）**：
+  - 彻底消除未预学只读接口被拒 403 导致业务前端误报“权限不足”的问题：首次访问同源非危险页与只读 `GET`/`HEAD`/`OPTIONS` 接口自动放行入表；
+  - 内置危险路径黑名单（`/logout`、`/password` 等永不自动入表）、限速防风暴、密钥类 JSON 字段自动标为 `per-person`；仅提取键名/类型哈希，0 业务正文或凭据落盘。
+- **S2.3 升级漂移检测与自愈（`RBI_SELFHEAL=1`、`POST /rbi/admin/observe`）**：
+  - 支持前置代理推送纯元数据观察事件，外壳或 JSON 形态漂移时通过 `roles.dropPage(sp)` 自动失效旧模板，`/rbi/admin/state` 暴露并多副本聚合 `observation`、`heal` 与 `counters`。
+- **零侵入通用反代模式（`RBI_UX_MODE=universal`、`RBI_USER_WRITES=1`、无 `site.js` 登录自动接管）**：
+  - 无需手写 `site.js` 或预学清单，只需配置 `RBI_ORIGIN`：访客手势触发的同源非危险写操作可受控透传（永不入静态清单、写后立刻清缓存）；匿名访客在登录页提交表单触发源站 `Set-Cookie` 时自动升级为边缘 `rbi_sid` 会话，0 源站 Cookie 泄露给访客。
+- **多跳 SSO 重定向代理登录（`POST /rbi/proxy-login`、`RBI_SSO_ORIGINS`）**：
+  - 支持跨源站与白名单 IdP 最多 6 跳重定向链，每跳按 `origin` 严格隔离 Cookie 罐。
+- **减少动态页误弹“页面变了，请再点一下”（`edge/public/rbi.js`）**：
+  - `catchUp` / `rest` 续点时在精确路径漂移后增加全页唯一 `mark` 回退匹配，并对 `drag`/`wheel` 免做点击文本校验。
+
 # v0.88.0
 
 安全加固、并发多副本、预设收敛、零配置协议级代理登录与交互体验收口。
