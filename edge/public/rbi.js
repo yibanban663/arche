@@ -38,7 +38,9 @@
   var myCssHash = CSS_ONCE ? (META('rbi-css') || null) : null; // 手上装的样式的记号：整页打开进来的文档里带着；页内换上来的答复带着样式正文时换成它的
   var DOCDOC = /^([A-Za-z0-9]{8,64})$/.exec(META('rbi-doc')); // 这一份文档的编号（整页打开进来的才有）：交操作时带着，边缘拿这一份当底（见 patched）
   if (DOCDOC) { var dm = document.querySelector('meta[name="rbi-doc"]'); if (dm && dm.parentNode) dm.parentNode.removeChild(dm); } // 读过了就不留在页面上（换完和没开这一样多一个元素都不差）
-  var base = location.pathname + location.search; // 当前这份 DOM 对应的页面：之后的操作都从这一页重放
+  var docPath = META('rbi-path');
+  var base = typeof docPath === 'string' && /^\/[^\/\\]/.test(docPath) ? docPath.split('#')[0] : location.pathname + location.search;
+  if (base !== location.pathname + location.search) { try { history.replaceState({}, '', base); } catch (e) {} }
   var pending = []; // 自这一页以来访客做过、还没换成新 DOM 的操作
   var version = 0; // 访客每做一步加一（换 DOM 自己的整理不算）：发出去之后访客又动了，回来要再发一次
   var busy = false, sent = -1, typeTimer = null, lastSent = [];
@@ -336,6 +338,13 @@
   }
   function show(on) {
     if (on) {
+      if (!busyRule) {
+        busyRule = document.createElement('style');
+        busyRule.setAttribute('data-rbi-busy', '1');
+        busyRule.textContent = 'html[data-rbi-busy],html[data-rbi-busy] *{cursor:progress!important}';
+        (document.head || document.documentElement).appendChild(busyRule);
+      }
+      document.documentElement.setAttribute('data-rbi-busy', '1');
       if (barTimer) return;
       barTimer = setTimeout(function () {
         barTimer = null;
@@ -349,13 +358,6 @@
         bar.style.display = 'block';
         var b = bar;
         requestAnimationFrame(function () { if (b === bar) b.style.width = '85%'; });
-        if (!busyRule) {
-          busyRule = document.createElement('style');
-          busyRule.setAttribute('data-rbi-busy', '1');
-          busyRule.textContent = 'html[data-rbi-busy],html[data-rbi-busy] *{cursor:progress!important}';
-          (document.head || document.documentElement).appendChild(busyRule);
-        }
-        document.documentElement.setAttribute('data-rbi-busy', '1');
       }, 120);
     } else {
       if (barTimer) { clearTimeout(barTimer); barTimer = null; }
@@ -1410,7 +1412,7 @@
     var selNow = sel && !sel.isCollapsed ? String(sel.toString() || '').trim() : '';
     if (selNow && selNow !== selBeforeDown.trim() && !(t && t.closest && t.closest('button,a,[role="button"],[role="tab"],[role="menuitem"]'))) { ignoredClicks++; return; }
     var el = null;
-    if (CLICK_FILTER && document.querySelector('[data-xy-clk="1"]')) {
+    if (CLICK_FILTER) {
       // 通用可交互元素解析：优先匹配服务端探针 data-xy-clk / 原生语义 / role / tabindex / cursor:pointer / 图谱节点
       var cur = t;
       while (cur && cur !== document.body && cur !== document.documentElement) {

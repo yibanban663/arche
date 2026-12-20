@@ -76,6 +76,7 @@ const FAST = Object.freeze(Object.assign({}, SAFE, {
   RBI_PRECHECK_NOW: '1',
   RBI_PRECHECK_SKEL: '1',
   RBI_SKEL_FAST: '1',
+  RBI_PRECHECK_SKIP: '1',
   RBI_DELTA: '0',
 }));
 
