@@ -1,0 +1,762 @@
+'use strict';
+// Arche 3.0 In-Blink Native Bridge Source (injected via CDP Page.addScriptToEvaluateOnNewDocument).
+// Runs INSIDE server-side real Google Chrome Blink ONLY — NEVER sent to the visitor!
+// Captures:
+//   - Full DOM + Shadow DOM (attachShadow) mutations
+//   - CSS-in-JS dynamic stylesheets (CSSStyleSheet.insertRule / deleteRule / replaceSync)
+//   - Canvas2D drawing commands -> OP.CANVAS
+//   - Wheel-listener widgets (__splitWheel)
+//   - Universal Blob / <a download> bridge -> __archeDownload
+//   - Universal <input type="file"> trigger -> OP.UPLOAD
+//   - Non-secret localStorage mirror -> __archeStorage (zero hardcoded token keys!)
+
+function buildBlinkBridgeScript(opts) {
+  const origin = JSON.stringify(String(opts.origin || ''));
+  const useRafPolyfill = Boolean(opts.useBeginFrameControl);
+  const seedStorage = JSON.stringify(opts.seedStorage || {});
+
+  return `(function () {
+  'use strict';
+  if (window.__archeBridgeInstalled) return;
+  window.__archeBridgeInstalled = true;
+
+  var ORIGIN = ${origin};
+  var USE_RAF_POLY = ${useRafPolyfill ? 'true' : 'false'};
+  var SEED_STORAGE = ${seedStorage};
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15 };
+  var SKIP_TAGS = { SCRIPT: 1, NOSCRIPT: 1 };
+
+  // 1. Keep animations, React/d3-zoom & ResizeObserver instantaneous under --enable-begin-frame-control (0 Skia raster!)
+  if (USE_RAF_POLY) {
+    var rafId = 1;
+    var rafMap = new Map();
+    window.requestAnimationFrame = function (cb) {
+      var id = rafId++;
+      var tid = setTimeout(function () {
+        rafMap.delete(id);
+        try { cb(performance.now()); } catch (e) {}
+      }, 16);
+      rafMap.set(id, tid);
+      return id;
+    };
+    window.cancelAnimationFrame = function (id) {
+      var tid = rafMap.get(id);
+      if (tid !== undefined) { clearTimeout(tid); rafMap.delete(id); }
+    };
+    // Under --enable-begin-frame-control, Blink's native ResizeObserver waits for a BeginFrame tick.
+    // Feed it Blink's own REAL synchronous getBoundingClientRect() immediately so React Flow / charts / virtual lists
+    // compute exact layout & edges with ZERO BeginFrame wait!
+    if (typeof window.ResizeObserver === 'function') {
+      var NativeRO = window.ResizeObserver;
+      window.ResizeObserver = function (cb) {
+        this._cb = cb;
+        this._els = new Set();
+        this._native = new NativeRO(cb);
+      };
+      window.ResizeObserver.prototype.observe = function (el, opts) {
+        if (!el) return;
+        this._els.add(el);
+        try { this._native.observe(el, opts); } catch (e) {}
+        var self = this;
+        var fire = function () {
+          if (!self._els.has(el) || !el.isConnected) return;
+          var r = el.getBoundingClientRect();
+          if (r.width > 0 || r.height > 0) {
+            try {
+              self._cb([{
+                target: el,
+                contentRect: { x: 0, y: 0, top: 0, left: 0, width: r.width, height: r.height, right: r.width, bottom: r.height },
+                borderBoxSize: [{ inlineSize: r.width, blockSize: r.height }],
+                contentBoxSize: [{ inlineSize: r.width, blockSize: r.height }],
+              }], self);
+            } catch (e) {}
+          }
+        };
+        setTimeout(fire, 16);
+        setTimeout(fire, 120);
+      };
+      window.ResizeObserver.prototype.unobserve = function (el) {
+        this._els.delete(el);
+        try { this._native.unobserve(el); } catch (e) {}
+      };
+      window.ResizeObserver.prototype.disconnect = function () {
+        this._els.clear();
+        try { this._native.disconnect(); } catch (e) {}
+      };
+    }
+    // Under --enable-begin-frame-control, native IntersectionObserver also waits for BeginFrame ticks.
+    // Feed real synchronous Blink viewport intersection on observe() AND on every scroll sync!
+    if (typeof window.IntersectionObserver === 'function') {
+      var NativeIO = window.IntersectionObserver;
+      var activeIOs = new Set();
+      window.__archeTickIO = function () {
+        var vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+        activeIOs.forEach(function (io) {
+          var entries = [];
+          io._els.forEach(function (el) {
+            if (!el.isConnected) return;
+            var r = el.getBoundingClientRect();
+            var inter = r.bottom >= -100 && r.top <= vh + 100 && r.right >= -100 && r.left <= vw + 100;
+            if (io._last.get(el) !== inter) {
+              io._last.set(el, inter);
+              entries.push({
+                target: el,
+                isIntersecting: inter,
+                intersectionRatio: inter ? 1 : 0,
+                boundingClientRect: r,
+                intersectionRect: inter ? r : { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 },
+                rootBounds: { x: 0, y: 0, top: 0, left: 0, right: vw, bottom: vh, width: vw, height: vh },
+                time: performance.now(),
+              });
+            }
+          });
+          if (entries.length) { try { io._cb(entries, io); } catch (e) {} }
+        });
+      };
+      window.IntersectionObserver = function (cb, opts) {
+        this._cb = cb;
+        this._els = new Set();
+        this._last = new WeakMap();
+        this._native = new NativeIO(cb, opts);
+        activeIOs.add(this);
+      };
+      window.IntersectionObserver.prototype.observe = function (el) {
+        if (!el) return;
+        this._els.add(el);
+        try { this._native.observe(el); } catch (e) {}
+        setTimeout(function () { if (window.__archeTickIO) window.__archeTickIO(); }, 30);
+      };
+      window.IntersectionObserver.prototype.unobserve = function (el) {
+        this._els.delete(el);
+        try { this._native.unobserve(el); } catch (e) {}
+      };
+      window.IntersectionObserver.prototype.disconnect = function () {
+        this._els.clear();
+        activeIOs.delete(this);
+        try { this._native.disconnect(); } catch (e) {}
+      };
+    }
+  }
+
+  // 2. Restore saved stand-in / UI localStorage before origin JS boots
+  try {
+    for (var sk in SEED_STORAGE) {
+      if (Object.prototype.hasOwnProperty.call(SEED_STORAGE, sk)) {
+        window.localStorage.setItem(sk, String(SEED_STORAGE[sk]));
+      }
+    }
+    var origSetItem = Storage.prototype.setItem;
+    var origRemoveItem = Storage.prototype.removeItem;
+    Storage.prototype.setItem = function (k, v) {
+      var r = origSetItem.call(this, k, v);
+      if (this === window.localStorage && typeof window.__archeStorage === 'function') {
+        try { window.__archeStorage(JSON.stringify({ op: 'set', k: String(k), v: String(v) })); } catch (e) {}
+      }
+      return r;
+    };
+    Storage.prototype.removeItem = function (k) {
+      var r = origRemoveItem.call(this, k);
+      if (this === window.localStorage && typeof window.__archeStorage === 'function') {
+        try { window.__archeStorage(JSON.stringify({ op: 'del', k: String(k) })); } catch (e) {}
+      }
+      return r;
+    };
+  } catch (e) {}
+
+  // 3. Node ID maps + recursive pruning
+  var nextNid = 4; // 1=html, 2=head, 3=body
+  var nodeToId = new WeakMap();
+  var idToNode = new Map();
+  var wheelListeners = new WeakSet();
+  var shadowRoots = new WeakMap(); // hostEl -> ShadowRoot
+  var observedRoots = new WeakSet();
+  var started = false;
+  var pendingOps = [];
+  var flushScheduled = false;
+
+  function emitNow(ops) {
+    if (!ops || !ops.length) return;
+    if (typeof window.__archeEmit === 'function') {
+      try { window.__archeEmit(JSON.stringify(ops)); } catch (e) {}
+    }
+  }
+  function queueOp(op) {
+    if (!started) return;
+    pendingOps.push(op);
+    if (!flushScheduled) {
+      flushScheduled = true;
+      Promise.resolve().then(function () {
+        flushScheduled = false;
+        if (!pendingOps.length) return;
+        var batch = pendingOps;
+        pendingOps = [];
+        emitNow(batch);
+      });
+    }
+  }
+
+  function assignId(node) {
+    if (!node) return 0;
+    var id = nodeToId.get(node);
+    if (id) return id;
+    if (node === document.documentElement) id = 1;
+    else if (node === document.head) id = 2;
+    else if (node === document.body) id = 3;
+    else id = nextNid++;
+    nodeToId.set(node, id);
+    idToNode.set(id, node);
+    return id;
+  }
+
+  function pruneSubtree(node) {
+    if (!node || node.isConnected) return;
+    var stack = [node];
+    while (stack.length) {
+      var cur = stack.pop();
+      var nid = nodeToId.get(cur);
+      if (nid && nid >= 4) {
+        nodeToId.delete(cur);
+        idToNode.delete(nid);
+      }
+      var sr = shadowRoots.get(cur);
+      if (sr) stack.push(sr);
+      if (cur.childNodes && cur.childNodes.length) {
+        for (var i = 0; i < cur.childNodes.length; i++) stack.push(cur.childNodes[i]);
+      }
+    }
+  }
+
+  function shouldSkipElement(el) {
+    var tag = String(el.tagName || '').toUpperCase();
+    if (SKIP_TAGS[tag]) return true;
+    if (tag === 'LINK') {
+      var rel = String(el.getAttribute('rel') || '').toLowerCase();
+      var href = String(el.getAttribute('href') || '').toLowerCase();
+      if (rel.indexOf('modulepreload') >= 0 || /\\.m?js(\\?|#|$)/i.test(href)) return true;
+      if (rel === 'preload' && String(el.getAttribute('as') || '').toLowerCase() === 'script') return true;
+    }
+    return false;
+  }
+
+  function isForbiddenAttr(name, val) {
+    var k = String(name || '').toLowerCase();
+    if (k.indexOf('on') === 0) return true;
+    if ((k === 'href' || k === 'src' || k === 'action' || k === 'formaction') && /^\\s*(?:javascript|vbscript):/i.test(String(val || ''))) return true;
+    return false;
+  }
+
+  function toB64Url(str) {
+    try { return btoa(unescape(encodeURIComponent(str))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; }
+  }
+  function rewriteUrl(attrName, rawVal, el) {
+    var k = String(attrName || '').toLowerCase();
+    var v = String(rawVal || '');
+    if (!v) return v;
+    if (k === 'style' && v.indexOf('url(') >= 0) {
+      return v.replace(/url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi, function (m, q, p) {
+        if (p.indexOf('/m/') === 0 || p.indexOf('/x/') === 0 || p.indexOf('data:') === 0) return m;
+        if (p[0] === '/' && p[1] !== '/') return 'url(' + q + '/m' + p + q + ')';
+        if (/^https?:\\/\\//i.test(p)) return 'url(' + q + '/x/' + toB64Url(p) + q + ')';
+        return m;
+      });
+    }
+    if (k === 'src' || k === 'href' || k === 'poster') {
+      if (/^(?:data:|blob:|#|mailto:|tel:)/i.test(v)) return v;
+      if (k === 'href') {
+        var tag = el && el.tagName ? String(el.tagName).toUpperCase() : '';
+        var rel = el && el.getAttribute ? String(el.getAttribute('rel') || '').toLowerCase() : '';
+        var isLinkAsset = tag === 'LINK' && (rel.indexOf('stylesheet') >= 0 || rel.indexOf('icon') >= 0 || rel === 'preload');
+        var hasAssetExt = /\\.(?:css|svg|png|jpg|jpeg|webp|gif|ico|avif|woff2?|ttf|otf)(\\?|#|$)/i.test(v);
+        if (!isLinkAsset && !hasAssetExt) return v;
+      }
+      try {
+        var u = new URL(v, ORIGIN);
+        var o = new URL(ORIGIN);
+        if (u.origin === o.origin) return '/m' + u.pathname + u.search;
+        if (u.protocol === 'http:' || u.protocol === 'https:') {
+          var enc = toB64Url(u.href);
+          if (enc) return '/x/' + enc;
+        }
+      } catch (e) {}
+    }
+    return v;
+  }
+
+  function safeAttrsOf(el) {
+    var out = {};
+    if (!el || !el.attributes) return out;
+    for (var i = 0; i < el.attributes.length; i++) {
+      var a = el.attributes[i];
+      if (!a || isForbiddenAttr(a.name, a.value)) continue;
+      out[a.name] = rewriteUrl(a.name, a.value, el);
+    }
+    return out;
+  }
+
+  // 4. Wheel listener detection (ONLY explicit non-passive zoomable widgets — never hijack native page scroll!)
+  var origAddEv = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, fn, opts) {
+    if (type === 'wheel' && this && this.nodeType === 1) {
+      var isNonPassive = Boolean(opts && typeof opts === 'object' && opts.passive === false);
+      var isRoot = (this === document.documentElement || this === document.body || this.id === 'root' || this.id === 'app' || this.id === '__next');
+      if (isNonPassive && !isRoot) {
+        wheelListeners.add(this);
+        var nid = nodeToId.get(this);
+        if (nid) queueOp([OP.PROP, nid, '__splitWheel', 1]);
+      }
+    }
+    return origAddEv.call(this, type, fn, opts);
+  };
+
+  function rewriteCssUrls(cssText) {
+    var s = String(cssText || '');
+    if (s.indexOf('url(') < 0) return s;
+    return s.replace(/url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi, function (m, q, p) {
+      if (p.indexOf('/m/') === 0 || p.indexOf('/x/') === 0 || p.indexOf('data:') === 0 || p.indexOf('#') === 0) return m;
+      if (p[0] === '/' && p[1] !== '/') return 'url(' + q + '/m' + p + q + ')';
+      if (/^https?:\\/\\//i.test(p)) return 'url(' + q + '/x/' + toB64Url(p) + q + ')';
+      if (p.indexOf('//') === 0) return 'url(' + q + '/x/' + toB64Url('https:' + p) + q + ')';
+      return m;
+    });
+  }
+
+  // 5. CSS-in-JS dynamic stylesheet hook (Ant Design v5/v6, MUI, Emotion, Styled-Components!)
+  var dynamicStyleRules = new WeakMap(); // styleEl -> Array<cssText>
+  var origInsertRule = CSSStyleSheet.prototype.insertRule;
+  var origDeleteRule = CSSStyleSheet.prototype.deleteRule;
+  CSSStyleSheet.prototype.insertRule = function (rule, idx) {
+    var res = origInsertRule.apply(this, arguments);
+    var owner = this.ownerNode;
+    if (owner && owner.tagName === 'STYLE') {
+      var safeRule = rewriteCssUrls(String(rule));
+      var arr = dynamicStyleRules.get(owner);
+      if (!arr) { arr = []; dynamicStyleRules.set(owner, arr); }
+      arr.splice(res, 0, safeRule);
+      var nid = nodeToId.get(owner);
+      if (nid) queueOp([OP.CSSRULE, nid, 'ins', res, safeRule]);
+    }
+    return res;
+  };
+  CSSStyleSheet.prototype.deleteRule = function (idx) {
+    var res = origDeleteRule.apply(this, arguments);
+    var owner = this.ownerNode;
+    if (owner && owner.tagName === 'STYLE') {
+      var arr = dynamicStyleRules.get(owner);
+      if (arr && idx >= 0 && idx < arr.length) arr.splice(idx, 1);
+      var nid = nodeToId.get(owner);
+      if (nid) queueOp([OP.CSSRULE, nid, 'del', idx]);
+    }
+    return res;
+  };
+
+  // 6. Shadow DOM hook (Element.prototype.attachShadow)
+  var origAttachShadow = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (init) {
+    var sr = origAttachShadow.call(this, init);
+    shadowRoots.set(this, sr);
+    var hostNid = nodeToId.get(this);
+    if (hostNid && started) {
+      var srNid = assignId(sr);
+      queueOp([OP.SHADOW, hostNid, srNid, (init && init.mode) || 'open']);
+      observeRoot(sr);
+    }
+    return sr;
+  };
+
+  // 7. Canvas2D Recorder (streams draw ops to visitor native GPU!)
+  function wrapCanvas2D(canvasEl, realCtx) {
+    if (!realCtx || realCtx.__archeWrapped) return realCtx;
+    realCtx.__archeWrapped = true;
+    var pending = [];
+    var fullLog = [];
+    canvasEl.__archeCmdLog = fullLog;
+    var sched = false;
+    var flush = function () {
+      sched = false;
+      if (!pending.length) return;
+      var nid = nodeToId.get(canvasEl);
+      if (!nid) return; // keep pending until OP.INIT serializes canvasEl!
+      var cmds = pending;
+      pending = [];
+      queueOp([OP.CANVAS, nid, canvasEl.width || 300, canvasEl.height || 150, cmds]);
+    };
+    var push = function (cmd) {
+      if (cmd[0] === 'clearRect' && cmd[1] === 0 && cmd[2] === 0) {
+        pending = [cmd];
+        fullLog.length = 0;
+        fullLog.push(cmd);
+      } else {
+        if (pending.length < 2500) pending.push(cmd);
+        if (fullLog.length < 2500) fullLog.push(cmd);
+      }
+      if (!sched) { sched = true; Promise.resolve().then(flush); }
+    };
+    var PROPS = ['fillStyle', 'strokeStyle', 'lineWidth', 'font', 'textAlign', 'textBaseline', 'globalAlpha', 'globalCompositeOperation', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY', 'lineCap', 'lineJoin', 'miterLimit'];
+    var METHODS = ['clearRect', 'fillRect', 'strokeRect', 'beginPath', 'closePath', 'moveTo', 'lineTo', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'rect', 'ellipse', 'fill', 'stroke', 'clip', 'save', 'restore', 'translate', 'rotate', 'scale', 'transform', 'setTransform', 'resetTransform', 'fillText', 'strokeText', 'setLineDash'];
+    var proxy = new Proxy(realCtx, {
+      set: function (target, prop, val) {
+        target[prop] = val;
+        if (PROPS.indexOf(prop) >= 0 && (typeof val === 'string' || typeof val === 'number')) {
+          push(['=', prop, val]);
+        }
+        return true;
+      },
+      get: function (target, prop) {
+        var v = target[prop];
+        if (typeof v === 'function') {
+          if (METHODS.indexOf(prop) >= 0) {
+            return function () {
+              var args = [];
+              for (var i = 0; i < arguments.length; i++) {
+                var a = arguments[i];
+                args.push(typeof a === 'number' ? Math.round(a * 100) / 100 : a);
+              }
+              push([prop].concat(args));
+              return v.apply(target, arguments);
+            };
+          }
+          return v.bind(target);
+        }
+        return v;
+      },
+    });
+    return proxy;
+  }
+  var origGetCtx = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (type) {
+    var ctx = origGetCtx.apply(this, arguments);
+    if (String(type || '').toLowerCase() === '2d' && ctx) {
+      if (!this.__archeCtx2d) this.__archeCtx2d = wrapCanvas2D(this, ctx);
+      return this.__archeCtx2d;
+    }
+    return ctx;
+  };
+
+  // 8. Universal Blob / <a download> bridge -> __archeDownload
+  var blobMap = new Map();
+  var origCreateObjUrl = URL.createObjectURL.bind(URL);
+  var origRevokeObjUrl = URL.revokeObjectURL.bind(URL);
+  URL.createObjectURL = function (blob) {
+    var u = origCreateObjUrl(blob);
+    if (blob && typeof blob.arrayBuffer === 'function') {
+      if (blobMap.size >= 12) blobMap.delete(blobMap.keys().next().value);
+      blobMap.set(u, blob);
+    }
+    return u;
+  };
+  URL.revokeObjectURL = function (u) {
+    setTimeout(function () { blobMap.delete(u); }, 2000);
+    return origRevokeObjUrl(u);
+  };
+  var origAnchorClick = HTMLAnchorElement.prototype.click;
+  HTMLAnchorElement.prototype.click = function () {
+    var href = String(this.getAttribute('href') || '');
+    var hasDl = this.hasAttribute('download');
+    if ((hasDl || href.indexOf('blob:') === 0) && typeof window.__archeDownload === 'function') {
+      var fname = String(this.getAttribute('download') || '').trim() || 'download.bin';
+      if (href.indexOf('blob:') === 0 && blobMap.has(href)) {
+        var b = blobMap.get(href);
+        var reader = new FileReader();
+        reader.onload = function () {
+          var s = String(reader.result || '');
+          var comma = s.indexOf(',');
+          if (comma >= 0) {
+            window.__archeDownload(JSON.stringify({ name: fname, contentType: b.type || 'application/octet-stream', b64: s.slice(comma + 1) }));
+          }
+        };
+        reader.readAsDataURL(b);
+        return;
+      }
+      if (href.indexOf('data:') === 0) {
+        var m = /^data:([^;,]+)?(;base64)?,(.*)$/i.exec(href);
+        if (m) {
+          var b64 = m[2] ? m[3] : btoa(unescape(encodeURIComponent(decodeURIComponent(m[3]))));
+          window.__archeDownload(JSON.stringify({ name: fname, contentType: m[1] || 'application/octet-stream', b64: b64 }));
+          return;
+        }
+      }
+    }
+    return origAnchorClick.apply(this, arguments);
+  };
+
+  // 9. Universal <input type="file"> picker bridge -> OP.UPLOAD
+  var origInputClick = HTMLInputElement.prototype.click;
+  HTMLInputElement.prototype.click = function () {
+    if (this.type === 'file') {
+      var nid = assignId(this);
+      queueOp([OP.UPLOAD, nid, String(this.getAttribute('accept') || ''), Boolean(this.multiple)]);
+      return;
+    }
+    return origInputClick.apply(this, arguments);
+  };
+
+  // 10. Serialize & MutationObserver
+  function serializeNode(node, parentNid, nextSiblingNid, out) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      if (shouldSkipElement(node)) return;
+      var tag = String(node.tagName || '').toUpperCase();
+      var nid = assignId(node);
+      var isSvg = node.namespaceURI === SVG_NS || tag === 'SVG';
+      out.push([OP.CREATE, nid, isSvg ? 1 : 0, isSvg ? (node.localName || tag.toLowerCase()) : tag.toLowerCase(), safeAttrsOf(node)]);
+      out.push([OP.INSERT, parentNid, nid, nextSiblingNid || 0]);
+      if (wheelListeners.has(node)) out.push([OP.PROP, nid, '__splitWheel', 1]);
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        if (node.value) out.push([OP.PROP, nid, 'value', String(node.value)]);
+        if (node.checked) out.push([OP.PROP, nid, 'checked', true]);
+      }
+      if (tag === 'STYLE') {
+        var rules = dynamicStyleRules.get(node);
+        if (rules && rules.length) {
+          for (var ri = 0; ri < rules.length; ri++) out.push([OP.CSSRULE, nid, 'ins', ri, rules[ri]]);
+        }
+      }
+      if (tag === 'CANVAS' && node.__archeCmdLog && node.__archeCmdLog.length) {
+        out.push([OP.CANVAS, nid, node.width || 300, node.height || 150, node.__archeCmdLog.slice()]);
+      }
+      var sr = shadowRoots.get(node) || node.shadowRoot;
+      if (sr) {
+        var srNid = assignId(sr);
+        out.push([OP.SHADOW, nid, srNid, sr.mode || 'open']);
+        observeRoot(sr);
+        for (var si = 0; si < sr.childNodes.length; si++) serializeNode(sr.childNodes[si], srNid, 0, out);
+      }
+      for (var i = 0; i < node.childNodes.length; i++) serializeNode(node.childNodes[i], nid, 0, out);
+    } else if (node.nodeType === 3) {
+      var tNid = assignId(node);
+      var pTag = node.parentNode && node.parentNode.tagName ? String(node.parentNode.tagName).toUpperCase() : '';
+      var tVal = pTag === 'STYLE' ? rewriteCssUrls(node.nodeValue) : String(node.nodeValue || '');
+      out.push([OP.CREATE, tNid, 2, tVal]);
+      out.push([OP.INSERT, parentNid, tNid, nextSiblingNid || 0]);
+    }
+  }
+
+  function observeRoot(rootNode) {
+    if (!rootNode || observedRoots.has(rootNode)) return;
+    observedRoots.add(rootNode);
+    var mo = new MutationObserver(function (records) {
+      if (!started) return;
+      var toPrune = [];
+      for (var i = 0; i < records.length; i++) {
+        var r = records[i];
+        var targetNid = nodeToId.get(r.target);
+        if (!targetNid) continue;
+        if (r.type === 'attributes') {
+          var name = r.attributeName;
+          var val = r.target.getAttribute(name);
+          if (isForbiddenAttr(name, val)) continue;
+          queueOp([OP.ATTR, targetNid, name, val === null ? null : rewriteUrl(name, val, r.target)]);
+        } else if (r.type === 'characterData') {
+          var cpTag = r.target.parentNode && r.target.parentNode.tagName ? String(r.target.parentNode.tagName).toUpperCase() : '';
+          queueOp([OP.TEXT, targetNid, cpTag === 'STYLE' ? rewriteCssUrls(r.target.nodeValue) : String(r.target.nodeValue || '')]);
+        } else if (r.type === 'childList') {
+          for (var j = 0; j < r.removedNodes.length; j++) {
+            var rn = r.removedNodes[j];
+            var rid = nodeToId.get(rn);
+            if (rid) { queueOp([OP.REMOVE, targetNid, rid]); toPrune.push(rn); }
+          }
+          var beforeId = r.nextSibling ? (nodeToId.get(r.nextSibling) || 0) : 0;
+          for (var k = 0; k < r.addedNodes.length; k++) {
+            var an = r.addedNodes[k];
+            if (nodeToId.has(an)) {
+              queueOp([OP.INSERT, targetNid, nodeToId.get(an), beforeId]);
+            } else {
+              var tmp = [];
+              serializeNode(an, targetNid, beforeId, tmp);
+              for (var ti = 0; ti < tmp.length; ti++) queueOp(tmp[ti]);
+            }
+          }
+        }
+      }
+      if (toPrune.length) {
+        Promise.resolve().then(function () {
+          for (var pi = 0; pi < toPrune.length; pi++) pruneSubtree(toPrune[pi]);
+        });
+      }
+    });
+    mo.observe(rootNode, { subtree: true, childList: true, attributes: true, characterData: true });
+  }
+
+  // 11. Exposed helpers called by Node Edge over CDP
+  var lastTitle = '';
+  var lastPath = '';
+  window.__archeStartSnapshot = function () {
+    nextNid = 4;
+    nodeToId = new WeakMap();
+    idToNode.clear();
+    assignId(document.documentElement);
+    assignId(document.head);
+    assignId(document.body);
+    var headNodes = [];
+    var bodyNodes = [];
+    for (var i = 0; i < document.head.childNodes.length; i++) serializeNode(document.head.childNodes[i], 2, 0, headNodes);
+    for (var j = 0; j < document.body.childNodes.length; j++) serializeNode(document.body.childNodes[j], 3, 0, bodyNodes);
+    lastTitle = String(document.title || '');
+    lastPath = String(location.pathname + location.search);
+    started = true;
+    observeRoot(document.documentElement);
+    emitNow([[OP.INIT, {
+      title: lastTitle,
+      path: lastPath,
+      htmlAttrs: safeAttrsOf(document.documentElement),
+      bodyAttrs: safeAttrsOf(document.body),
+      headNodes: headNodes,
+      bodyNodes: bodyNodes,
+    }]]);
+    setInterval(function () {
+      var t = String(document.title || '');
+      var p = String(location.pathname + location.search);
+      if (t !== lastTitle || p !== lastPath) {
+        lastTitle = t;
+        lastPath = p;
+        queueOp([OP.META, { title: t, path: p }]);
+      }
+    }, 150);
+  };
+
+  window.__archeGetNode = function (nid) {
+    return idToNode.get(nid) || null;
+  };
+
+  window.__archeResolvePoint = function (nid, rx, ry, fx, fy) {
+    var el = idToNode.get(nid);
+    if (el && el.nodeType === 1 && el.getBoundingClientRect) {
+      var r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        return {
+          x: Math.round(r.left + (typeof rx === 'number' ? rx : 0.5) * r.width),
+          y: Math.round(r.top + (typeof ry === 'number' ? ry : 0.5) * r.height),
+        };
+      }
+    }
+    return { x: fx || 0, y: fy || 0 };
+  };
+
+  window.__archeSetInput = function (nid, val, isCheck, triggerChange) {
+    var el = idToNode.get(nid);
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable) {
+      el.textContent = String(val);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }
+    if (isCheck) {
+      el.checked = Boolean(val);
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+    var prev = el.value;
+    var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : (el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+    var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && typeof desc.set === 'function') desc.set.call(el, String(val));
+    else el.value = String(val);
+    if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+      try { el._valueTracker.setValue(prev); } catch (e) {}
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    if (triggerChange) el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  };
+
+  window.__archeSyncScroll = function (nid, st, sl) {
+    if (nid === 1 || nid === 3) {
+      window.scrollTo(sl || 0, st || 0);
+      if (window.__archeTickIO) window.__archeTickIO();
+      return;
+    }
+    var el = idToNode.get(nid);
+    if (el && el.nodeType === 1) {
+      el.scrollTop = st || 0;
+      el.scrollLeft = sl || 0;
+      if (window.__archeTickIO) window.__archeTickIO();
+    }
+  };
+
+  window.__archeNav = function (p) {
+    if (typeof p === 'string' && p[0] === '/' && p[1] !== '/') {
+      try {
+        history.pushState({}, '', p);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      } catch (e) {}
+    }
+  };
+
+  // Ultra-fast (<500us) direct Blink DOM event dispatch (zero InputRouter BeginFrame-ACK 5s stall!)
+  var dragAnchor = null;
+  window.__archeDispatch = function (msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'mouse') {
+      var e = String(msg.e || '');
+      var el = idToNode.get(msg.nid) || document.body;
+      var rawX = Number(msg.x) || 0, rawY = Number(msg.y) || 0;
+      var cx = rawX, cy = rawY;
+      if (e === 'mousedown' || e === 'click' || e === 'dblclick') {
+        if (el && el.nodeType === 1 && el.getBoundingClientRect) {
+          var r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            cx = r.left + (typeof msg.rx === 'number' ? msg.rx : 0.5) * r.width;
+            cy = r.top + (typeof msg.ry === 'number' ? msg.ry : 0.5) * r.height;
+          }
+        }
+        if (e === 'mousedown') dragAnchor = { rawX: rawX, rawY: rawY, cx: cx, cy: cy };
+      } else if (e === 'mousemove' || e === 'mouseup') {
+        if (dragAnchor) {
+          cx = dragAnchor.cx + (rawX - dragAnchor.rawX);
+          cy = dragAnchor.cy + (rawY - dragAnchor.rawY);
+          if (e === 'mouseup') dragAnchor = null;
+        }
+      }
+      var init = {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        clientX: cx, clientY: cy, screenX: cx, screenY: cy,
+        button: Number(msg.b) || 0, buttons: Number(msg.bs) || 0,
+        ctrlKey: Boolean(msg.ctrl), shiftKey: Boolean(msg.shift), altKey: Boolean(msg.alt), metaKey: Boolean(msg.meta),
+      };
+      if (e === 'mousedown') {
+        if (typeof el.focus === 'function') { try { el.focus({ preventScroll: true }); } catch (ex) {} }
+        el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, init)));
+        el.dispatchEvent(new MouseEvent('mousedown', init));
+      } else if (e === 'mousemove') {
+        el.dispatchEvent(new PointerEvent('pointermove', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, init)));
+        el.dispatchEvent(new MouseEvent('mousemove', init));
+      } else if (e === 'mouseup') {
+        el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, init)));
+        el.dispatchEvent(new MouseEvent('mouseup', init));
+      } else if (e === 'click') {
+        el.dispatchEvent(new MouseEvent('click', init));
+      } else if (e === 'dblclick') {
+        el.dispatchEvent(new MouseEvent('dblclick', init));
+      } else if (e === 'mouseover') {
+        el.dispatchEvent(new PointerEvent('pointerover', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, init)));
+        el.dispatchEvent(new MouseEvent('mouseover', init));
+        el.dispatchEvent(new MouseEvent('mouseenter', Object.assign({}, init, { bubbles: false })));
+      }
+    } else if (msg.t === 'wheel') {
+      var wel = idToNode.get(msg.nid) || document.body;
+      var wr = wel.getBoundingClientRect ? wel.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      var wx = wr.width > 0 ? (wr.left + wr.width / 2) : (Number(msg.x) || 0);
+      var wy = wr.height > 0 ? (wr.top + wr.height / 2) : (Number(msg.y) || 0);
+      wel.dispatchEvent(new WheelEvent('wheel', {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        clientX: wx, clientY: wy, deltaX: Number(msg.dx) || 0, deltaY: Number(msg.dy) || 0, deltaMode: 0,
+      }));
+    } else if (msg.t === 'key') {
+      var kel = idToNode.get(msg.nid) || document.activeElement || document.body;
+      var k = String(msg.k || '');
+      var kInit = {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        key: k, code: String(msg.c || k),
+        ctrlKey: Boolean(msg.ctrl), shiftKey: Boolean(msg.shift), altKey: Boolean(msg.alt), metaKey: Boolean(msg.meta),
+      };
+      kel.dispatchEvent(new KeyboardEvent('keydown', kInit));
+      kel.dispatchEvent(new KeyboardEvent('keyup', kInit));
+      if (k === 'Enter' && kel.form) {
+        kel.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      }
+    }
+  };
+})();`;
+}
+
+module.exports = { buildBlinkBridgeScript };

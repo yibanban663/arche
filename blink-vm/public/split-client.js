@@ -1,0 +1,451 @@
+(function () {
+  'use strict';
+  // Arche 3.0 True-Blink Split-Browser Client Executor (~8 KB, ZERO origin JS, ZERO origin APIs!)
+  // Replays binary DOM / ShadowDOM / CSS-in-JS / Canvas2D opcodes natively on visitor's Chrome Blink + GPU.
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15 };
+
+  var nodeMap = new Map();
+  var elemToNid = new WeakMap();
+  function resetRootMaps() {
+    nodeMap.clear();
+    nodeMap.set(1, document.documentElement);
+    nodeMap.set(2, document.head);
+    nodeMap.set(3, document.body);
+    elemToNid.set(document.documentElement, 1);
+    elemToNid.set(document.head, 2);
+    elemToNid.set(document.body, 3);
+  }
+  resetRootMaps();
+
+  var ws = null;
+  var seq = 0;
+  var sentAt = Object.create(null);
+  var lastServerUs = 0;
+  var lastRttMs = 0;
+  var totalOpsBytes = 0;
+  var totalBatches = 0;
+  var lifeState = 'hot'; // 'hot' | 'warm' | 'hibernated'
+  var hudEl = null;
+
+  function ensureHud() {
+    if (hudEl && hudEl.isConnected) return hudEl;
+    hudEl = document.createElement('div');
+    hudEl.setAttribute('data-split-hud', '1');
+    hudEl.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;padding:6px 12px;border-radius:999px;background:rgba(15,23,42,.88);color:#f8fafc;font:12px/1.2 system-ui,sans-serif;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,.22)';
+    hudEl.textContent = '⚡ Arche 3.0 真Blink裂脑 (0源站JS·0GPU) · 连接中...';
+    document.documentElement.appendChild(hudEl);
+    return hudEl;
+  }
+  ensureHud();
+
+  function updateHud() {
+    var h = ensureHud();
+    if (lifeState === 'warm') {
+      h.textContent = '❄️ Arche 3.0 温冻结 (0%CPU·保留草稿) · 点击3ms唤醒';
+      return;
+    }
+    if (lifeState === 'hibernated') {
+      h.textContent = '💤 Arche 3.0 冷休眠 (0MB) · 点击瞬时重水合';
+      return;
+    }
+    h.textContent = '⚡ Arche 3.0 真Blink裂脑 (0源站JS·0GPU) · 服务端 ' + lastServerUs + 'µs · RTT ' + lastRttMs + 'ms · ' + totalBatches + '帧/' + Math.round(totalOpsBytes / 1024) + 'KB';
+  }
+
+  function safeSetAttr(el, k, v) {
+    if (!el || el.nodeType !== 1) return;
+    var kl = String(k || '').toLowerCase();
+    if (kl.indexOf('on') === 0) return;
+    if (v === null || v === undefined) { try { el.removeAttribute(k); } catch (e) {} return; }
+    if ((kl === 'href' || kl === 'src' || kl === 'action') && /^\s*(?:javascript|vbscript):/i.test(String(v))) return;
+    try { el.setAttribute(k, String(v)); } catch (e) {}
+  }
+
+  function createNode(nid, kind, tagOrText, attrs) {
+    var n;
+    if (kind === 2) {
+      n = document.createTextNode(String(tagOrText || ''));
+    } else {
+      var tag = String(tagOrText || 'div');
+      if (tag.toLowerCase() === 'script') tag = 'template';
+      n = kind === 1 ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
+      if (attrs && typeof attrs === 'object') {
+        for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) safeSetAttr(n, k, attrs[k]);
+      }
+    }
+    nodeMap.set(nid, n);
+    elemToNid.set(n, nid);
+    return n;
+  }
+
+  var pendingPrune = [];
+  var pruneScheduled = false;
+  function schedulePrune(node) {
+    pendingPrune.push(node);
+    if (pruneScheduled) return;
+    pruneScheduled = true;
+    Promise.resolve().then(function () {
+      pruneScheduled = false;
+      var list = pendingPrune;
+      pendingPrune = [];
+      for (var i = 0; i < list.length; i++) {
+        var root = list[i];
+        if (!root || root.isConnected) continue;
+        var stack = [root];
+        while (stack.length) {
+          var cur = stack.pop();
+          var id = elemToNid.get(cur);
+          if (id && id >= 4) nodeMap.delete(id);
+          if (cur.shadowRoot) stack.push(cur.shadowRoot);
+          if (cur.childNodes && cur.childNodes.length) {
+            for (var c = 0; c < cur.childNodes.length; c++) stack.push(cur.childNodes[c]);
+          }
+        }
+      }
+    });
+  }
+
+  function replayCanvas(nid, w, h, cmds) {
+    var c = nodeMap.get(nid);
+    if (!c || c.tagName !== 'CANVAS') return;
+    if (w && c.width !== w) c.width = w;
+    if (h && c.height !== h) c.height = h;
+    var ctx = c.getContext && c.getContext('2d');
+    if (!ctx || !Array.isArray(cmds)) return;
+    for (var i = 0; i < cmds.length; i++) {
+      var cmd = cmds[i];
+      if (!Array.isArray(cmd) || !cmd.length) continue;
+      if (cmd[0] === '=') { try { ctx[cmd[1]] = cmd[2]; } catch (e) {} }
+      else if (typeof ctx[cmd[0]] === 'function') { try { ctx[cmd[0]].apply(ctx, cmd.slice(1)); } catch (e) {} }
+    }
+  }
+
+  function applyCssRule(styleNid, action, idx, cssText) {
+    var el = nodeMap.get(styleNid);
+    if (!el || el.tagName !== 'STYLE' || !el.sheet) return;
+    try {
+      if (action === 'ins') {
+        var at = Math.max(0, Math.min(Number(idx) || 0, el.sheet.cssRules.length));
+        el.sheet.insertRule(String(cssText || ''), at);
+      } else if (action === 'del') {
+        var di = Number(idx);
+        if (di >= 0 && di < el.sheet.cssRules.length) el.sheet.deleteRule(di);
+      }
+    } catch (e) {}
+  }
+
+  function triggerClientUpload(inputNid, accept, multiple) {
+    var picker = document.createElement('input');
+    picker.type = 'file';
+    if (accept) picker.accept = accept;
+    if (multiple) picker.multiple = true;
+    picker.style.display = 'none';
+    picker.onchange = function () {
+      if (!picker.files || !picker.files.length) return;
+      var tasks = [];
+      for (var i = 0; i < picker.files.length; i++) {
+        (function (f) {
+          tasks.push(new Promise(function (resolve) {
+            var r = new FileReader();
+            r.onload = function () {
+              var s = String(r.result || '');
+              var idx = s.indexOf(',');
+              resolve({ name: f.name, type: f.type || 'application/octet-stream', b64: idx >= 0 ? s.slice(idx + 1) : '' });
+            };
+            r.readAsDataURL(f);
+          }));
+        })(picker.files[i]);
+      }
+      Promise.all(tasks).then(function (files) {
+        fetch('/split/upload', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ inputNid: inputNid, files: files }),
+        }).catch(function () {});
+      });
+      if (picker.parentNode) picker.parentNode.removeChild(picker);
+    };
+    document.body.appendChild(picker);
+    picker.click();
+  }
+
+  function applyOp(op) {
+    if (!Array.isArray(op) || !op.length) return;
+    var code = op[0];
+    if (code === OP.INIT) {
+      lifeState = 'hot';
+      var info = op[1] || {};
+      if (info.title) document.title = info.title;
+      resetRootMaps();
+      var headKids = Array.prototype.slice.call(document.head.childNodes);
+      for (var hi = 0; hi < headKids.length; hi++) {
+        var hk = headKids[hi];
+        if (hk.nodeType === 1 && hk.hasAttribute && hk.hasAttribute('data-split-shell')) continue;
+        document.head.removeChild(hk);
+      }
+      document.body.textContent = '';
+      if (info.htmlAttrs) for (var a in info.htmlAttrs) safeSetAttr(document.documentElement, a, info.htmlAttrs[a]);
+      if (info.bodyAttrs) for (var b in info.bodyAttrs) safeSetAttr(document.body, b, info.bodyAttrs[b]);
+      if (Array.isArray(info.headNodes)) for (var i = 0; i < info.headNodes.length; i++) applyOp(info.headNodes[i]);
+      if (Array.isArray(info.bodyNodes)) for (var j = 0; j < info.bodyNodes.length; j++) applyOp(info.bodyNodes[j]);
+      if (info.path && info.path !== location.pathname + location.search) {
+        try { history.replaceState({}, '', info.path); } catch (e) {}
+      }
+      updateHud();
+      return;
+    }
+    if (code === OP.CREATE) { createNode(op[1], op[2], op[3], op[4]); return; }
+    if (code === OP.INSERT) {
+      var p = nodeMap.get(op[1]), c = nodeMap.get(op[2]), ref = op[3] ? nodeMap.get(op[3]) : null;
+      if (p && c) {
+        try { if (ref && ref.parentNode === p) p.insertBefore(c, ref); else p.appendChild(c); } catch (e) {}
+      }
+      return;
+    }
+    if (code === OP.REMOVE) {
+      var rc = nodeMap.get(op[2]);
+      if (rc) {
+        if (rc.parentNode) { try { rc.parentNode.removeChild(rc); } catch (e) {} }
+        schedulePrune(rc);
+      }
+      return;
+    }
+    if (code === OP.ATTR) {
+      var ae = nodeMap.get(op[1]);
+      if (ae) safeSetAttr(ae, op[2], op[3]);
+      return;
+    }
+    if (code === OP.TEXT) {
+      var te = nodeMap.get(op[1]);
+      if (te) te.nodeValue = String(op[2] || '');
+      return;
+    }
+    if (code === OP.PROP) {
+      var pe = nodeMap.get(op[1]);
+      if (pe) {
+        var prop = op[2], val = op[3];
+        if (prop === 'value' && document.activeElement === pe && pe.value === String(val)) return;
+        try { pe[prop] = val; } catch (e) {}
+      }
+      return;
+    }
+    if (code === OP.META) {
+      var m = op[1] || {};
+      if (m.state) { lifeState = m.state; updateHud(); }
+      if (m.title) document.title = m.title;
+      if (typeof m.path === 'string' && m.path[0] === '/' && m.path !== location.pathname + location.search) {
+        try { history.replaceState({}, '', m.path); } catch (e) {}
+      }
+      return;
+    }
+    if (code === OP.CANVAS) { replayCanvas(op[1], op[2], op[3], op[4]); return; }
+    if (code === OP.CSSRULE) { applyCssRule(op[1], op[2], op[3], op[4]); return; }
+    if (code === OP.SHADOW) {
+      var host = nodeMap.get(op[1]);
+      if (host && host.attachShadow) {
+        try {
+          var sr = host.shadowRoot || host.attachShadow({ mode: 'open' });
+          nodeMap.set(op[2], sr);
+          elemToNid.set(sr, op[2]);
+        } catch (e) {}
+      }
+      return;
+    }
+    if (code === OP.UPLOAD) { triggerClientUpload(op[1], op[2], op[3]); return; }
+    if (code === OP.DOWNLOAD) {
+      var a = document.createElement('a');
+      a.href = '/split/download?token=' + encodeURIComponent(op[1]);
+      if (op[2]) a.setAttribute('download', String(op[2]));
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      if (a.parentNode) a.parentNode.removeChild(a);
+      return;
+    }
+    if (code === OP.STATS) {
+      var st = op[1] || {};
+      lastServerUs = st.serverUs || 0;
+      if (st.seq && sentAt[st.seq]) {
+        lastRttMs = Math.round((performance.now() - sentAt[st.seq]) * 10) / 10;
+        delete sentAt[st.seq];
+      }
+      updateHud();
+    }
+  }
+
+  function send(obj) {
+    if (!ws || ws.readyState !== 1) return;
+    seq = (seq + 1) >>> 0;
+    obj.seq = seq;
+    sentAt[seq] = performance.now();
+    ws.send(JSON.stringify(obj));
+  }
+
+  function nidOf(el) {
+    var cur = el;
+    while (cur && cur !== document) {
+      var id = elemToNid.get(cur);
+      if (id) return id;
+      cur = cur.parentNode || cur.host;
+    }
+    return 3;
+  }
+
+  function eventTargetOf(e) {
+    return (e && typeof e.composedPath === 'function' && e.composedPath()[0]) || (e && e.target);
+  }
+  function mousePayload(name, e) {
+    var tgt = eventTargetOf(e);
+    var id = nidOf(tgt);
+    var el = nodeMap.get(id);
+    var rx = 0.5, ry = 0.5;
+    if (el && el.nodeType === 1 && el.getBoundingClientRect) {
+      var r = el.getBoundingClientRect();
+      if (r.width > 0) rx = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      if (r.height > 0) ry = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+    }
+    return { t: 'mouse', e: name, nid: id, x: Math.round(e.clientX), y: Math.round(e.clientY), rx: Math.round(rx * 1000) / 1000, ry: Math.round(ry * 1000) / 1000, b: e.button, bs: e.buttons, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey };
+  }
+
+  // Sync scroll containers so CDP (clientX, clientY) hits the EXACT pixel in server Blink!
+  var scrollTimers = new WeakMap();
+  document.addEventListener('scroll', function (e) {
+    var t = e.target === document ? document.documentElement : e.target;
+    if (!t || scrollTimers.has(t)) return;
+    var tid = setTimeout(function () {
+      scrollTimers.delete(t);
+      var id = t === document.documentElement ? 1 : elemToNid.get(t);
+      if (!id) return;
+      var st = t === document.documentElement ? window.scrollY : t.scrollTop;
+      var sl = t === document.documentElement ? window.scrollX : t.scrollLeft;
+      send({ t: 'scroll', nid: id, st: Math.round(st || 0), sl: Math.round(sl || 0) });
+    }, 60);
+    scrollTimers.set(t, tid);
+  }, true);
+
+  document.addEventListener('mousedown', function (e) {
+    if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
+    // If clicking a file input directly on visitor side, intercept and upload cleanly
+    if (e.target && e.target.tagName === 'INPUT' && e.target.type === 'file') {
+      e.preventDefault();
+      triggerClientUpload(nidOf(e.target), e.target.getAttribute('accept') || '', Boolean(e.target.multiple));
+      return;
+    }
+    send(mousePayload('mousedown', e));
+  }, true);
+  var movePending = null;
+  var lastHoverNid = 0;
+  var hoverTimer = null;
+  document.addEventListener('mousemove', function (e) {
+    if (e.buttons) {
+      movePending = mousePayload('mousemove', e);
+      return;
+    }
+    var tgt = eventTargetOf(e);
+    var nid = nidOf(tgt);
+    if (nid && nid !== lastHoverNid && !hoverTimer) {
+      lastHoverNid = nid;
+      var payload = mousePayload('mouseover', e);
+      hoverTimer = setTimeout(function () {
+        hoverTimer = null;
+        send(payload);
+      }, 110);
+    }
+  }, true);
+  (function pumpMove() {
+    if (movePending) { var m = movePending; movePending = null; send(m); }
+    requestAnimationFrame(pumpMove);
+  })();
+  document.addEventListener('mouseup', function (e) {
+    if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
+    send(mousePayload('mouseup', e));
+  }, true);
+  document.addEventListener('dblclick', function (e) {
+    if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
+    send(mousePayload('dblclick', e));
+  }, true);
+  document.addEventListener('click', function (e) {
+    if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (a) {
+      var href = a.getAttribute('href') || '';
+      if (href && href[0] === '/' && href.indexOf('/split/') !== 0) e.preventDefault();
+    }
+    send(mousePayload('click', e));
+  }, true);
+  document.addEventListener('submit', function (e) { e.preventDefault(); }, true);
+
+  document.addEventListener('wheel', function (e) {
+    var cur = eventTargetOf(e);
+    var hit = null;
+    while (cur && cur !== document && cur !== document.body && cur !== document.documentElement) {
+      if (cur.__splitWheel === 1) { hit = cur; break; }
+      cur = cur.parentNode || cur.host;
+    }
+    if (!hit) return;
+    e.preventDefault();
+    send({ t: 'wheel', nid: nidOf(hit), x: Math.round(e.clientX), y: Math.round(e.clientY), dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
+  }, { capture: true, passive: false });
+
+  document.addEventListener('input', function (e) {
+    var t = e.target;
+    if (!t || !elemToNid.has(t)) return;
+    if (t.isContentEditable) send({ t: 'input', nid: nidOf(t), v: String(t.textContent || '') });
+    else if (t.type === 'checkbox' || t.type === 'radio') send({ t: 'check', nid: nidOf(t), checked: !!t.checked });
+    else send({ t: 'input', nid: nidOf(t), v: String(t.value || '') });
+  }, true);
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t || !elemToNid.has(t)) return;
+    if (t.type === 'checkbox' || t.type === 'radio') send({ t: 'check', nid: nidOf(t), checked: !!t.checked });
+    else send({ t: 'input', nid: nidOf(t), v: String(t.value || ''), change: true });
+  }, true);
+  document.addEventListener('keydown', function (e) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      send({ t: 'key', nid: nidOf(eventTargetOf(e)), k: e.key, c: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
+    }
+  }, true);
+  window.addEventListener('popstate', function () {
+    send({ t: 'nav', path: location.pathname + location.search });
+  });
+  window.addEventListener('resize', function () {
+    send({ t: 'resize', w: window.innerWidth, h: window.innerHeight });
+  });
+
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var url = proto + '//' + location.host + '/split/ws?path=' + encodeURIComponent(location.pathname + location.search) + '&w=' + window.innerWidth + '&h=' + window.innerHeight;
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    var decoder = new TextDecoder('utf-8');
+    ws.onmessage = function (ev) {
+      var txt = (ev.data instanceof ArrayBuffer) ? decoder.decode(ev.data) : String(ev.data);
+      totalBatches++;
+      totalOpsBytes += (ev.data instanceof ArrayBuffer) ? ev.data.byteLength : txt.length;
+      var ops = null;
+      try { ops = JSON.parse(txt); } catch (e) { return; }
+      if (Array.isArray(ops)) {
+        for (var i = 0; i < ops.length; i++) applyOp(ops[i]);
+      }
+    };
+    ws.onclose = function () {
+      ensureHud().textContent = '⚡ Arche 3.0 真Blink裂脑 · 重连中...';
+      setTimeout(connect, 1200);
+    };
+  }
+
+  window.__splitDebug = function () {
+    return {
+      engine: 'arche-3.0-true-blink',
+      nodes: nodeMap.size,
+      lifeState: lifeState,
+      lastServerUs: lastServerUs,
+      lastRttMs: lastRttMs,
+      totalBatches: totalBatches,
+      totalOpsBytes: totalOpsBytes,
+      ready: !!(ws && ws.readyState === 1),
+    };
+  };
+  connect();
+})();

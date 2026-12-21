@@ -1,0 +1,9 @@
+{
+  "name": "arche-blink-vm",
+  "version": "3.0.0-phase1",
+  "description": "Arche 3.0 Phase 1 — True-Blink Rasterless Split-Browser RBI Engine (OS-Isolated Blink DOM/CSSOM + Visitor Native Blink/GPU)",
+  "main": "server.js",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
