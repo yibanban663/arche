@@ -163,7 +163,7 @@
         })(picker.files[i]);
       }
       Promise.all(tasks).then(function (files) {
-        fetch('/split/upload', {
+        fetch('/rbi/upload', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ inputNid: inputNid, files: files }),
@@ -271,7 +271,7 @@
     if (code === OP.UPLOAD) { triggerClientUpload(op[1], op[2], op[3]); return; }
     if (code === OP.DOWNLOAD) {
       var a = document.createElement('a');
-      a.href = '/split/download?token=' + encodeURIComponent(op[1]);
+      a.href = '/rbi/download?token=' + encodeURIComponent(op[1]);
       if (op[2]) a.setAttribute('download', String(op[2]));
       a.style.display = 'none';
       document.body.appendChild(a);
@@ -387,7 +387,7 @@
     var a = tgt && tgt.closest ? tgt.closest('a[href], area[href]') : null;
     if (a) {
       var href = String(a.getAttribute('href') || '').trim();
-      if (href && href.indexOf('/split/') !== 0 && href[0] !== '#') {
+      if (href && href.indexOf('/split/') !== 0 && href.indexOf('/rbi/download') !== 0 && href[0] !== '#') {
         // Always prevent direct browser navigation/escape (both same-origin MPA and external sites);
         // server-side Blink executes real navigation and streams OP.INIT cleanly over WS!
         e.preventDefault();
@@ -449,7 +449,7 @@
       if (mr) wafQs += '&risk=' + encodeURIComponent(mr[1]);
       if (ma) wafQs += '&act=' + encodeURIComponent(ma[1]);
     }
-    var url = proto + '//' + location.host + '/split/ws?path=' + encodeURIComponent(location.pathname + location.search) + '&w=' + window.innerWidth + '&h=' + window.innerHeight + wafQs;
+    var url = proto + '//' + location.host + '/rbi/ws?path=' + encodeURIComponent(location.pathname + location.search) + '&w=' + window.innerWidth + '&h=' + window.innerHeight + wafQs;
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     var decoder = new TextDecoder('utf-8');
