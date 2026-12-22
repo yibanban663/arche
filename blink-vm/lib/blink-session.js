@@ -65,9 +65,12 @@ const HONEYPOT_NID = 990001;
 class TrueBlinkSession {
   constructor(opts) {
     this.sid = opts.sid;
+    this.tabId = opts.tabId || opts.sid;
     this.origin = String(opts.origin || 'http://10.1.1.192').replace(/\/+$/, '');
     this.originObj = new URL(this.origin);
     this.browser = opts.browser;
+    this.sharedContext = opts.sharedContext || null; // non-null in Arche 3.2 shared-shard reuse mode!
+    this.virtualStorage = Boolean(opts.virtualStorage || opts.sharedContext);
     this.credStore = opts.credStore; // { realToken, fakeToken, cookies: Map, storage: {} }
     this.phantomCipher = opts.phantomCipher || null;
     this.phantomPerm = opts.phantomPerm || (this.phantomCipher ? this.phantomCipher.perm : null);
@@ -75,8 +78,11 @@ class TrueBlinkSession {
     this.aiShieldLevel = Number(opts.aiShieldLevel || 0); // 0=off, 1=digits+polymorphic+honeypot, 2=full(+ZWC text frag)
     this.wafRiskScore = Number(opts.wafRiskScore || 0);
     this.botTrapped = false;
+    this.hidden = false;
+    this.hiddenAt = 0;
     this.onSecurityAlert = typeof opts.onSecurityAlert === 'function' ? opts.onSecurityAlert : null;
     this.onSend = opts.onSend;
+    this.onDropWs = typeof opts.onDropWs === 'function' ? opts.onDropWs : null;
     this.onDownload = opts.onDownload;
     this.viewport = { w: opts.w || 1280, h: opts.h || 800 };
     this.acceptLanguage = String(opts.acceptLanguage || 'zh-CN,zh;q=0.9,en;q=0.8');
@@ -358,9 +364,11 @@ class TrueBlinkSession {
     const startPath = (typeof initialPath === 'string' && initialPath.startsWith('/') && !initialPath.startsWith('//')) ? initialPath : '/';
     this.lastPath = startPath;
 
-    // 1. OS-Isolated BrowserContext (dedicated Chromium Renderer process per user — 0 cross-user leakage!)
-    const pidsBefore = new Set(listLinuxRendererPids());
-    this.context = await this.browser.createBrowserContext();
+    // 1. BrowserContext acquisition:
+    //    - shared-shard mode (Arche 3.2): reuse shard BrowserContext (~4.8 MB/page, <1ms latency) with virtualized per-page storage & Edge credStore!
+    //    - strict-process mode: dedicated OS BrowserContext + OS Renderer per user (~17 MB/page)
+    const pidsBefore = this.sharedContext ? null : new Set(listLinuxRendererPids());
+    this.context = this.sharedContext || await this.browser.createBrowserContext();
     this.page = await this.context.newPage();
     await this.page.setViewport({ width: this.viewport.w, height: this.viewport.h });
     this.cdp = await this.page.createCDPSession();
@@ -409,6 +417,8 @@ class TrueBlinkSession {
       origin: this.origin,
       useBeginFrameControl: this.useBeginFrameControl,
       seedStorage: this.credStore.storage || {},
+      virtualStorage: this.virtualStorage,
+      sid: this.sid,
     });
     await this.cdp.send('Page.enable');
     await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: bridgeSrc });
@@ -499,13 +509,15 @@ class TrueBlinkSession {
     await this.page.evaluate(() => {
       if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
     });
-    // Claim newly spawned dedicated Linux OS Renderer PID (only when unambiguous single new PID!)
-    const newPids = listLinuxRendererPids().filter((pid) => !pidsBefore.has(pid) && !claimedRendererPids.has(pid));
-    if (newPids.length === 1) {
-      this.rendererPid = newPids[0];
-      claimedRendererPids.add(this.rendererPid);
-      // Trigger libarche_ksm.so v3 SIGUSR2 full-VMA KSM sweep (catches raw-syscall V8 cages & .bss!)
-      try { process.kill(this.rendererPid, 'SIGUSR2'); } catch (e) {}
+    // Claim newly spawned dedicated Linux OS Renderer PID (strict-process mode only; never SIGSTOP a shared shard!)
+    if (!this.sharedContext && pidsBefore) {
+      const newPids = listLinuxRendererPids().filter((pid) => !pidsBefore.has(pid) && !claimedRendererPids.has(pid));
+      if (newPids.length === 1) {
+        this.rendererPid = newPids[0];
+        claimedRendererPids.add(this.rendererPid);
+        // Trigger libarche_ksm.so v3 SIGUSR2 full-VMA KSM sweep (catches raw-syscall V8 cages & .bss!)
+        try { process.kill(this.rendererPid, 'SIGUSR2'); } catch (e) {}
+      }
     }
     this.state = 'hot';
   }
@@ -543,15 +555,20 @@ class TrueBlinkSession {
     this.sendOps([[OP.META, { state: 'hot' }]]);
   }
 
-  // Tier-3 Cold Dehydration: release OS BrowserContext (0 MB), keep 2KB Edge credStore + visitor DOM!
-  async coldHibernate() {
+  // Tier-3 Cold Dehydration: release Page (shared-shard) or BrowserContext (strict-process) -> 0 MB!
+  // Keeps 2 KB Edge credStore + visitor DOM intact; optionally drops idle WS (Idle-WS-Drop) to free gateway sockets!
+  async coldHibernate(opts) {
     if (this.closed || this.state === 'cold') return;
+    const dropWs = Boolean(opts && opts.dropWs);
     if (this.state === 'warm' && this.rendererPid > 0) {
       try { process.kill(this.rendererPid, 'SIGCONT'); } catch (e) {}
     }
     this.state = 'cold';
     await this._releaseContext();
-    this.sendOps([[OP.META, { state: 'hibernated' }]]);
+    this.sendOps([[OP.META, { state: 'hibernated', dropWs }]]);
+    if (dropWs && this.onDropWs) {
+      setTimeout(() => { try { this.onDropWs(); } catch (e) {} }, 60);
+    }
   }
 
   async _releaseContext() {
@@ -561,7 +578,13 @@ class TrueBlinkSession {
       this.rendererPid = 0;
     }
     if (this.cdp) { try { await this.cdp.detach(); } catch (e) {} this.cdp = null; }
-    if (this.context) {
+    if (this.sharedContext) {
+      // Shared-shard mode: close ONLY this user's Page (never close the shared shard BrowserContext!)
+      const pg = this.page;
+      this.page = null;
+      this.context = null;
+      if (pg) { try { await pg.close(); } catch (e) {} }
+    } else if (this.context) {
       const ctx = this.context;
       this.context = null;
       this.page = null;
@@ -612,6 +635,19 @@ class TrueBlinkSession {
 
   async _processClientMessage(msg) {
     if (this.closed || !msg || typeof msg !== 'object') return;
+    if (msg.t === 'vis') {
+      this.hidden = Boolean(msg.hidden);
+      this.hiddenAt = this.hidden ? Date.now() : 0;
+      if (!this.hidden) {
+        this.lastActivityAt = Date.now();
+        if (this.state === 'warm') await this.warmWake();
+        else if (this.state === 'cold' && !this._waking) {
+          this._waking = this.start(this.lastPath || '/').finally(() => { this._waking = null; });
+          await this._waking;
+        }
+      }
+      return;
+    }
     if (msg.t !== 'scroll') this.lastActivityAt = Date.now();
 
     if (this.state === 'warm') {
