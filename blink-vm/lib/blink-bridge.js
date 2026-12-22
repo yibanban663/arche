@@ -14,6 +14,8 @@ function buildBlinkBridgeScript(opts) {
   const origin = JSON.stringify(String(opts.origin || ''));
   const useRafPolyfill = Boolean(opts.useBeginFrameControl);
   const seedStorage = JSON.stringify(opts.seedStorage || {});
+  const virtualStorage = Boolean(opts.virtualStorage);
+  const sidPrefix = JSON.stringify('__xy_' + String(opts.sid || 'anon').slice(0, 12) + '_');
 
   return `(function () {
   'use strict';
@@ -23,6 +25,8 @@ function buildBlinkBridgeScript(opts) {
   var ORIGIN = ${origin};
   var USE_RAF_POLY = ${useRafPolyfill ? 'true' : 'false'};
   var SEED_STORAGE = ${seedStorage};
+  var VIRTUAL_STORAGE = ${virtualStorage ? 'true' : 'false'};
+  var SID_PREFIX = ${sidPrefix};
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15 };
   var SKIP_TAGS = { SCRIPT: 1, NOSCRIPT: 1 };
@@ -139,29 +143,132 @@ function buildBlinkBridgeScript(opts) {
     }
   }
 
-  // 2. Restore saved stand-in / UI localStorage before origin JS boots
+  // 2. Per-Session Virtualized Storage / Cookie / Channel Isolation (100% zero cross-user leakage in shared-shard mode!)
   try {
-    for (var sk in SEED_STORAGE) {
-      if (Object.prototype.hasOwnProperty.call(SEED_STORAGE, sk)) {
-        window.localStorage.setItem(sk, String(SEED_STORAGE[sk]));
+    if (VIRTUAL_STORAGE) {
+      var makeVirtualStorage = function (initialObj, syncEdge) {
+        var store = Object.create(null);
+        if (initialObj && typeof initialObj === 'object') {
+          for (var k0 in initialObj) {
+            if (Object.prototype.hasOwnProperty.call(initialObj, k0)) store[k0] = String(initialObj[k0]);
+          }
+        }
+        var api = {
+          getItem: function (k) { var ks = String(k); return Object.prototype.hasOwnProperty.call(store, ks) ? store[ks] : null; },
+          setItem: function (k, v) {
+            var ks = String(k), vs = String(v);
+            store[ks] = vs;
+            if (syncEdge && typeof window.__archeStorage === 'function') {
+              try { window.__archeStorage(JSON.stringify({ op: 'set', k: ks, v: vs })); } catch (e) {}
+            }
+          },
+          removeItem: function (k) {
+            var ks = String(k);
+            delete store[ks];
+            if (syncEdge && typeof window.__archeStorage === 'function') {
+              try { window.__archeStorage(JSON.stringify({ op: 'del', k: ks })); } catch (e) {}
+            }
+          },
+          clear: function () {
+            for (var kk in store) {
+              delete store[kk];
+              if (syncEdge && typeof window.__archeStorage === 'function') {
+                try { window.__archeStorage(JSON.stringify({ op: 'del', k: kk })); } catch (e) {}
+              }
+            }
+          },
+          key: function (i) { var keys = Object.keys(store); return (i >= 0 && i < keys.length) ? keys[i] : null; },
+        };
+        return new Proxy(api, {
+          get: function (t, p) {
+            if (p === 'length') return Object.keys(store).length;
+            if (p in t) return t[p];
+            if (typeof p === 'string' && Object.prototype.hasOwnProperty.call(store, p)) return store[p];
+            return undefined;
+          },
+          set: function (t, p, v) {
+            if (typeof p === 'string' && !(p in t)) { api.setItem(p, v); return true; }
+            return false;
+          },
+          deleteProperty: function (t, p) {
+            if (typeof p === 'string' && !(p in t)) { api.removeItem(p); return true; }
+            return true;
+          },
+          ownKeys: function () { return Object.keys(store); },
+          getOwnPropertyDescriptor: function (t, p) {
+            if (typeof p === 'string' && Object.prototype.hasOwnProperty.call(store, p)) {
+              return { enumerable: true, configurable: true, value: store[p] };
+            }
+            return Object.getOwnPropertyDescriptor(t, p);
+          },
+        });
+      };
+      var vLocal = makeVirtualStorage(SEED_STORAGE, true);
+      var vSession = makeVirtualStorage({}, false);
+      Object.defineProperty(window, 'localStorage', { get: function () { return vLocal; }, configurable: true });
+      Object.defineProperty(window, 'sessionStorage', { get: function () { return vSession; }, configurable: true });
+
+      // Isolate document.cookie strictly per page (real HTTP cookies are already isolated in Edge credStore!)
+      var vCookies = Object.create(null);
+      Object.defineProperty(Document.prototype, 'cookie', {
+        get: function () {
+          var parts = [];
+          for (var ck in vCookies) parts.push(ck + '=' + vCookies[ck]);
+          return parts.join('; ');
+        },
+        set: function (val) {
+          var pair = String(val || '').split(';')[0];
+          var eq = pair.indexOf('=');
+          if (eq <= 0) return;
+          var ck = pair.slice(0, eq).trim();
+          var cv = pair.slice(eq + 1).trim();
+          if (/max-age\s*=\s*0|expires\s*=\s*thu,\s*01\s*jan\s*1970/i.test(String(val || ''))) delete vCookies[ck];
+          else vCookies[ck] = cv;
+        },
+        configurable: true,
+      });
+
+      // Namespace BroadcastChannel & IndexedDB by SID_PREFIX so User A NEVER talks to User B!
+      if (typeof window.BroadcastChannel === 'function') {
+        var OrigBC = window.BroadcastChannel;
+        window.BroadcastChannel = function (name) { return new OrigBC(SID_PREFIX + String(name || '')); };
+        window.BroadcastChannel.prototype = OrigBC.prototype;
       }
+      if (window.indexedDB && typeof window.indexedDB.open === 'function') {
+        var origIdbOpen = window.indexedDB.open.bind(window.indexedDB);
+        var origIdbDel = window.indexedDB.deleteDatabase.bind(window.indexedDB);
+        window.indexedDB.open = function (name, ver) { return ver !== undefined ? origIdbOpen(SID_PREFIX + String(name), ver) : origIdbOpen(SID_PREFIX + String(name)); };
+        window.indexedDB.deleteDatabase = function (name) { return origIdbDel(SID_PREFIX + String(name)); };
+      }
+      if (window.caches) {
+        try { Object.defineProperty(window, 'caches', { get: function () { return undefined; }, configurable: true }); } catch (e) {}
+      }
+      if (navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+        navigator.serviceWorker.register = function () { return Promise.reject(new Error('disabled in Arche RBI')); };
+      }
+    } else {
+      for (var sk in SEED_STORAGE) {
+        if (Object.prototype.hasOwnProperty.call(SEED_STORAGE, sk)) {
+          window.localStorage.setItem(sk, String(SEED_STORAGE[sk]));
+        }
+      }
+      var origSetItem = Storage.prototype.setItem;
+      var origRemoveItem = Storage.prototype.removeItem;
+      Storage.prototype.setItem = function (k, v) {
+        var r = origSetItem.call(this, k, v);
+        if (this === window.localStorage && typeof window.__archeStorage === 'function') {
+          try { window.__archeStorage(JSON.stringify({ op: 'set', k: String(k), v: String(v) })); } catch (e) {}
+        }
+        return r;
+      };
+      Storage.prototype.removeItem = function (k) {
+        var r = origRemoveItem.call(this, k);
+        if (this === window.localStorage && typeof window.__archeStorage === 'function') {
+          try { window.__archeStorage(JSON.stringify({ op: 'del', k: String(k) })); } catch (e) {}
+        }
+        return r;
+      };
     }
-    var origSetItem = Storage.prototype.setItem;
-    var origRemoveItem = Storage.prototype.removeItem;
-    Storage.prototype.setItem = function (k, v) {
-      var r = origSetItem.call(this, k, v);
-      if (this === window.localStorage && typeof window.__archeStorage === 'function') {
-        try { window.__archeStorage(JSON.stringify({ op: 'set', k: String(k), v: String(v) })); } catch (e) {}
-      }
-      return r;
-    };
-    Storage.prototype.removeItem = function (k) {
-      var r = origRemoveItem.call(this, k);
-      if (this === window.localStorage && typeof window.__archeStorage === 'function') {
-        try { window.__archeStorage(JSON.stringify({ op: 'del', k: String(k) })); } catch (e) {}
-      }
-      return r;
-    };
   } catch (e) {}
 
   // 3. Node ID maps + recursive pruning

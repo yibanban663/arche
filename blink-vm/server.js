@@ -30,11 +30,17 @@ const STATIC_SNAPSHOT_TTL_MS = Number(process.env.SPLIT_STATIC_TTL_MS || 60000);
 const PHANTOM_SECRET = process.env.SPLIT_SECRET || crypto.randomBytes(24).toString('hex');
 const WARM_FREEZE_MS = Number(process.env.SPLIT_WARM_FREEZE_MS || 45000);
 const COLD_HIBERNATE_MS = Number(process.env.SPLIT_COLD_HIBERNATE_MS || 300000);
+const BG_WARM_MS = Number(process.env.SPLIT_BG_WARM_MS || 3000);
+const BG_COLD_MS = Number(process.env.SPLIT_BG_COLD_MS || 15000);
 const PRESSURE_WARM_MS = Number(process.env.SPLIT_PRESSURE_WARM_MS || 15000);
 const PRESSURE_COLD_MS = Number(process.env.SPLIT_PRESSURE_COLD_MS || 90000);
 const MEM_BUDGET_MB = Number(process.env.SPLIT_MEM_BUDGET_MB || 3200);
+const ISOLATION_MODE = String(process.env.SPLIT_ISOLATION_MODE || 'shared-shard').trim().toLowerCase(); // 'shared-shard' | 'strict-process'
 const BROWSER_POOL_SIZE = Math.max(1, Math.min(12, Number(process.env.SPLIT_BROWSER_POOL || 4)));
-const MAX_ACTIVE_SESSIONS = Number(process.env.SPLIT_MAX_ACTIVE || 250);
+const SHARDS_PER_BROWSER = Math.max(1, Math.min(8, Number(process.env.SPLIT_SHARDS_PER_BROWSER || 4)));
+const MAX_HOT_PER_USER = Number(process.env.SPLIT_MAX_HOT_PER_USER || 2);
+const MAX_ACTIVE_SESSIONS = Number(process.env.SPLIT_MAX_ACTIVE || 1200);
+const DROP_WS_ON_COLD = process.env.SPLIT_DROP_WS_ON_COLD !== '0';
 const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
 const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
 const CHROME_NO_SANDBOX = process.env.SPLIT_CHROME_NO_SANDBOX === '1';
@@ -172,9 +178,10 @@ function getChromePssStats() {
 }
 
 async function launchRasterlessBrowser(idx) {
+  const isShared = ISOLATION_MODE === 'shared-shard';
   const jsFlags = USE_V8_LITE_MODE
-    ? '--lite-mode --optimize-for-size --max-old-space-size=64 --single-threaded-gc'
-    : '--optimize-for-size --max-old-space-size=128';
+    ? `--lite-mode --optimize-for-size --max-old-space-size=${isShared ? 512 : 64} --single-threaded-gc`
+    : `--optimize-for-size --max-old-space-size=${isShared ? 512 : 128}`;
   const args = [
     '--disable-dev-shm-usage',
     '--disable-gpu',
@@ -205,6 +212,7 @@ async function launchRasterlessBrowser(idx) {
     '--disable-features=BackForwardCache,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks,Translate,MediaRouter,OptimizationHints,PaintHolding',
     '--js-flags=' + jsFlags,
   ];
+  if (isShared) args.push('--process-per-site');
   if (USE_BEGIN_FRAME_CONTROL) args.push('--enable-begin-frame-control');
   if (CHROME_NO_SANDBOX) args.push('--no-sandbox', '--disable-setuid-sandbox');
   const env = Object.assign({}, process.env);
@@ -212,9 +220,16 @@ async function launchRasterlessBrowser(idx) {
     env.LD_PRELOAD = KSM_PRELOAD_PATH;
   }
   const b = await puppeteer.launch({ headless: 'shell', args, env });
-  const slot = { idx, browser: b, active: 0 };
+  const shards = [];
+  if (isShared) {
+    for (let si = 0; si < SHARDS_PER_BROWSER; si++) {
+      const ctx = await b.createBrowserContext();
+      shards.push({ idx: si, ctx, active: 0, peakActive: 0, closedSinceGc: 0, recycling: false });
+    }
+  }
+  const slot = { idx, browser: b, active: 0, shards };
   b.on('disconnected', () => {
-    console.error(`[arche-3.0] browser[${idx}] disconnected, respawning...`);
+    console.error(`[arche-3.2] browser[${idx}] disconnected, respawning...`);
     setTimeout(() => {
       launchRasterlessBrowser(idx).then((ns) => { pool[idx] = ns; }).catch(() => {});
     }, 500);
@@ -222,12 +237,28 @@ async function launchRasterlessBrowser(idx) {
   return slot;
 }
 
-// Least-loaded healthy browser scheduler (evenly balances OS-isolated renderers across CPU cores!)
+// Least-loaded healthy browser + shard scheduler (evenly spreads pages across all Renderer OS shards!)
 function pickBrowserSlot() {
   let best = null;
   for (const slot of pool) {
     if (!slot || !slot.browser || !slot.browser.connected) continue;
     if (!best || slot.active < best.active) best = slot;
+  }
+  return best;
+}
+
+function pickShardSlot() {
+  if (ISOLATION_MODE !== 'shared-shard') {
+    const slot = pickBrowserSlot();
+    return slot ? { slot, shard: null } : null;
+  }
+  let best = null;
+  for (const slot of pool) {
+    if (!slot || !slot.browser || !slot.browser.connected || !slot.shards) continue;
+    for (const shard of slot.shards) {
+      if (shard.recycling || !shard.ctx) continue;
+      if (!best || shard.active < best.shard.active) best = { slot, shard };
+    }
   }
   return best;
 }
@@ -247,7 +278,7 @@ function getOrCreateCred(sid) {
   return c;
 }
 
-// 3-Tier Adaptive Thermal Sweeper: monitors real Linux PSS and tightens Warm/Cold thresholds under high load!
+// 3-Tier Adaptive Thermal Sweeper + Background Tab Fast Dehydration (3s Warm / 15s Cold + Idle-WS-Drop!)
 const sweeper = setInterval(() => {
   const now = Date.now();
   const chrome = getChromePssStats();
@@ -259,8 +290,18 @@ const sweeper = setInterval(() => {
   for (const s of activeSessions) {
     if (s.closed) continue;
     const idle = now - s.lastActivityAt;
+    if (s.hidden && s.hiddenAt > 0) {
+      const hiddenFor = now - s.hiddenAt;
+      if (BG_COLD_MS > 0 && s.state !== 'cold' && hiddenFor >= BG_COLD_MS) {
+        s.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
+        continue;
+      } else if (BG_WARM_MS > 0 && s.state === 'hot' && hiddenFor >= BG_WARM_MS) {
+        s.warmFreeze().catch(() => {});
+        continue;
+      }
+    }
     if (effColdMs > 0 && s.state !== 'cold' && idle >= effColdMs) {
-      s.coldHibernate().catch(() => {});
+      s.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
     } else if (effWarmMs > 0 && s.state === 'hot' && idle >= effWarmMs) {
       s.warmFreeze().catch(() => {});
     }
@@ -268,12 +309,12 @@ const sweeper = setInterval(() => {
   for (const [tok, rec] of pendingDownloads.entries()) {
     if (now - rec.at > 120000) pendingDownloads.delete(tok);
   }
-  if (credBySid.size > 4000) {
+  if (credBySid.size > 8000) {
     for (const [sid, c] of credBySid.entries()) {
       if (now - c.at > 7200000) credBySid.delete(sid);
     }
   }
-}, 5000);
+}, 2000);
 if (sweeper.unref) sweeper.unref();
 
 const SHELL_CSP = [
@@ -491,9 +532,11 @@ function getStats() {
   }
   return {
     ok: pool.some((s) => s && s.browser && s.browser.connected),
-    engine: 'arche-3.0-true-blink (OS-isolated Rasterless Blink + KSM + Adaptive Thermal Pool)',
+    engine: `arche-3.2-true-blink (${ISOLATION_MODE === 'shared-shard' ? 'Shared-Shard Reuse + Virtual Storage' : 'Strict OS-Process'} + KSM v3 + Xuying PhantomDOM 2.0)`,
+    isolationMode: ISOLATION_MODE,
     origin: ORIGIN,
     browserPool: pool.filter((s) => s && s.browser && s.browser.connected).length,
+    shardPool: pool.reduce((sum, s) => sum + ((s && s.shards) ? s.shards.length : 0), 0),
     perBrowserActive: pool.map((s) => (s ? s.active : 0)),
     rasterless: USE_BEGIN_FRAME_CONTROL,
     pressureMode: serverStats.pressureMode,
@@ -714,14 +757,19 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  const slot = pickBrowserSlot();
-  if (!slot) { socket.destroy(); return; }
+  const picked = pickShardSlot();
+  if (!picked) { socket.destroy(); return; }
+  const { slot, shard } = picked;
   const sid = parseSid(req.headers.cookie) || crypto.randomBytes(16).toString('hex');
   if (socket && typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
 
   wss.handleUpgrade(req, socket, head, (ws) => {
     serverStats.totalConnections++;
     slot.active++;
+    if (shard) {
+      shard.active++;
+      if (shard.active > shard.peakActive) shard.peakActive = shard.active;
+    }
     const credStore = getOrCreateCred(sid);
     const startPath = u.searchParams.get('path') || '/';
     const w = Number(u.searchParams.get('w')) || 1280;
@@ -740,10 +788,25 @@ server.on('upgrade', (req, socket, head) => {
       }
     }
 
+    // Per-User Hot Tab Hard Quota (Anti-Multi-Tab DoS): LRU-dehydrate oldest excess tabs for this sid!
+    if (MAX_HOT_PER_USER > 0) {
+      const sameUserLive = [...activeSessions]
+        .filter((s) => !s.closed && s.sid === sid && s.state !== 'cold')
+        .sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+      while (sameUserLive.length >= MAX_HOT_PER_USER) {
+        const victim = sameUserLive.shift();
+        if (victim) victim.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
+      }
+    }
+
+    const tabId = sid + ':' + crypto.randomBytes(4).toString('hex');
     const sess = new TrueBlinkSession({
       sid,
+      tabId,
       origin: ORIGIN,
       browser: slot.browser,
+      sharedContext: shard ? shard.ctx : null,
+      virtualStorage: Boolean(shard),
       credStore,
       phantomCipher: phCipher,
       phantomPerm: phCipher ? phCipher.perm : null,
@@ -755,6 +818,7 @@ server.on('upgrade', (req, socket, head) => {
       acceptLanguage,
       useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
       onSend: (buf) => { if (ws.readyState === 1) ws.send(buf, { binary: true }); },
+      onDropWs: () => { if (ws.readyState === 1) ws.close(1000, 'idle-dehydrated'); },
       onDownload: (dl) => {
         const tok = crypto.randomBytes(12).toString('hex');
         pendingDownloads.set(tok, Object.assign({ sid, at: Date.now() }, dl));
@@ -774,9 +838,38 @@ server.on('upgrade', (req, socket, head) => {
       if (cleaned) return;
       cleaned = true;
       slot.active = Math.max(0, slot.active - 1);
+      if (shard) {
+        shard.active = Math.max(0, shard.active - 1);
+        shard.closedSinceGc = (shard.closedSinceGc || 0) + 1;
+        if (shard.closedSinceGc >= 8 && shard.active > 0) {
+          shard.closedSinceGc = 0;
+          const peer = [...activeSessions].find((s) => !s.closed && s !== sess && s.sharedContext === shard.ctx && s.cdp);
+          if (peer && peer.cdp) {
+            peer.cdp.send('Memory.simulatePressureNotification', { level: 'moderate' }).catch(() => {});
+            peer.cdp.send('HeapProfiler.collectGarbage').catch(() => {});
+          }
+        }
+      }
       activeSessions.delete(sess);
       if (sessionBySid.get(sid) === sess) sessionBySid.delete(sid);
-      sess.close().catch(() => {});
+      sess.close().then(async () => {
+        // When a shard drains back to 0 active tabs after handling load, recycle its BrowserContext
+        // so Chromium immediately releases 100% of V8/PartitionAlloc pages back to Linux OS!
+        if (shard && shard.active === 0 && shard.peakActive >= 4 && !shard.recycling && slot.browser && slot.browser.connected) {
+          shard.recycling = true;
+          const oldCtx = shard.ctx;
+          try {
+            shard.ctx = await slot.browser.createBrowserContext();
+            shard.peakActive = 0;
+            shard.closedSinceGc = 0;
+            if (oldCtx) await oldCtx.close().catch(() => {});
+          } catch (e) {
+            if (!shard.ctx) shard.ctx = oldCtx;
+          } finally {
+            shard.recycling = false;
+          }
+        }
+      }).catch(() => {});
     };
     ws.on('close', cleanup);
     ws.on('error', cleanup);

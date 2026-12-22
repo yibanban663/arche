@@ -27,6 +27,8 @@
   var totalBatches = 0;
   var lifeState = 'hot'; // 'hot' | 'warm' | 'hibernated'
   var shieldState = '';
+  var hibernatedDropped = false;
+  var reconnectTimer = null;
   var hasInited = false;
   var hudEl = null;
 
@@ -245,6 +247,10 @@
     if (code === OP.META) {
       var m = op[1] || {};
       if (m.state) { lifeState = m.state; updateHud(); }
+      if (m.dropWs) {
+        hibernatedDropped = true;
+        if (ws && ws.readyState === 1) { try { ws.close(1000, 'idle-dehydrated'); } catch (e) {} }
+      }
       if (m.shield) { shieldState = m.shield; updateHud(); }
       if (m.title) document.title = m.title;
       if (typeof m.path === 'string' && m.path[0] === '/' && m.path !== location.pathname + location.search) {
@@ -291,6 +297,11 @@
   }
 
   function send(obj) {
+    if (hibernatedDropped && obj && obj.t !== 'scroll') {
+      hibernatedDropped = false;
+      connect();
+      return;
+    }
     if (!ws || ws.readyState !== 1) return;
     seq = (seq + 1) >>> 0;
     obj.seq = seq;
@@ -437,8 +448,20 @@
   window.addEventListener('resize', function () {
     send({ t: 'resize', w: window.innerWidth, h: window.innerHeight });
   });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      send({ t: 'vis', hidden: true });
+    } else if (hibernatedDropped) {
+      hibernatedDropped = false;
+      connect();
+    } else {
+      send({ t: 'vis', hidden: false });
+    }
+  });
 
   function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     var wafMeta = document.querySelector('meta[name="arche-waf"]');
     var wafQs = '';
@@ -453,6 +476,10 @@
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     var decoder = new TextDecoder('utf-8');
+    ws.onopen = function () {
+      hibernatedDropped = false;
+      if (document.hidden) send({ t: 'vis', hidden: true });
+    };
     ws.onmessage = function (ev) {
       var txt = (ev.data instanceof ArrayBuffer) ? decoder.decode(ev.data) : String(ev.data);
       totalBatches++;
@@ -464,8 +491,13 @@
       }
     };
     ws.onclose = function () {
+      if (hibernatedDropped) {
+        lifeState = 'hibernated';
+        updateHud();
+        return; // Zero idle WS connections until user clicks or returns to this tab!
+      }
       ensureHud().textContent = '⚡ Arche 3.0 真Blink裂脑 · 重连中...';
-      setTimeout(connect, 1200);
+      reconnectTimer = setTimeout(connect, 1200);
     };
   }
 
