@@ -1,0 +1,17 @@
+--- a/third_party/blink/renderer/platform/image-decoders/image_decoder.cc
++++ b/third_party/blink/renderer/platform/image-decoders/image_decoder.cc
+@@ -340,6 +340,17 @@ ImageFrame* ImageDecoder::DecodeFrameBufferAtIndex(size_t index) {
++  // [Arche 3.0 Phase 2B — Header-Only ImageDecoder]
++  // Parse image headers (PNG/JPEG/GIF/WebP/AVIF) for exact naturalWidth/naturalHeight and fire
++  // img.onload natively, without allocating RGBA SkBitmap pixel buffers in server Blink!
++  if (RuntimeEnabledFeatures::ArcheBlinkNoPaintEnabled() && IsSizeAvailable()) {
++    if (frame_buffer_cache_.empty()) {
++      frame_buffer_cache_.resize(1);
++      frame_buffer_cache_[0].AllocatePixelData(1, 1, ColorSpaceForSkImages());
++      frame_buffer_cache_[0].ZeroFillPixelData();
++      frame_buffer_cache_[0].SetStatus(ImageFrame::kFrameComplete);
++    }
++    return &frame_buffer_cache_[0];
++  }
+   return Decode(index);
+ }

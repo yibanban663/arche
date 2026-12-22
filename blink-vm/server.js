@@ -36,6 +36,7 @@ const MEM_BUDGET_MB = Number(process.env.SPLIT_MEM_BUDGET_MB || 3200);
 const BROWSER_POOL_SIZE = Math.max(1, Math.min(12, Number(process.env.SPLIT_BROWSER_POOL || 4)));
 const MAX_ACTIVE_SESSIONS = Number(process.env.SPLIT_MAX_ACTIVE || 250);
 const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
+const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
 const CHROME_NO_SANDBOX = process.env.SPLIT_CHROME_NO_SANDBOX === '1';
 const KSM_PRELOAD_PATH = process.env.SPLIT_KSM_PRELOAD || '';
 
@@ -171,10 +172,18 @@ function getChromePssStats() {
 }
 
 async function launchRasterlessBrowser(idx) {
+  const jsFlags = USE_V8_LITE_MODE
+    ? '--lite-mode --optimize-for-size --max-old-space-size=64 --single-threaded-gc'
+    : '--optimize-for-size --max-old-space-size=128';
   const args = [
     '--disable-dev-shm-usage',
     '--disable-gpu',
+    '--disable-gpu-compositing',
     '--disable-software-rasterizer',
+    '--disable-gl-drawing-for-tests',
+    '--disable-accelerated-2d-canvas',
+    '--disable-webgl',
+    '--disable-webgl2',
     '--disable-remote-fonts',
     '--disable-canvas-aa',
     '--disable-2d-canvas-clip-aa',
@@ -185,8 +194,16 @@ async function launchRasterlessBrowser(idx) {
     '--disable-extensions',
     '--disable-sync',
     '--disable-background-networking',
-    '--disable-features=BackForwardCache,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks',
-    '--js-flags=--optimize-for-size --max-old-space-size=128',
+    '--disable-speech-api',
+    '--disable-notifications',
+    '--disable-print-preview',
+    '--disable-component-update',
+    '--disable-domain-reliability',
+    '--disable-default-apps',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-features=BackForwardCache,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks,Translate,MediaRouter,OptimizationHints,PaintHolding',
+    '--js-flags=' + jsFlags,
   ];
   if (USE_BEGIN_FRAME_CONTROL) args.push('--enable-begin-frame-control');
   if (CHROME_NO_SANDBOX) args.push('--no-sandbox', '--disable-setuid-sandbox');

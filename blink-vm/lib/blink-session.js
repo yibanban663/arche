@@ -504,6 +504,8 @@ class TrueBlinkSession {
     if (newPids.length === 1) {
       this.rendererPid = newPids[0];
       claimedRendererPids.add(this.rendererPid);
+      // Trigger libarche_ksm.so v3 SIGUSR2 full-VMA KSM sweep (catches raw-syscall V8 cages & .bss!)
+      try { process.kill(this.rendererPid, 'SIGUSR2'); } catch (e) {}
     }
     this.state = 'hot';
   }
@@ -520,6 +522,7 @@ class TrueBlinkSession {
       await this.cdp.send('HeapProfiler.collectGarbage').catch(() => {});
       await this.cdp.send('Page.setWebLifecycleState', { state: 'frozen' }).catch(() => {});
       if (this.rendererPid > 0) {
+        try { process.kill(this.rendererPid, 'SIGUSR2'); } catch (e) {}
         try { process.kill(this.rendererPid, 'SIGSTOP'); } catch (e) {}
       }
       this.sendOps([[OP.META, { state: 'warm' }]]);
