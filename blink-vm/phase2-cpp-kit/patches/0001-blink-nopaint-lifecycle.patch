@@ -1,0 +1,23 @@
+--- a/third_party/blink/renderer/core/frame/local_frame_view.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_view.cc
+@@ -2450,6 +2450,15 @@ bool LocalFrameView::UpdateLifecyclePhasesInternal(
+   if (GetFrame().GetDocument()->IsPrintingOrPaintingPreview()) {
+     return true;
+   }
++  // [Arche 3.0 Phase 2B — Blink-NoPaint]
++  // Keep Style, LayoutNG, ResizeObserver, IntersectionObserver, and DOM 100% live,
++  // while hard-stopping lifecycle before PrePaint / PaintTree / cc::LayerTreeHost tiles!
++  if (RuntimeEnabledFeatures::ArcheBlinkNoPaintEnabled()) {
++    if (target_state > DocumentLifecycle::kLayoutClean) {
++      target_state = DocumentLifecycle::kLayoutClean;
++    }
++  }
+ 
+   // Run style and layout phases normally so getBoundingClientRect() and LayoutNG stay exact.
+@@ -2890,6 +2899,11 @@ void LocalFrameView::PaintTree(PaintBenchmarkMode benchmark_mode) {
++  // [Arche 3.0 Phase 2B — Blink-NoPaint]
++  // Zero Skia DisplayItemList recording, zero PaintArtifact, zero compositor tile memory.
++  if (RuntimeEnabledFeatures::ArcheBlinkNoPaintEnabled()) {
++    return;
++  }
+   auto& paint_controller = GetPaintController();
