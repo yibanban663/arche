@@ -1,0 +1,33 @@
+# Arche 3.0 Phase 2 — Minimal Chromium GN Build Arguments for Blink-NoPaint headless_shell
+# Target: autoninja -C out/NoPaint headless_shell
+# Required build host: Linux x86_64, >=32 vCPU, >=64 GB RAM, >=250 GB NVMe SSD
+
+is_debug = false
+is_official_build = true
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0
+
+# Headless-only & strip non-DOM subsystems (cuts binary size ~60% and base RSS ~40%)
+is_headless = true
+headless_use_embedded_resources = true
+enable_pdf = false
+enable_printing = false
+enable_basic_printing = false
+enable_extensions = false
+enable_nacl = false
+enable_webrtc = false
+enable_remoting = false
+enable_captive_portal_detection = false
+enable_vr = false
+enable_reporting = false
+use_vaapi = false
+use_v4l2_codec = false
+proprietary_codecs = false
+ffmpeg_branding = "Chromium"
+
+# Keep V8 pointer compression + snapshot enabled for minimal per-isolate heap
+v8_enable_pointer_compression = true
+v8_use_external_startup_data = true
+use_thin_lto = true
+use_lld = true
