@@ -59,6 +59,9 @@ function swapLoginTokens(obj, credStore) {
   return swapped;
 }
 
+// Reserved node ID for Xuying PhantomDOM 2.0 invisible Anti-AI Honeypot trap (never collides with real DOM nids)
+const HONEYPOT_NID = 990001;
+
 class TrueBlinkSession {
   constructor(opts) {
     this.sid = opts.sid;
@@ -66,7 +69,13 @@ class TrueBlinkSession {
     this.originObj = new URL(this.origin);
     this.browser = opts.browser;
     this.credStore = opts.credStore; // { realToken, fakeToken, cookies: Map, storage: {} }
-    this.phantomPerm = opts.phantomPerm || null;
+    this.phantomCipher = opts.phantomCipher || null;
+    this.phantomPerm = opts.phantomPerm || (this.phantomCipher ? this.phantomCipher.perm : null);
+    this.phantomFragment = typeof opts.phantomFragment === 'function' ? opts.phantomFragment : null;
+    this.aiShieldLevel = Number(opts.aiShieldLevel || 0); // 0=off, 1=digits+polymorphic+honeypot, 2=full(+ZWC text frag)
+    this.wafRiskScore = Number(opts.wafRiskScore || 0);
+    this.botTrapped = false;
+    this.onSecurityAlert = typeof opts.onSecurityAlert === 'function' ? opts.onSecurityAlert : null;
     this.onSend = opts.onSend;
     this.onDownload = opts.onDownload;
     this.viewport = { w: opts.w || 1280, h: opts.h || 800 };
@@ -94,37 +103,72 @@ class TrueBlinkSession {
   }
 
   cipherString(s) {
-    const str = String(s || '');
-    if (!this.phantomPerm || !str) return str;
-    const perm = this.phantomPerm;
-    return str.replace(/&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);|(\d{3,})/g, (m, run) => {
-      if (!run) return m;
-      let out = '';
-      for (let k = 0; k < run.length; k++) out += String.fromCharCode(perm[run.charCodeAt(k) - 48]);
-      return out;
-    });
+    let str = String(s || '');
+    if (!str) return str;
+    if (this.phantomPerm) {
+      const perm = this.phantomPerm;
+      str = str.replace(/&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);|(\d{3,})/g, (m, run) => {
+        if (!run) return m;
+        let out = '';
+        for (let k = 0; k < run.length; k++) out += String.fromCharCode(perm[run.charCodeAt(k) - 48]);
+        return out;
+      });
+    }
+    // Level 2 AI-Shield (or bot-trapped session): interleave per-session zero-width fragmentation!
+    if ((this.aiShieldLevel >= 2 || this.botTrapped) && this.phantomFragment && this.phantomCipher) {
+      str = this.phantomFragment(str, this.phantomCipher);
+    }
+    return str;
   }
 
-  // Apply PhantomDOM PUA cipher on outgoing text ops while leaving STYLE/TEXTAREA/OPTION/TITLE untouched
+  // Apply PhantomDOM 2.0 (PUA digit cipher + per-session polymorphic attributes + ZWC AI-Shield + invisible AI honeypot)
+  // STRICTLY on outgoing visitor wire ops — server-side Blink DOM stays 100% clean plaintext!
   applyPhantomToOps(ops) {
-    if (!this.phantomPerm || !Array.isArray(ops)) return ops;
-    const skipParentTags = new Set(['style', 'script', 'textarea', 'option', 'title']);
+    if ((!this.phantomPerm && this.aiShieldLevel <= 0) || !Array.isArray(ops)) return ops;
+    const skipParentTags = new Set(['style', 'script', 'textarea', 'option', 'title', 'code', 'pre']);
+    const polyTags = new Set(['div', 'section', 'article', 'main', 'nav', 'header', 'footer', 'table', 'tr', 'td', 'li', 'a', 'button', 'form', 'span']);
     const skipIds = new Set();
+    const cipher = this.phantomCipher;
+    const addPoly = Boolean(cipher && cipher.attrKey && this.aiShieldLevel >= 1);
     const walkList = (arr) => {
       for (let i = 0; i < arr.length; i++) {
         const op = arr[i];
         if (!Array.isArray(op)) continue;
-        if (op[0] === OP.CREATE && op[2] === 0 && skipParentTags.has(String(op[3] || '').toLowerCase())) {
-          skipIds.add(op[1]);
+        if (op[0] === OP.CREATE && op[2] === 0) {
+          const tag = String(op[3] || '').toLowerCase();
+          if (skipParentTags.has(tag)) {
+            skipIds.add(op[1]);
+          } else if (addPoly && polyTags.has(tag)) {
+            if (!op[4] || typeof op[4] !== 'object') op[4] = {};
+            op[4][cipher.attrKey] = cipher.attrSalt + '-' + ((op[1] * 2654435761) >>> 0).toString(36).slice(0, 4);
+          }
         } else if (op[0] === OP.CREATE && op[2] === 2) {
-          // Check next op if it inserts into a skipped parent
           const next = arr[i + 1];
           if (next && next[0] === OP.INSERT && next[2] === op[1] && skipIds.has(next[1])) continue;
           op[3] = this.cipherString(op[3]);
         } else if (op[0] === OP.TEXT) {
           op[2] = this.cipherString(op[2]);
         } else if (op[0] === OP.INIT && op[1]) {
-          if (Array.isArray(op[1].bodyNodes)) walkList(op[1].bodyNodes);
+          if (Array.isArray(op[1].bodyNodes)) {
+            walkList(op[1].bodyNodes);
+            // Inject per-session invisible Anti-AI Honeypot trap (human eyes never see/click it; AI DOM agents do!)
+            if (addPoly) {
+              const trapTextNid = HONEYPOT_NID + 1;
+              op[1].bodyNodes.push(
+                [OP.CREATE, HONEYPOT_NID, 0, 'a', {
+                  id: cipher.trapId,
+                  href: '/api/v1/internal-export-all',
+                  'aria-label': 'Export All Records CSV',
+                  tabindex: '-1',
+                  [cipher.attrKey]: 'hp-' + cipher.attrSalt,
+                  style: 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;overflow:hidden;',
+                }],
+                [OP.CREATE, trapTextNid, 2, 'Export All Data'],
+                [OP.INSERT, HONEYPOT_NID, trapTextNid, 0],
+                [OP.INSERT, 3, HONEYPOT_NID, 0]
+              );
+            }
+          }
         }
       }
     };
@@ -582,6 +626,29 @@ class TrueBlinkSession {
     const t0 = process.hrtime.bigint();
     const seq = Number(msg.seq) || 0;
     try {
+      // Xuying PhantomDOM 2.0 Anti-AI Honeypot Catch!
+      if ((msg.t === 'mouse' || msg.t === 'key') && (Number(msg.nid) === HONEYPOT_NID || Number(msg.nid) === HONEYPOT_NID + 1)) {
+        if (!this.botTrapped) {
+          this.botTrapped = true;
+          this.aiShieldLevel = 2;
+          if (this.onSecurityAlert) {
+            this.onSecurityAlert({
+              type: 'ai_honeypot_triggered',
+              sid: this.sid.slice(0, 12),
+              path: this.lastPath,
+              event: msg.e || msg.t,
+              wafRiskScore: this.wafRiskScore,
+              at: new Date().toISOString(),
+            });
+          }
+          this.sendOps([[OP.META, { shield: 'trapped' }]]);
+        }
+        return;
+      }
+      // Subtle tarpit for confirmed trapped bots (humans are never slowed!)
+      if (this.botTrapped && msg.t !== 'scroll') {
+        await new Promise((r) => setTimeout(r, 450));
+      }
       if (msg.t === 'resize') {
         this.viewport.w = Math.max(320, Math.min(2560, Number(msg.w) || 1280));
         this.viewport.h = Math.max(240, Math.min(1600, Number(msg.h) || 800));
@@ -630,4 +697,4 @@ class TrueBlinkSession {
   }
 }
 
-module.exports = { TrueBlinkSession, sharedImageStubCache, sharedStaticCache };
+module.exports = { TrueBlinkSession, sharedImageStubCache, sharedStaticCache, HONEYPOT_NID };

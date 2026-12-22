@@ -26,6 +26,7 @@
   var totalOpsBytes = 0;
   var totalBatches = 0;
   var lifeState = 'hot'; // 'hot' | 'warm' | 'hibernated'
+  var shieldState = '';
   var hasInited = false;
   var hudEl = null;
 
@@ -42,6 +43,10 @@
 
   function updateHud() {
     var h = ensureHud();
+    if (shieldState === 'trapped') {
+      h.textContent = '🛡️ 虚影 AI 蜜罐已触发 · 已切换高强度防御态';
+      return;
+    }
     if (lifeState === 'warm') {
       h.textContent = '❄️ Arche 3.0 温冻结 (0%CPU·保留草稿) · 点击3ms唤醒';
       return;
@@ -240,6 +245,7 @@
     if (code === OP.META) {
       var m = op[1] || {};
       if (m.state) { lifeState = m.state; updateHud(); }
+      if (m.shield) { shieldState = m.shield; updateHud(); }
       if (m.title) document.title = m.title;
       if (typeof m.path === 'string' && m.path[0] === '/' && m.path !== location.pathname + location.search) {
         try {
@@ -434,7 +440,16 @@
 
   function connect() {
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    var url = proto + '//' + location.host + '/split/ws?path=' + encodeURIComponent(location.pathname + location.search) + '&w=' + window.innerWidth + '&h=' + window.innerHeight;
+    var wafMeta = document.querySelector('meta[name="arche-waf"]');
+    var wafQs = '';
+    if (wafMeta) {
+      var c = String(wafMeta.getAttribute('content') || '');
+      var mr = /risk=(\d+)/.exec(c);
+      var ma = /act=([a-z0-9_-]+)/i.exec(c);
+      if (mr) wafQs += '&risk=' + encodeURIComponent(mr[1]);
+      if (ma) wafQs += '&act=' + encodeURIComponent(ma[1]);
+    }
+    var url = proto + '//' + location.host + '/split/ws?path=' + encodeURIComponent(location.pathname + location.search) + '&w=' + window.innerWidth + '&h=' + window.innerHeight + wafQs;
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     var decoder = new TextDecoder('utf-8');

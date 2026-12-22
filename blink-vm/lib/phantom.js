@@ -190,6 +190,11 @@ function createPhantomEngine(secret, opts) {
     if (rec) return rec;
     const hmac = (lbl) => crypto.createHmac('sha256', keyMat).update(sk + ':' + lbl).digest('hex');
     const family = 'XyPh_' + hmac('fam').slice(0, 8);
+    const attrKey = 'data-xy-' + hmac('attr').slice(0, 6);
+    const attrSalt = hmac('salt').slice(0, 8);
+    const trapId = 'xy-exp-' + hmac('trap').slice(0, 6);
+    const zwcPool = ['\u200B', '\u200C', '\u2060'];
+    const zwcSeed = parseInt(hmac('zwc').slice(0, 8), 16) >>> 0;
     const pool = Array.from({ length: 64 }, (_, i) => 0xE100 + i);
     const perm = [];
     for (let d = 0; d < 10; d++) {
@@ -203,10 +208,43 @@ function createPhantomEngine(secret, opts) {
     // unicode-range ensures ONLY PUA cipher codepoints use this font; all Latin/CJK keeps original site font!
     const fontCss = `@font-face{font-family:'${family}';src:url('data:font/ttf;base64,${b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}`
       + `body{font-family:'${family}',sans-serif;}`;
-    rec = { family, perm, ttfBytes: ttf.length, b64, fontCss };
+    rec = { family, perm, ttfBytes: ttf.length, b64, fontCss, attrKey, attrSalt, trapId, zwcPool, zwcSeed };
     if (cache.size >= maxCache) cache.delete(cache.keys().next().value);
     cache.set(sk, rec);
     return rec;
+  }
+
+  // PhantomDOM 2.0 AI-Shield text fragmentation:
+  // Interleaves per-session invisible zero-width chars between CJK/ASCII words so human vision is 100% unchanged
+  // while exact-string DOM scrapers, regex extractors, and AI Browser Agents fail keyword/token matching!
+  function fragmentTextForAiShield(str, cipher) {
+    const s = String(str || '');
+    if (!cipher || s.length < 4 || !/[\u4e00-\u9fffA-Za-z]/.test(s)) return s;
+    const pool = cipher.zwcPool || ['\u200B', '\u200C', '\u2060'];
+    let h = cipher.zwcSeed || 0x9e3779b9;
+    let out = '';
+    let run = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      out += ch;
+      const code = s.charCodeAt(i);
+      const isWordChar = (code >= 0x4E00 && code <= 0x9FFF) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+      if (isWordChar) {
+        run++;
+        if (run >= 2 && i + 1 < s.length) {
+          const next = s.charCodeAt(i + 1);
+          const nextIsWord = (next >= 0x4E00 && next <= 0x9FFF) || (next >= 65 && next <= 90) || (next >= 97 && next <= 122);
+          if (nextIsWord) {
+            h = ((h * 1664525 + 1013904223) >>> 0);
+            out += pool[h % pool.length];
+            run = 0;
+          }
+        }
+      } else {
+        run = 0;
+      }
+    }
+    return out;
   }
 
   // Cipher multi-digit sensitive runs (3+ consecutive digits, e.g. phones, orders, IDs, amounts, dates)
@@ -265,7 +303,7 @@ function createPhantomEngine(secret, opts) {
     return Object.assign({}, page, { html: encHtml, css: encCss, _phantom: cipher.family });
   }
 
-  return { getSessionCipher, applyToPage, encodeTextNodes, stats: () => ({ cachedSessions: cache.size }) };
+  return { getSessionCipher, applyToPage, encodeTextNodes, fragmentTextForAiShield, stats: () => ({ cachedSessions: cache.size }) };
 }
 
 module.exports = { createPhantomEngine, buildDigitCipherTtf };

@@ -23,6 +23,10 @@ const ORIGIN_URL = new URL(ORIGIN);
 const PORT = Number(process.env.SPLIT_PORT || 18210);
 const BIND = process.env.SPLIT_BIND || '0.0.0.0';
 const PHANTOM_ON = process.env.SPLIT_PHANTOM_DOM !== '0';
+const PHANTOM_AI_SHIELD = process.env.SPLIT_PHANTOM_AI_SHIELD !== '0';
+const WAF_RISK_SHIELD_THRESHOLD = Number(process.env.SPLIT_WAF_RISK_THRESHOLD || 50);
+const WAF_ALERT_WEBHOOK = String(process.env.SPLIT_WAF_ALERT_WEBHOOK || '');
+const STATIC_SNAPSHOT_TTL_MS = Number(process.env.SPLIT_STATIC_TTL_MS || 60000);
 const PHANTOM_SECRET = process.env.SPLIT_SECRET || crypto.randomBytes(24).toString('hex');
 const WARM_FREEZE_MS = Number(process.env.SPLIT_WARM_FREEZE_MS || 45000);
 const COLD_HIBERNATE_MS = Number(process.env.SPLIT_COLD_HIBERNATE_MS || 300000);
@@ -43,7 +47,103 @@ const sessionBySid = new Map();
 const activeSessions = new Set();
 const pendingDownloads = new Map();
 const assetCache = new Map();
-const serverStats = { jsBlocked: 0, assetsServed: 0, totalConnections: 0, uploadsTotal: 0, pressureMode: false };
+const staticSnapshotCache = new Map(); // path -> { html, at, title }
+const securityAlerts = []; // ring buffer (last 200 WAF/Xuying alerts)
+const serverStats = {
+  jsBlocked: 0, assetsServed: 0, totalConnections: 0, uploadsTotal: 0, pressureMode: false,
+  aiTrapsTriggered: 0, staticSnapshotsServed: 0, shieldEscalations: 0,
+};
+
+function recordSecurityAlert(alert) {
+  const entry = Object.assign({ at: new Date().toISOString() }, alert);
+  securityAlerts.push(entry);
+  if (securityAlerts.length > 200) securityAlerts.shift();
+  if (entry.type === 'ai_honeypot_triggered') serverStats.aiTrapsTriggered++;
+  if (WAF_ALERT_WEBHOOK) {
+    try {
+      const wu = new URL(WAF_ALERT_WEBHOOK);
+      const body = Buffer.from(JSON.stringify(entry), 'utf8');
+      const mod = wu.protocol === 'https:' ? https : http;
+      const r = mod.request({ hostname: wu.hostname, port: wu.port || (wu.protocol === 'https:' ? 443 : 80), method: 'POST', path: wu.pathname + wu.search, headers: { 'content-type': 'application/json', 'content-length': body.length } });
+      r.on('error', () => {});
+      r.end(body);
+    } catch (e) {}
+  }
+}
+
+// L0 Zero-WS / Zero-Renderer Static Clean Snapshot Generator (for WAF-routed low-risk public pages!)
+async function buildStaticCleanSnapshot(targetPath, sid) {
+  const cleanPath = (typeof targetPath === 'string' && targetPath.startsWith('/') && !targetPath.startsWith('//')) ? targetPath : '/';
+  const cached = staticSnapshotCache.get(cleanPath);
+  let baseHtml = '';
+  if (cached && (Date.now() - cached.at) < STATIC_SNAPSHOT_TTL_MS) {
+    baseHtml = cached.html;
+  } else {
+    const slot = pickBrowserSlot();
+    if (!slot) throw new Error('no browser pool ready');
+    const ctx = await slot.browser.createBrowserContext();
+    try {
+      const page = await ctx.newPage();
+      await page.setViewport({ width: 1280, height: 800 });
+      await page.setRequestInterception(true);
+      page.on('request', (rq) => {
+        const rt = rq.resourceType();
+        if (rt === 'image' || rt === 'font' || rt === 'media') return rq.abort().catch(() => {});
+        rq.continue().catch(() => {});
+      });
+      await page.goto(ORIGIN + cleanPath, { waitUntil: 'domcontentloaded', timeout: 20000 });
+      await new Promise((r) => setTimeout(r, 450));
+      baseHtml = await page.evaluate((originStr) => {
+        const o = new URL(originStr);
+        const toB64 = (s) => { try { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } };
+        const rwUrl = (raw) => {
+          const p = String(raw || '').trim();
+          if (!p || p.startsWith('/m/') || p.startsWith('/x/') || /^(?:data:|blob:|#|mailto:|tel:)/i.test(p)) return p;
+          try {
+            const u = new URL(p, location.href);
+            if (u.origin === o.origin) return '/m' + u.pathname + u.search;
+            if (u.protocol === 'http:' || u.protocol === 'https:') return '/x/' + toB64(u.href);
+          } catch (e) {}
+          return p;
+        };
+        document.querySelectorAll('script,noscript,iframe,frame,object,embed,link[rel="modulepreload"],link[rel="manifest"]').forEach((el) => el.remove());
+        document.querySelectorAll('*').forEach((el) => {
+          for (const a of Array.from(el.attributes)) {
+            const k = a.name.toLowerCase();
+            if (k.startsWith('on') || ((k === 'href' || k === 'src' || k === 'action') && /^\s*(?:javascript|vbscript):/i.test(a.value))) {
+              el.removeAttribute(a.name);
+              continue;
+            }
+            if (k === 'src' || k === 'poster') el.setAttribute(a.name, rwUrl(a.value));
+            else if (k === 'srcset') el.setAttribute(a.name, a.value.split(',').map((pt) => { const t = pt.trim(); const sp = t.search(/\s/); return sp < 0 ? rwUrl(t) : rwUrl(t.slice(0, sp)) + t.slice(sp); }).join(', '));
+            else if (k === 'href' && el.tagName === 'LINK') el.setAttribute(a.name, rwUrl(a.value));
+            else if (k === 'href' && el.tagName === 'A') {
+              try {
+                const au = new URL(a.value, location.href);
+                if (au.origin === o.origin) el.setAttribute('href', au.pathname + au.search + au.hash);
+              } catch (e) {}
+            }
+          }
+        });
+        return '<!doctype html>' + document.documentElement.outerHTML;
+      }, ORIGIN);
+      if (staticSnapshotCache.size >= 100) staticSnapshotCache.delete(staticSnapshotCache.keys().next().value);
+      staticSnapshotCache.set(cleanPath, { html: baseHtml, at: Date.now() });
+    } finally {
+      await ctx.close().catch(() => {});
+    }
+  }
+  // Apply per-session PhantomDOM PUA digit encryption onto the cached clean static HTML (0 Blink cost!)
+  let outHtml = baseHtml;
+  if (PHANTOM_ON && sid) {
+    const c = phantomEngine.getSessionCipher(sid);
+    const phTag = `<style data-xuying-l0="1">@font-face{font-family:'${c.family}';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}body{font-family:'${c.family}',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}</style>`;
+    outHtml = phantomEngine.encodeTextNodes(outHtml, c.perm);
+    outHtml = outHtml.includes('</head>') ? outHtml.replace('</head>', phTag + '</head>') : (phTag + outHtml);
+  }
+  serverStats.staticSnapshotsServed++;
+  return Buffer.from(outHtml, 'utf8');
+}
 
 const pool = []; // Array<{ idx, browser, active }>
 
@@ -171,17 +271,23 @@ const SHELL_CSP = [
   "base-uri 'self'",
 ].join('; ');
 
-function buildShellHtml(sid) {
+function buildShellHtml(sid, wafRiskScore, wafAction) {
   let phStyle = '';
+  let phMeta = '';
   if (PHANTOM_ON && sid) {
     const c = phantomEngine.getSessionCipher(sid);
-    phStyle = `<style data-split-shell="1">@font-face{font-family:'XyPh';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}body{font-family:'XyPh',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}</style>`;
+    // Register BOTH per-session polymorphic family AND fallback alias 'XyPh' so rewritten external CSS inherits seamlessly
+    phStyle = `<style data-split-shell="1">@font-face{font-family:'${c.family}';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}@font-face{font-family:'XyPh';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}body{font-family:'${c.family}','XyPh',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}</style>`;
+  }
+  if (wafRiskScore > 0 || wafAction) {
+    phMeta = `<meta name="arche-waf" content="risk=${Number(wafRiskScore) || 0};act=${String(wafAction || '').replace(/[^a-z0-9_-]/gi, '')}" data-split-shell="1">`;
   }
   return Buffer.from(
     '<!doctype html><html lang="zh-CN"><head>'
     + '<meta charset="utf-8" data-split-shell="1">'
     + '<meta name="viewport" content="width=device-width,initial-scale=1" data-split-shell="1">'
     + '<title data-split-shell="1">Arche 3.0 True-Blink Split-VM</title>'
+    + phMeta
     + phStyle
     + '<script src="/split-client.js" defer data-split-shell="1"></script>'
     + '</head><body></body></html>',
@@ -393,6 +499,12 @@ function getStats() {
     avgServerUs: totalEvents ? Math.round(totalUs / totalEvents) : 0,
     totalEvents,
     phantom: PHANTOM_ON,
+    phantomAiShield: PHANTOM_AI_SHIELD,
+    wafRiskShieldThreshold: WAF_RISK_SHIELD_THRESHOLD,
+    aiTrapsTriggered: serverStats.aiTrapsTriggered,
+    shieldEscalations: serverStats.shieldEscalations,
+    staticSnapshotsServed: serverStats.staticSnapshotsServed,
+    staticSnapshotsCached: staticSnapshotCache.size,
   };
 }
 
@@ -412,6 +524,43 @@ const server = http.createServer((req, res) => {
   if (p === '/split/stats') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify(getStats(), null, 2));
+  }
+  if (p === '/split/alerts') {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(JSON.stringify({ total: securityAlerts.length, aiTrapsTriggered: serverStats.aiTrapsTriggered, jsBlocked: serverStats.jsBlocked, alerts: securityAlerts.slice(-50) }, null, 2));
+  }
+  if (p === '/split/policy') {
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end(JSON.stringify({
+      engine: 'arche-3.0-true-blink + xuying-phantomdom-2.0',
+      phantomDom: PHANTOM_ON,
+      aiShield: PHANTOM_AI_SHIELD,
+      wafRiskShieldThreshold: WAF_RISK_SHIELD_THRESHOLD,
+      staticSnapshotTtlMs: STATIC_SNAPSHOT_TTL_MS,
+      tiers: {
+        L0_static: 'X-Waf-Action: static (0 WS, 0 Renderer, clean static HTML + PhantomDOM PUA)',
+        L1_rbi: 'Default (OS-isolated True-Blink + PhantomDOM PUA + polymorphic attrs + AI honeypot)',
+        L2_shield: `X-Waf-Risk-Score >= ${WAF_RISK_SHIELD_THRESHOLD} or X-Waf-Action: shield (Full AI-Shield: PUA + ZWC text fragmentation + honeypot tarpit)`,
+      },
+    }, null, 2));
+  }
+  if (p === '/split/static') {
+    let sid = parseSid(req.headers.cookie) || crypto.randomBytes(16).toString('hex');
+    const targetP = u.searchParams.get('path') || '/';
+    buildStaticCleanSnapshot(targetP, sid).then((htmlBuf) => {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-security-policy': SHELL_CSP,
+        'x-content-type-options': 'nosniff',
+        'x-arche-tier': 'L0-static-clean',
+      });
+      res.end(htmlBuf);
+    }).catch((err) => {
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end('static snapshot error: ' + (err && err.message || err));
+    });
+    return;
   }
   if (p === '/metrics') {
     const st = getStats();
@@ -492,19 +641,42 @@ const server = http.createServer((req, res) => {
   }
 
   let sid = parseSid(req.headers.cookie);
+  const wafAction = String(req.headers['x-waf-action'] || '').trim().toLowerCase();
+  const wafRiskScore = Number(req.headers['x-waf-risk-score'] || 0) || 0;
+  if (wafAction === 'block') {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    return res.end('Blocked by Xuying WAF + Arche 3.0');
+  }
+  if (wafAction === 'static') {
+    const l0Sid = sid || crypto.randomBytes(16).toString('hex');
+    buildStaticCleanSnapshot(p + u.search, l0Sid).then((htmlBuf) => {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-security-policy': SHELL_CSP,
+        'x-content-type-options': 'nosniff',
+        'x-arche-tier': 'L0-static-clean',
+      });
+      res.end(htmlBuf);
+    }).catch(() => {
+      res.writeHead(502); res.end('static snapshot failed');
+    });
+    return;
+  }
   const hdrs = {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'content-security-policy': SHELL_CSP,
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'SAMEORIGIN',
+    'x-arche-tier': (wafAction === 'shield' || wafRiskScore >= WAF_RISK_SHIELD_THRESHOLD) ? 'L2-xuying-shield' : 'L1-true-blink',
   };
   if (!sid) {
     sid = crypto.randomBytes(16).toString('hex');
     hdrs['set-cookie'] = `split_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200`;
   }
   res.writeHead(200, hdrs);
-  res.end(buildShellHtml(sid));
+  res.end(buildShellHtml(sid, wafRiskScore, wafAction));
 });
 
 const wss = new WebSocketServer({
@@ -537,13 +709,29 @@ server.on('upgrade', (req, socket, head) => {
     const h = Number(u.searchParams.get('h')) || 800;
     const phCipher = PHANTOM_ON ? phantomEngine.getSessionCipher(sid) : null;
     const acceptLanguage = String(req.headers['accept-language'] || 'zh-CN,zh;q=0.9,en;q=0.8');
+    const wsRisk = Number(req.headers['x-waf-risk-score'] || u.searchParams.get('risk') || 0) || 0;
+    const wsAct = String(req.headers['x-waf-action'] || u.searchParams.get('act') || '').trim().toLowerCase();
+    let aiShieldLevel = 0;
+    if (PHANTOM_ON) {
+      if (wsAct === 'shield' || wsRisk >= WAF_RISK_SHIELD_THRESHOLD) {
+        aiShieldLevel = 2;
+        serverStats.shieldEscalations++;
+      } else if (PHANTOM_AI_SHIELD) {
+        aiShieldLevel = 1;
+      }
+    }
 
     const sess = new TrueBlinkSession({
       sid,
       origin: ORIGIN,
       browser: slot.browser,
       credStore,
+      phantomCipher: phCipher,
       phantomPerm: phCipher ? phCipher.perm : null,
+      phantomFragment: phantomEngine.fragmentTextForAiShield,
+      aiShieldLevel,
+      wafRiskScore: wsRisk,
+      onSecurityAlert: recordSecurityAlert,
       w, h,
       acceptLanguage,
       useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
