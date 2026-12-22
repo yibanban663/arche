@@ -235,50 +235,78 @@ function buildBlinkBridgeScript(opts) {
       var href = String(el.getAttribute('href') || '').toLowerCase();
       if (rel.indexOf('modulepreload') >= 0 || /\\.m?js(\\?|#|$)/i.test(href)) return true;
       if (rel === 'preload' && String(el.getAttribute('as') || '').toLowerCase() === 'script') return true;
+      if (rel === 'manifest') return true;
     }
     return false;
   }
 
-  function isForbiddenAttr(name, val) {
+  function isForbiddenAttr(name, val, el) {
     var k = String(name || '').toLowerCase();
     if (k.indexOf('on') === 0) return true;
     if ((k === 'href' || k === 'src' || k === 'action' || k === 'formaction') && /^\\s*(?:javascript|vbscript):/i.test(String(val || ''))) return true;
+    var tag = el && el.tagName ? String(el.tagName).toUpperCase() : '';
+    if ((tag === 'IFRAME' || tag === 'FRAME' || tag === 'OBJECT' || tag === 'EMBED') && (k === 'src' || k === 'srcdoc' || k === 'data')) return true;
+    if ((tag === 'A' || tag === 'AREA' || tag === 'FORM') && k === 'target') return true;
     return false;
   }
 
   function toB64Url(str) {
     try { return btoa(unescape(encodeURIComponent(str))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; }
   }
+  function rewriteSingleAssetUrl(rawUrl) {
+    var p = String(rawUrl || '').trim();
+    if (!p || p.indexOf('/m/') === 0 || p.indexOf('/x/') === 0 || /^(?:data:|blob:|#|about:|mailto:|tel:)/i.test(p)) return p;
+    try {
+      var u = new URL(p, location.href || ORIGIN);
+      var o = new URL(ORIGIN);
+      if (u.origin === o.origin) return '/m' + u.pathname + u.search;
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        var enc = toB64Url(u.href);
+        if (enc) return '/x/' + enc;
+      }
+    } catch (e) {}
+    return p;
+  }
+  function rewriteSrcset(val) {
+    return String(val || '').split(',').map(function (part) {
+      var trimmed = part.trim();
+      if (!trimmed) return part;
+      var sp = trimmed.search(/\\s/);
+      if (sp < 0) return rewriteSingleAssetUrl(trimmed);
+      return rewriteSingleAssetUrl(trimmed.slice(0, sp)) + trimmed.slice(sp);
+    }).join(', ');
+  }
   function rewriteUrl(attrName, rawVal, el) {
     var k = String(attrName || '').toLowerCase();
     var v = String(rawVal || '');
     if (!v) return v;
     if (k === 'style' && v.indexOf('url(') >= 0) {
-      return v.replace(/url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi, function (m, q, p) {
-        if (p.indexOf('/m/') === 0 || p.indexOf('/x/') === 0 || p.indexOf('data:') === 0) return m;
-        if (p[0] === '/' && p[1] !== '/') return 'url(' + q + '/m' + p + q + ')';
-        if (/^https?:\\/\\//i.test(p)) return 'url(' + q + '/x/' + toB64Url(p) + q + ')';
-        return m;
-      });
+      return rewriteCssUrls(v);
+    }
+    if (k === 'srcset') {
+      return rewriteSrcset(v);
     }
     if (k === 'src' || k === 'href' || k === 'poster') {
       if (/^(?:data:|blob:|#|mailto:|tel:)/i.test(v)) return v;
+      var tag = el && el.tagName ? String(el.tagName).toUpperCase() : '';
       if (k === 'href') {
-        var tag = el && el.tagName ? String(el.tagName).toUpperCase() : '';
         var rel = el && el.getAttribute ? String(el.getAttribute('rel') || '').toLowerCase() : '';
         var isLinkAsset = tag === 'LINK' && (rel.indexOf('stylesheet') >= 0 || rel.indexOf('icon') >= 0 || rel === 'preload');
-        var hasAssetExt = /\\.(?:css|svg|png|jpg|jpeg|webp|gif|ico|avif|woff2?|ttf|otf)(\\?|#|$)/i.test(v);
-        if (!isLinkAsset && !hasAssetExt) return v;
-      }
-      try {
-        var u = new URL(v, ORIGIN);
-        var o = new URL(ORIGIN);
-        if (u.origin === o.origin) return '/m' + u.pathname + u.search;
-        if (u.protocol === 'http:' || u.protocol === 'https:') {
-          var enc = toB64Url(u.href);
-          if (enc) return '/x/' + enc;
+        var hasAssetExt = /\\.(?:css|svg|png|jpg|jpeg|jfif|webp|gif|ico|cur|avif|bmp|woff2?|ttf|otf|eot)(\\?|#|$)/i.test(v);
+        if (!isLinkAsset && !hasAssetExt) {
+          // For navigational links (<a>/<area>), normalize same-origin absolute URLs to relative paths
+          // so visitor browser never escapes the RBI shell directly to origin!
+          if (tag === 'A' || tag === 'AREA') {
+            try {
+              var au = new URL(v, location.href || ORIGIN);
+              var ao = new URL(ORIGIN);
+              if (au.origin === ao.origin) return au.pathname + au.search + au.hash;
+            } catch (e) {}
+          }
+          return v;
         }
-      } catch (e) {}
+      }
+      return rewriteSingleAssetUrl(v);
     }
     return v;
   }
@@ -288,7 +316,7 @@ function buildBlinkBridgeScript(opts) {
     if (!el || !el.attributes) return out;
     for (var i = 0; i < el.attributes.length; i++) {
       var a = el.attributes[i];
-      if (!a || isForbiddenAttr(a.name, a.value)) continue;
+      if (!a || isForbiddenAttr(a.name, a.value, el)) continue;
       out[a.name] = rewriteUrl(a.name, a.value, el);
     }
     return out;
@@ -311,15 +339,37 @@ function buildBlinkBridgeScript(opts) {
 
   function rewriteCssUrls(cssText) {
     var s = String(cssText || '');
-    if (s.indexOf('url(') < 0) return s;
-    return s.replace(/url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi, function (m, q, p) {
-      if (p.indexOf('/m/') === 0 || p.indexOf('/x/') === 0 || p.indexOf('data:') === 0 || p.indexOf('#') === 0) return m;
-      if (p[0] === '/' && p[1] !== '/') return 'url(' + q + '/m' + p + q + ')';
-      if (/^https?:\\/\\//i.test(p)) return 'url(' + q + '/x/' + toB64Url(p) + q + ')';
-      if (p.indexOf('//') === 0) return 'url(' + q + '/x/' + toB64Url('https:' + p) + q + ')';
-      return m;
+    if (s.indexOf('url(') < 0 && s.indexOf('@import') < 0) return s;
+    s = s.replace(/url\\(\\s*(['"]?)([^)'"]+)\\1\\s*\\)/gi, function (m, q, p) {
+      var trimmed = String(p || '').trim();
+      if (!trimmed || trimmed.indexOf('/m/') === 0 || trimmed.indexOf('/x/') === 0 || trimmed.indexOf('data:') === 0 || trimmed.indexOf('#') === 0) return m;
+      return 'url(' + q + rewriteSingleAssetUrl(trimmed) + q + ')';
     });
+    s = s.replace(/@import\\s+(['"])([^'"]+)\\1/gi, function (m, q, p) {
+      var trimmed = String(p || '').trim();
+      if (!trimmed || trimmed.indexOf('/m/') === 0 || trimmed.indexOf('/x/') === 0) return m;
+      return '@import ' + q + rewriteSingleAssetUrl(trimmed) + q;
+    });
+    return s;
   }
+
+  // Keep same-origin window.open() inside the current RBI tab instead of spawning untracked popups
+  try {
+    var origOpen = window.open;
+    window.open = function (url) {
+      if (url && typeof url === 'string') {
+        try {
+          var u = new URL(url, location.href || ORIGIN);
+          var o = new URL(ORIGIN);
+          if (u.origin === o.origin) {
+            location.assign(u.href);
+            return window;
+          }
+        } catch (e) {}
+      }
+      return null;
+    };
+  } catch (e) {}
 
   // 5. CSS-in-JS dynamic stylesheet hook (Ant Design v5/v6, MUI, Emotion, Styled-Components!)
   var dynamicStyleRules = new WeakMap(); // styleEl -> Array<cssText>
@@ -545,7 +595,7 @@ function buildBlinkBridgeScript(opts) {
         if (r.type === 'attributes') {
           var name = r.attributeName;
           var val = r.target.getAttribute(name);
-          if (isForbiddenAttr(name, val)) continue;
+          if (isForbiddenAttr(name, val, r.target)) continue;
           queueOp([OP.ATTR, targetNid, name, val === null ? null : rewriteUrl(name, val, r.target)]);
         } else if (r.type === 'characterData') {
           var cpTag = r.target.parentNode && r.target.parentNode.tagName ? String(r.target.parentNode.tagName).toUpperCase() : '';
@@ -724,7 +774,53 @@ function buildBlinkBridgeScript(opts) {
         el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, init)));
         el.dispatchEvent(new MouseEvent('mouseup', init));
       } else if (e === 'click') {
-        el.dispatchEvent(new MouseEvent('click', init));
+        var clickEv = new MouseEvent('click', init);
+        var notCancelled = el.dispatchEvent(clickEv);
+        if (notCancelled && el && el.nodeType === 1) {
+          try {
+            // 1. <label> activation -> focus associated text/select control (checkbox/radio synced cleanly via client change->check)
+            var lbl = el.closest ? el.closest('label') : null;
+            var directCtrl = el.closest ? el.closest('a,button,input,select,textarea,summary') : null;
+            if (lbl && (!directCtrl || !lbl.contains(directCtrl)) && lbl.control && !lbl.control.disabled) {
+              var lc = lbl.control;
+              if (lc.tagName !== 'INPUT' || (lc.type !== 'checkbox' && lc.type !== 'radio')) {
+                if (typeof lc.focus === 'function') lc.focus({ preventScroll: true });
+              }
+            }
+            // 2. Native <button type="submit"> / <input type="submit">
+            // (Note: Blink's HTMLSummaryElement::DefaultEventHandler already handles synthetic click on <summary>!)
+            var subBtn = el.closest ? el.closest('button, input[type="submit"], input[type="image"]') : null;
+            if (subBtn && subBtn.form && !subBtn.disabled) {
+              var btype = String(subBtn.getAttribute('type') || (subBtn.tagName === 'BUTTON' ? 'submit' : '')).toLowerCase();
+              if (btype === 'submit' || btype === 'image') {
+                if (typeof subBtn.form.requestSubmit === 'function') subBtn.form.requestSubmit(subBtn);
+                else subBtn.form.submit();
+              }
+            }
+            // 5. Native <a href> / <area href> MPA navigation (real Blink document load!)
+            var anchor = el.closest ? el.closest('a[href], area[href]') : null;
+            if (anchor) {
+              var rawHref = String(anchor.getAttribute('href') || '').trim();
+              if (rawHref && !/^javascript:/i.test(rawHref) && !/^mailto:|^tel:/i.test(rawHref)) {
+                if (anchor.hasAttribute('download') || rawHref.indexOf('blob:') === 0 || rawHref.indexOf('data:') === 0) {
+                  anchor.click();
+                } else {
+                  var targetUrl = new URL(rawHref, location.href || ORIGIN);
+                  var originUrl = new URL(ORIGIN);
+                  if (targetUrl.origin === originUrl.origin) {
+                    if (targetUrl.pathname === location.pathname && targetUrl.search === location.search && targetUrl.hash) {
+                      location.hash = targetUrl.hash;
+                      var hashEl = document.getElementById(targetUrl.hash.slice(1));
+                      if (hashEl && hashEl.scrollIntoView) hashEl.scrollIntoView();
+                    } else {
+                      location.assign(targetUrl.href);
+                    }
+                  }
+                }
+              }
+            }
+          } catch (actErr) {}
+        }
       } else if (e === 'dblclick') {
         el.dispatchEvent(new MouseEvent('dblclick', init));
       } else if (e === 'mouseover') {

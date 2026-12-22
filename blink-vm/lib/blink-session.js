@@ -82,6 +82,9 @@ class TrueBlinkSession {
     this.state = 'booting'; // 'booting' | 'hot' | 'warm' | 'cold'
     this.lastPath = '/login';
     this.lastActivityAt = Date.now();
+    this._initialStarted = false;
+    this._navGen = 0;
+    this._hadFullDocNav = false;
     this._lastDlSig = '';
     this._lastDlAt = 0;
     this._tempFiles = [];
@@ -372,22 +375,25 @@ class TrueBlinkSession {
     this.cdp.on('Fetch.requestPaused', async (ev) => {
       if (this.closed) return;
       const { requestId, request, resourceType } = ev;
+      const cdp = this.cdp;
+      if (!cdp) return;
       try {
         // Native WebSocket upgrade pass-through (never pass forbidden Upgrade/Sec-WebSocket-* in Fetch.continueRequest!)
         const upgHdr = request.headers && (request.headers.Upgrade || request.headers.upgrade || '');
         if (resourceType === 'WebSocket' || /websocket/i.test(String(upgHdr))) {
-          await this.cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+          await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
           return;
         }
         // Block fonts & media in server Blink (visitor Chrome loads real fonts natively via /m/!)
         if (resourceType === 'Font' || resourceType === 'Media') {
-          await this.cdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {});
+          await cdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {});
           return;
         }
         // Header-Only Image Stub: real naturalWidth/Height + img.onload with 0 bitmap decoding!
         if (resourceType === 'Image') {
           const stub = await this.fetchImageStub(request.url);
-          await this.cdp.send('Fetch.fulfillRequest', {
+          if (this.closed || this.cdp !== cdp) return;
+          await cdp.send('Fetch.fulfillRequest', {
             requestId,
             responseCode: 200,
             responseHeaders: [
@@ -403,21 +409,39 @@ class TrueBlinkSession {
         for (const [hk, hv] of Object.entries(request.headers || {})) hdrs[hk.toLowerCase()] = String(hv);
         const bodyBuf = request.postData ? Buffer.from(request.postData, 'utf8') : null;
         const up = await this.upstreamFetch(request.url, String(request.method || 'GET').toUpperCase(), hdrs, bodyBuf);
+        if (this.closed || this.cdp !== cdp) return;
         const respHeaders = [];
         for (const [hk, hv] of Object.entries(up.headers || {})) {
           if (hv !== undefined && hv !== null) {
             respHeaders.push({ name: hk, value: Array.isArray(hv) ? hv.join(', ') : String(hv) });
           }
         }
-        await this.cdp.send('Fetch.fulfillRequest', {
+        await cdp.send('Fetch.fulfillRequest', {
           requestId,
           responseCode: up.status || 200,
           responseHeaders: respHeaders,
           body: up.body.toString('base64'),
         }).catch(() => {});
       } catch (e) {
-        await this.cdp.send('Fetch.failRequest', { requestId, errorReason: 'Failed' }).catch(() => {});
+        if (!this.closed && this.cdp === cdp) {
+          await cdp.send('Fetch.failRequest', { requestId, errorReason: 'Failed' }).catch(() => {});
+        }
       }
+    });
+
+    // Re-snapshot automatically after any subsequent MPA full-document navigation (<a href>, form submit, window.open)!
+    this._initialStarted = false;
+    this.page.on('domcontentloaded', () => {
+      if (this.closed || !this._initialStarted || this.state !== 'hot') return;
+      this._hadFullDocNav = true;
+      const gen = ++this._navGen;
+      const pageRef = this.page;
+      setTimeout(() => {
+        if (this.closed || this.state !== 'hot' || this.page !== pageRef || this._navGen !== gen) return;
+        pageRef.evaluate(() => {
+          if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
+        }).catch(() => {});
+      }, 350);
     });
 
     // 5. Navigate real Blink to origin & wait for initial mount
@@ -427,6 +451,7 @@ class TrueBlinkSession {
     if (this.closed) return;
 
     // Emit initial DOM + ShadowDOM + CSS-in-JS snapshot & start live MutationObserver
+    this._initialStarted = true;
     await this.page.evaluate(() => {
       if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
     });
@@ -576,7 +601,14 @@ class TrueBlinkSession {
       } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key') {
         await this.page.evaluate((m) => { if (window.__archeDispatch) window.__archeDispatch(m); }, msg);
       } else if (msg.t === 'nav') {
-        await this.page.evaluate((p) => { if (window.__archeNav) window.__archeNav(p); }, String(msg.path || '/'));
+        const targetPath = String(msg.path || '/');
+        if (targetPath.startsWith('/') && !targetPath.startsWith('//')) {
+          if (this._hadFullDocNav) {
+            await this.page.goto(this.origin + targetPath, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+          } else {
+            await this.page.evaluate((p) => { if (window.__archeNav) window.__archeNav(p); }, targetPath);
+          }
+        }
       }
     } catch (e) {
     } finally {

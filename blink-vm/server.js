@@ -189,10 +189,33 @@ function buildShellHtml(sid) {
   );
 }
 
-const FORBIDDEN_ASSET_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.map', '.html', '.htm', '.xhtml', '.php', '.jsp', '.asp', '.aspx', '.json']);
+const FORBIDDEN_ASSET_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.map', '.html', '.htm', '.xhtml', '.shtml', '.php', '.jsp', '.asp', '.aspx', '.json', '.xml']);
+const DOCUMENT_PAGE_EXT = new Set(['.html', '.htm', '.shtml', '.xhtml', '.php', '.jsp', '.asp', '.aspx', '.do', '.action', '.cfm', '.cgi']);
 const SAFE_ASSET_MIME_RE = /^(?:text\/css|image\/|font\/|application\/(?:font-|x-font-|vnd\.ms-fontobject)|audio\/|video\/)/i;
 
-function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3) {
+// Magic-byte verification when legacy/gov servers return image/font/CSS with application/octet-stream or text/plain
+function sniffSafeAssetMime(buf, ext) {
+  if (!buf || !buf.length) return '';
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 && buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+  if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && (buf[2] === 0x01 || buf[2] === 0x02) && buf[3] === 0x00) return 'image/x-icon';
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4D) return 'image/bmp';
+  if (buf.length >= 4 && buf.toString('ascii', 0, 4) === 'wOF2') return 'font/woff2';
+  if (buf.length >= 4 && buf.toString('ascii', 0, 4) === 'wOFF') return 'font/woff';
+  if (buf.length >= 4 && ((buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) || buf.toString('ascii', 0, 4) === 'OTTO')) return 'font/ttf';
+  const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart();
+  if ((head.startsWith('<svg') || (head.startsWith('<?xml') && /<svg[\s>]/i.test(head))) && !/<script\b/i.test(buf.toString('utf8'))) {
+    return 'image/svg+xml';
+  }
+  if (ext === '.css' && !/^\s*(?:<!doctype|<html|<script|function\b|var\b|const\b|let\b|\{[\s\r\n]*")/i.test(head)) {
+    return 'text/css; charset=utf-8';
+  }
+  return '';
+}
+
+function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, isFavicon = false) {
   let targetUrl;
   try { targetUrl = isExternal ? new URL(targetUrlStr) : new URL(targetUrlStr, ORIGIN); } catch (e) { res.writeHead(400); return res.end('bad asset url'); }
   if (isExternal && /^(?:127\.|169\.254\.|0\.0\.0\.0|localhost|\[::1\])/i.test(targetUrl.hostname)) {
@@ -243,32 +266,72 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3) {
       upRes.resume();
       const nextUrl = new URL(upRes.headers.location, targetUrl.href);
       const nextIsExt = nextUrl.origin !== ORIGIN_URL.origin;
-      return proxySafeAsset(req, res, nextIsExt ? nextUrl.href : (nextUrl.pathname + nextUrl.search), nextIsExt, redirectsLeft - 1);
+      return proxySafeAsset(req, res, nextIsExt ? nextUrl.href : (nextUrl.pathname + nextUrl.search), nextIsExt, redirectsLeft - 1, isFavicon);
     }
-    const ct = String(upRes.headers['content-type'] || 'application/octet-stream');
-    const mime = ct.split(';')[0].trim().toLowerCase();
-    if (/javascript|ecmascript|html|json/i.test(mime) || !SAFE_ASSET_MIME_RE.test(mime)) {
+    const status = upRes.statusCode || 200;
+    if (status >= 400) {
+      upRes.resume();
+      if (isFavicon) {
+        res.writeHead(204, { 'cache-control': 'public, max-age=3600' });
+        return res.end();
+      }
+      // Pass through real upstream 404/5xx instead of turning missing assets into false 403s
+      res.writeHead(status === 403 ? 404 : status, { 'content-type': 'text/plain' });
+      return res.end('Upstream asset unavailable: ' + status);
+    }
+    const rawCt = String(upRes.headers['content-type'] || 'application/octet-stream');
+    const rawMime = rawCt.split(';')[0].trim().toLowerCase();
+    const isHardBlockedMime = /javascript|ecmascript|html|json/i.test(rawMime);
+    const isDirectlySafeMime = !isHardBlockedMime && SAFE_ASSET_MIME_RE.test(rawMime);
+    const canSniff = !isHardBlockedMime && !isDirectlySafeMime && (/^(?:application\/octet-stream|binary\/octet-stream|text\/plain|application\/xml|text\/xml|)$/.test(rawMime));
+    if (!isDirectlySafeMime && !canSniff) {
       serverStats.jsBlocked++;
       upRes.resume();
+      if (isFavicon) {
+        res.writeHead(204, { 'cache-control': 'public, max-age=3600' });
+        return res.end();
+      }
       res.writeHead(403, { 'content-type': 'text/plain' });
-      return res.end('Blocked non-asset MIME: ' + mime);
+      return res.end('Blocked non-asset MIME: ' + rawMime);
     }
     const chunks = [];
     upRes.on('data', (c) => chunks.push(c));
     upRes.on('end', () => {
-      serverStats.assetsServed++;
       let out = Buffer.concat(chunks);
-      const status = upRes.statusCode || 200;
+      let ct = rawCt;
+      let mime = rawMime;
+      if (!isDirectlySafeMime) {
+        const sniffed = sniffSafeAssetMime(out, ext);
+        if (!sniffed) {
+          serverStats.jsBlocked++;
+          if (isFavicon) {
+            res.writeHead(204, { 'cache-control': 'public, max-age=3600' });
+            return res.end();
+          }
+          res.writeHead(403, { 'content-type': 'text/plain' });
+          return res.end('Blocked non-asset payload: ' + rawMime);
+        }
+        ct = sniffed;
+        mime = sniffed.split(';')[0].trim().toLowerCase();
+      }
+      serverStats.assetsServed++;
       const isCss = mime === 'text/css' || ext === '.css';
       if (isCss && status === 200) {
         let css = out.toString('utf8');
-        css = css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (m, q, p) => {
-          if (p.startsWith('/m/') || p.startsWith('/x/') || p.startsWith('data:') || p.startsWith('#')) return m;
-          if (p.startsWith('/') && !p.startsWith('//')) return `url(${q}/m${p}${q})`;
-          if (/^https?:\/\//i.test(p)) return `url(${q}/x/${Buffer.from(p, 'utf8').toString('base64url')}${q})`;
-          if (p.startsWith('//')) return `url(${q}/x/${Buffer.from('https:' + p, 'utf8').toString('base64url')}${q})`;
-          return m;
-        });
+        const rewriteCssRef = (p) => {
+          const trimmed = String(p || '').trim();
+          if (!trimmed || trimmed.startsWith('/m/') || trimmed.startsWith('/x/') || trimmed.startsWith('data:') || trimmed.startsWith('#')) return trimmed;
+          try {
+            const resolved = new URL(trimmed, targetUrl.href);
+            if (resolved.origin === ORIGIN_URL.origin) return `/m${resolved.pathname}${resolved.search}`;
+            if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+              return `/x/${Buffer.from(resolved.href, 'utf8').toString('base64url')}`;
+            }
+          } catch (e) {}
+          return trimmed;
+        };
+        css = css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (m, q, p) => `url(${q}${rewriteCssRef(p)}${q})`);
+        css = css.replace(/@import\s+(['"])([^'"]+)\1/gi, (m, q, p) => `@import ${q}${rewriteCssRef(p)}${q}`);
         if (PHANTOM_ON) {
           css = css.replace(/(font-family\s*:\s*)([^;{}]+)/gi, (m, pfx, val) => (val.includes('XyPh') ? m : `${pfx}'XyPh',${val}`));
         }
@@ -287,7 +350,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3) {
     });
   });
   upReq.setTimeout(10000, () => upReq.destroy());
-  upReq.on('error', () => { if (!res.headersSent) { res.writeHead(502); res.end('upstream error'); } });
+  upReq.on('error', () => { if (!res.headersSent) { res.writeHead(isFavicon ? 204 : 502); res.end(isFavicon ? '' : 'upstream error'); } });
   upReq.end();
 }
 
@@ -415,11 +478,17 @@ const server = http.createServer((req, res) => {
     if (!/^https?:\/\//i.test(extUrl)) { res.writeHead(400); return res.end('bad ext asset'); }
     return proxySafeAsset(req, res, extUrl, true);
   }
-  if (p === '/favicon.ico' || p === '/favicon.svg') return proxySafeAsset(req, res, '/favicon.svg', false);
-  if (/\.[a-z0-9]{1,8}$/i.test(p.split('/').pop())) {
-    serverStats.jsBlocked++;
-    res.writeHead(403, { 'content-type': 'text/plain' });
-    return res.end('Forbidden static file');
+  if (p === '/favicon.ico' || p === '/favicon.svg') return proxySafeAsset(req, res, p, false, 3, true);
+  const reqExt = path.posix.extname(p).toLowerCase();
+  if (reqExt) {
+    if (SAFE_ASSET_EXT.has(reqExt)) {
+      return proxySafeAsset(req, res, p + u.search, false);
+    }
+    if (!DOCUMENT_PAGE_EXT.has(reqExt)) {
+      serverStats.jsBlocked++;
+      res.writeHead(403, { 'content-type': 'text/plain' });
+      return res.end('Forbidden static file');
+    }
   }
 
   let sid = parseSid(req.headers.cookie);
@@ -457,6 +526,7 @@ server.on('upgrade', (req, socket, head) => {
   const slot = pickBrowserSlot();
   if (!slot) { socket.destroy(); return; }
   const sid = parseSid(req.headers.cookie) || crypto.randomBytes(16).toString('hex');
+  if (socket && typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
 
   wss.handleUpgrade(req, socket, head, (ws) => {
     serverStats.totalConnections++;

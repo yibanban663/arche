@@ -22,8 +22,9 @@ const OP = Object.freeze({
 });
 
 const SAFE_ASSET_EXT = new Set([
-  '.css', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.avif',
+  '.css', '.svg', '.png', '.jpg', '.jpeg', '.jfif', '.webp', '.gif', '.ico', '.cur', '.avif', '.bmp',
   '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.mp4', '.webm', '.ogg', '.m4v', '.mp3', '.wav', '.m4a',
 ]);
 
 function isForbiddenScriptAttr(name, val) {

@@ -26,6 +26,7 @@
   var totalOpsBytes = 0;
   var totalBatches = 0;
   var lifeState = 'hot'; // 'hot' | 'warm' | 'hibernated'
+  var hasInited = false;
   var hudEl = null;
 
   function ensureHud() {
@@ -189,8 +190,15 @@
       if (Array.isArray(info.headNodes)) for (var i = 0; i < info.headNodes.length; i++) applyOp(info.headNodes[i]);
       if (Array.isArray(info.bodyNodes)) for (var j = 0; j < info.bodyNodes.length; j++) applyOp(info.bodyNodes[j]);
       if (info.path && info.path !== location.pathname + location.search) {
-        try { history.replaceState({}, '', info.path); } catch (e) {}
+        try {
+          if (hasInited) history.pushState({}, '', info.path);
+          else history.replaceState({}, '', info.path);
+        } catch (e) {}
       }
+      if (hasInited) {
+        try { window.scrollTo(0, 0); } catch (e) {}
+      }
+      hasInited = true;
       updateHud();
       return;
     }
@@ -234,7 +242,10 @@
       if (m.state) { lifeState = m.state; updateHud(); }
       if (m.title) document.title = m.title;
       if (typeof m.path === 'string' && m.path[0] === '/' && m.path !== location.pathname + location.search) {
-        try { history.replaceState({}, '', m.path); } catch (e) {}
+        try {
+          if (hasInited) history.pushState({}, '', m.path);
+          else history.replaceState({}, '', m.path);
+        } catch (e) {}
       }
       return;
     }
@@ -365,11 +376,19 @@
     send(mousePayload('dblclick', e));
   }, true);
   document.addEventListener('click', function (e) {
-    if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
-    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    var tgt = eventTargetOf(e);
+    if (tgt && tgt.closest && tgt.closest('[data-split-hud]')) return;
+    var a = tgt && tgt.closest ? tgt.closest('a[href], area[href]') : null;
     if (a) {
-      var href = a.getAttribute('href') || '';
-      if (href && href[0] === '/' && href.indexOf('/split/') !== 0) e.preventDefault();
+      var href = String(a.getAttribute('href') || '').trim();
+      if (href && href.indexOf('/split/') !== 0 && href[0] !== '#') {
+        // Always prevent direct browser navigation/escape (both same-origin MPA and external sites);
+        // server-side Blink executes real navigation and streams OP.INIT cleanly over WS!
+        e.preventDefault();
+      }
+    } else if (tgt && tgt.closest && tgt.closest('summary')) {
+      // Let server-side Blink be the single source of truth for <details><summary> toggle (prevents double-toggle race)
+      e.preventDefault();
     }
     send(mousePayload('click', e));
   }, true);
@@ -391,7 +410,7 @@
     var t = e.target;
     if (!t || !elemToNid.has(t)) return;
     if (t.isContentEditable) send({ t: 'input', nid: nidOf(t), v: String(t.textContent || '') });
-    else if (t.type === 'checkbox' || t.type === 'radio') send({ t: 'check', nid: nidOf(t), checked: !!t.checked });
+    else if (t.type === 'checkbox' || t.type === 'radio') return;
     else send({ t: 'input', nid: nidOf(t), v: String(t.value || '') });
   }, true);
   document.addEventListener('change', function (e) {
