@@ -289,7 +289,7 @@ function buildShellHtml(sid, wafRiskScore, wafAction) {
     + '<title data-split-shell="1">Arche 3.0 True-Blink Split-VM</title>'
     + phMeta
     + phStyle
-    + '<script src="/split-client.js" defer data-split-shell="1"></script>'
+    + '<script src="/rbi-split.js" defer data-split-shell="1"></script>'
     + '</head><body></body></html>',
     'utf8'
   );
@@ -512,24 +512,24 @@ const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', 'http://127.0.0.1');
   const p = u.pathname;
 
-  if (p === '/split-client.js') {
+  if (p === '/split-client.js' || p === '/rbi-split.js') {
     res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' });
     return res.end(CLIENT_JS);
   }
-  if (p === '/healthz') {
+  if (p === '/healthz' || p === '/rbi/healthz') {
     const st = getStats();
     res.writeHead(st.ok ? 200 : 503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({ ok: st.ok, engine: 'arche-3.0-true-blink', pool: st.browserPool, rasterless: st.rasterless, activeSessions: st.activeSessions, hot: st.hotSessions, warm: st.warmFrozenSessions, cold: st.coldHibernatedSessions, blinkPssMB: st.blinkPssMB, ksmSavedMB: st.ksmSavedMB }));
   }
-  if (p === '/split/stats') {
+  if (p === '/split/stats' || p === '/rbi/stats') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify(getStats(), null, 2));
   }
-  if (p === '/split/alerts') {
+  if (p === '/split/alerts' || p === '/rbi/alerts') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({ total: securityAlerts.length, aiTrapsTriggered: serverStats.aiTrapsTriggered, jsBlocked: serverStats.jsBlocked, alerts: securityAlerts.slice(-50) }, null, 2));
   }
-  if (p === '/split/policy') {
+  if (p === '/split/policy' || p === '/rbi/policy') {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({
       engine: 'arche-3.0-true-blink + xuying-phantomdom-2.0',
@@ -544,7 +544,7 @@ const server = http.createServer((req, res) => {
       },
     }, null, 2));
   }
-  if (p === '/split/static') {
+  if (p === '/split/static' || p === '/rbi/static') {
     let sid = parseSid(req.headers.cookie) || crypto.randomBytes(16).toString('hex');
     const targetP = u.searchParams.get('path') || '/';
     buildStaticCleanSnapshot(targetP, sid).then((htmlBuf) => {
@@ -581,7 +581,7 @@ const server = http.createServer((req, res) => {
       '',
     ].join('\n'));
   }
-  if (p === '/split/upload' && req.method === 'POST') {
+  if ((p === '/split/upload' || p === '/rbi/upload') && req.method === 'POST') {
     const sid = parseSid(req.headers.cookie);
     const sess = sessionBySid.get(sid);
     if (!sess) { res.writeHead(404); return res.end('no session'); }
@@ -602,7 +602,7 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-  if (p === '/split/download') {
+  if (p === '/split/download' || p === '/rbi/download') {
     const sid = parseSid(req.headers.cookie);
     const tok = String(u.searchParams.get('token') || '');
     const rec = pendingDownloads.get(tok);
@@ -621,9 +621,11 @@ const server = http.createServer((req, res) => {
     return res.end(rec.body);
   }
   if (p.startsWith('/m/')) return proxySafeAsset(req, res, p.slice(2) + u.search, false);
-  if (p.startsWith('/x/')) {
+  if (p.startsWith('/rbi/m/')) return proxySafeAsset(req, res, p.slice(6) + u.search, false);
+  if (p.startsWith('/x/') || p.startsWith('/rbi/x/')) {
+    const rawEnc = p.startsWith('/rbi/x/') ? p.slice(7) : p.slice(3);
     let extUrl = '';
-    try { extUrl = Buffer.from(p.slice(3), 'base64url').toString('utf8'); } catch (e) {}
+    try { extUrl = Buffer.from(rawEnc, 'base64url').toString('utf8'); } catch (e) {}
     if (!/^https?:\/\//i.test(extUrl)) { res.writeHead(400); return res.end('bad ext asset'); }
     return proxySafeAsset(req, res, extUrl, true);
   }
@@ -687,7 +689,7 @@ const wss = new WebSocketServer({
 
 server.on('upgrade', (req, socket, head) => {
   const u = new URL(req.url || '/', 'http://127.0.0.1');
-  if (u.pathname !== '/split/ws') { socket.destroy(); return; }
+  if (u.pathname !== '/split/ws' && u.pathname !== '/rbi/ws') { socket.destroy(); return; }
   let liveHot = 0;
   for (const s of activeSessions) if (s.state !== 'cold') liveHot++;
   if (liveHot >= MAX_ACTIVE_SESSIONS) {
