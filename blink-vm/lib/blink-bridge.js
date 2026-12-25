@@ -16,17 +16,67 @@ function buildBlinkBridgeScript(opts) {
   const seedStorage = JSON.stringify(opts.seedStorage || {});
   const virtualStorage = Boolean(opts.virtualStorage);
   const sidPrefix = JSON.stringify('__xy_' + String(opts.sid || 'anon').slice(0, 12) + '_');
+  const muxMode = Boolean(opts.muxMode);
+  const assetPrefix = JSON.stringify(String(opts.assetPrefix || '/rbi')); // '/rbi' -> /rbi/m, /rbi/x (100% Xuying rbiArchePath compatible!)
 
   return `(function () {
   'use strict';
-  if (window.__archeBridgeInstalled) return;
-  window.__archeBridgeInstalled = true;
+  var MUX_MODE = ${muxMode ? 'true' : 'false'};
+  var ASSET_M_PFX = ${assetPrefix} + '/m';
+  var ASSET_X_PFX = ${assetPrefix} + '/x/';
 
+  // In Arche 3.3 Iframe-Mux mode:
+  //   - Top host window installs a lightweight slot registry (__archeMuxFrames) and exits early
+  //   - Each subframe reads its synchronous bootstrap payload from window.name (__arche_mux__:{slotId,sid,seedStorage})
+  //     and immediately clears window.name so origin JS never sees it!
+  var MUX_SLOT_ID = '';
   var ORIGIN = ${origin};
   var USE_RAF_POLY = ${useRafPolyfill ? 'true' : 'false'};
   var SEED_STORAGE = ${seedStorage};
   var VIRTUAL_STORAGE = ${virtualStorage ? 'true' : 'false'};
   var SID_PREFIX = ${sidPrefix};
+
+  if (MUX_MODE) {
+    if (window === window.top) {
+      if (!window.__archeMuxFrames) window.__archeMuxFrames = new Map();
+      if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
+      return;
+    }
+    if (location.href === 'about:blank') return;
+    try {
+      var rawName = String(window.name || '');
+      if (rawName.indexOf('__arche_mux__:') === 0) {
+        var boot = JSON.parse(rawName.slice(14));
+        MUX_SLOT_ID = String(boot.slotId || '');
+        if (boot.sid) SID_PREFIX = '__xy_' + String(boot.sid).slice(0, 12) + '_';
+        if (boot.seedStorage && typeof boot.seedStorage === 'object') SEED_STORAGE = boot.seedStorage;
+        VIRTUAL_STORAGE = true;
+        window.name = '';
+        if (MUX_SLOT_ID && window.top && window.top.__archeMuxFrames) {
+          window.top.__archeMuxFrames.set(MUX_SLOT_ID, window);
+        }
+      } else {
+        // Subsequent MPA navigation inside the same mux iframe: inherit slotId & seedStorage from host!
+        var fe = window.frameElement;
+        if (fe && fe.dataset && fe.dataset.archeSlot) {
+          MUX_SLOT_ID = String(fe.dataset.archeSlot);
+          if (fe.dataset.archeSid) SID_PREFIX = '__xy_' + String(fe.dataset.archeSid).slice(0, 12) + '_';
+          if (window.top && window.top.__archeMuxSeeds && window.top.__archeMuxSeeds.has(MUX_SLOT_ID)) {
+            SEED_STORAGE = window.top.__archeMuxSeeds.get(MUX_SLOT_ID) || {};
+          }
+          VIRTUAL_STORAGE = true;
+          if (window.top && window.top.__archeMuxFrames) {
+            window.top.__archeMuxFrames.set(MUX_SLOT_ID, window);
+          }
+        } else {
+          return; // Untracked nested subframe
+        }
+      }
+    } catch (e) { return; }
+  }
+
+  if (window.__archeBridgeInstalled) return;
+  window.__archeBridgeInstalled = true;
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15 };
   var SKIP_TAGS = { SCRIPT: 1, NOSCRIPT: 1 };
@@ -143,7 +193,30 @@ function buildBlinkBridgeScript(opts) {
     }
   }
 
-  // 2. Per-Session Virtualized Storage / Cookie / Channel Isolation (100% zero cross-user leakage in shared-shard mode!)
+  function emitStorage(payloadObj) {
+    if (MUX_MODE && MUX_SLOT_ID && window.top) {
+      if (window.top.__archeMuxSeeds) {
+        var seed = window.top.__archeMuxSeeds.get(MUX_SLOT_ID);
+        if (!seed) { seed = {}; window.top.__archeMuxSeeds.set(MUX_SLOT_ID, seed); }
+        if (payloadObj && payloadObj.op === 'set') seed[payloadObj.k] = payloadObj.v;
+        else if (payloadObj && payloadObj.op === 'del') delete seed[payloadObj.k];
+      }
+      if (typeof window.top.__archeMuxStorage === 'function') {
+        try { window.top.__archeMuxStorage(JSON.stringify([MUX_SLOT_ID, payloadObj])); } catch (e) {}
+      }
+    } else if (typeof window.__archeStorage === 'function') {
+      try { window.__archeStorage(JSON.stringify(payloadObj)); } catch (e) {}
+    }
+  }
+  function emitDownload(payloadObj) {
+    if (MUX_MODE && MUX_SLOT_ID && window.top && typeof window.top.__archeMuxDownload === 'function') {
+      try { window.top.__archeMuxDownload(JSON.stringify([MUX_SLOT_ID, payloadObj])); } catch (e) {}
+    } else if (typeof window.__archeDownload === 'function') {
+      try { window.__archeDownload(JSON.stringify(payloadObj)); } catch (e) {}
+    }
+  }
+
+  // 2. Per-Session Virtualized Storage / Cookie / Channel Isolation (100% zero cross-user leakage in shared-shard & iframe-mux!)
   try {
     if (VIRTUAL_STORAGE) {
       var makeVirtualStorage = function (initialObj, syncEdge) {
@@ -158,23 +231,17 @@ function buildBlinkBridgeScript(opts) {
           setItem: function (k, v) {
             var ks = String(k), vs = String(v);
             store[ks] = vs;
-            if (syncEdge && typeof window.__archeStorage === 'function') {
-              try { window.__archeStorage(JSON.stringify({ op: 'set', k: ks, v: vs })); } catch (e) {}
-            }
+            if (syncEdge) emitStorage({ op: 'set', k: ks, v: vs });
           },
           removeItem: function (k) {
             var ks = String(k);
             delete store[ks];
-            if (syncEdge && typeof window.__archeStorage === 'function') {
-              try { window.__archeStorage(JSON.stringify({ op: 'del', k: ks })); } catch (e) {}
-            }
+            if (syncEdge) emitStorage({ op: 'del', k: ks });
           },
           clear: function () {
             for (var kk in store) {
               delete store[kk];
-              if (syncEdge && typeof window.__archeStorage === 'function') {
-                try { window.__archeStorage(JSON.stringify({ op: 'del', k: kk })); } catch (e) {}
-              }
+              if (syncEdge) emitStorage({ op: 'del', k: kk });
             }
           },
           key: function (i) { var keys = Object.keys(store); return (i >= 0 && i < keys.length) ? keys[i] : null; },
@@ -284,6 +351,10 @@ function buildBlinkBridgeScript(opts) {
 
   function emitNow(ops) {
     if (!ops || !ops.length) return;
+    if (MUX_MODE && MUX_SLOT_ID && window.top && typeof window.top.__archeMuxEmit === 'function') {
+      try { window.top.__archeMuxEmit(JSON.stringify([MUX_SLOT_ID, ops])); } catch (e) {}
+      return;
+    }
     if (typeof window.__archeEmit === 'function') {
       try { window.__archeEmit(JSON.stringify(ops)); } catch (e) {}
     }
@@ -362,14 +433,14 @@ function buildBlinkBridgeScript(opts) {
   }
   function rewriteSingleAssetUrl(rawUrl) {
     var p = String(rawUrl || '').trim();
-    if (!p || p.indexOf('/m/') === 0 || p.indexOf('/x/') === 0 || /^(?:data:|blob:|#|about:|mailto:|tel:)/i.test(p)) return p;
+    if (!p || p.indexOf('/m/') === 0 || p.indexOf('/x/') === 0 || p.indexOf('/rbi/m/') === 0 || p.indexOf('/rbi/x/') === 0 || /^(?:data:|blob:|#|about:|mailto:|tel:)/i.test(p)) return p;
     try {
       var u = new URL(p, location.href || ORIGIN);
       var o = new URL(ORIGIN);
-      if (u.origin === o.origin) return '/m' + u.pathname + u.search;
+      if (u.origin === o.origin) return ASSET_M_PFX + u.pathname + u.search;
       if (u.protocol === 'http:' || u.protocol === 'https:') {
         var enc = toB64Url(u.href);
-        if (enc) return '/x/' + enc;
+        if (enc) return ASSET_X_PFX + enc;
       }
     } catch (e) {}
     return p;
@@ -610,7 +681,7 @@ function buildBlinkBridgeScript(opts) {
   HTMLAnchorElement.prototype.click = function () {
     var href = String(this.getAttribute('href') || '');
     var hasDl = this.hasAttribute('download');
-    if ((hasDl || href.indexOf('blob:') === 0) && typeof window.__archeDownload === 'function') {
+    if ((hasDl || href.indexOf('blob:') === 0)) {
       var fname = String(this.getAttribute('download') || '').trim() || 'download.bin';
       if (href.indexOf('blob:') === 0 && blobMap.has(href)) {
         var b = blobMap.get(href);
@@ -619,7 +690,7 @@ function buildBlinkBridgeScript(opts) {
           var s = String(reader.result || '');
           var comma = s.indexOf(',');
           if (comma >= 0) {
-            window.__archeDownload(JSON.stringify({ name: fname, contentType: b.type || 'application/octet-stream', b64: s.slice(comma + 1) }));
+            emitDownload({ name: fname, contentType: b.type || 'application/octet-stream', b64: s.slice(comma + 1) });
           }
         };
         reader.readAsDataURL(b);
@@ -629,7 +700,7 @@ function buildBlinkBridgeScript(opts) {
         var m = /^data:([^;,]+)?(;base64)?,(.*)$/i.exec(href);
         if (m) {
           var b64 = m[2] ? m[3] : btoa(unescape(encodeURIComponent(decodeURIComponent(m[3]))));
-          window.__archeDownload(JSON.stringify({ name: fname, contentType: m[1] || 'application/octet-stream', b64: b64 }));
+          emitDownload({ name: fname, contentType: m[1] || 'application/octet-stream', b64: b64 });
           return;
         }
       }

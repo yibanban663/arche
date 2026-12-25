@@ -65,13 +65,19 @@ const HONEYPOT_NID = 990001;
 class TrueBlinkSession {
   constructor(opts) {
     this.sid = opts.sid;
+    this.siteId = opts.siteId || 'default';
     this.tabId = opts.tabId || opts.sid;
     this.origin = String(opts.origin || 'http://10.1.1.192').replace(/\/+$/, '');
     this.originObj = new URL(this.origin);
+    this.serverName = String(opts.serverName || '');
+    this.insecure = Boolean(opts.insecure);
+    this.assetPrefix = String(opts.assetPrefix || '/rbi');
     this.browser = opts.browser;
     this.sharedContext = opts.sharedContext || null; // non-null in Arche 3.2 shared-shard reuse mode!
     this.virtualStorage = Boolean(opts.virtualStorage || opts.sharedContext);
     this.credStore = opts.credStore; // { realToken, fakeToken, cookies: Map, storage: {} }
+    this.stateStore = opts.stateStore || null;
+    this._saveTimer = null;
     this.phantomCipher = opts.phantomCipher || null;
     this.phantomPerm = opts.phantomPerm || (this.phantomCipher ? this.phantomCipher.perm : null);
     this.phantomFragment = typeof opts.phantomFragment === 'function' ? opts.phantomFragment : null;
@@ -106,6 +112,14 @@ class TrueBlinkSession {
     this._msgQueue = Promise.resolve();
     this._dragAnchor = null;
     this.stats = { events: 0, totalUs: 0, maxUs: 0, batches: 0, bytesSent: 0, lastUs: 0, warmFreezes: 0, warmWakeMs: 0 };
+  }
+
+  persistStateDebounced() {
+    if (!this.stateStore || this._saveTimer) return;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
+    }, 300);
   }
 
   cipherString(s) {
@@ -256,13 +270,18 @@ class TrueBlinkSession {
       if (bodyBuf && bodyBuf.length) h['content-length'] = bodyBuf.length;
 
       const mod = u.protocol === 'https:' ? https : http;
-      const req = mod.request({
+      const reqOpts = {
         hostname: u.hostname,
         port: u.port || (u.protocol === 'https:' ? 443 : 80),
         method,
         path: u.pathname + u.search,
         headers: h,
-      }, (res) => {
+      };
+      if (u.protocol === 'https:') {
+        if (sameOrigin && this.serverName) reqOpts.servername = this.serverName;
+        if (sameOrigin && this.insecure) reqOpts.rejectUnauthorized = false;
+      }
+      const req = mod.request(reqOpts, (res) => {
         // Follow 301/302/307/308 redirects cleanly inside upstreamFetch
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
           res.resume();
@@ -281,6 +300,7 @@ class TrueBlinkSession {
                 const eq = pair.indexOf('=');
                 if (eq > 0) this.credStore.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
               }
+              this.persistStateDebounced();
             }
           }
           const outHeaders = Object.assign({}, res.headers);
@@ -296,6 +316,7 @@ class TrueBlinkSession {
               if (swapLoginTokens(j, this.credStore)) {
                 finalBody = Buffer.from(JSON.stringify(j), 'utf8');
                 outHeaders['content-length'] = String(finalBody.length);
+                this.persistStateDebounced();
               }
             } catch (e) {}
           }
@@ -400,6 +421,7 @@ class TrueBlinkSession {
           this.credStore.storage = this.credStore.storage || {};
           if (s.op === 'set') this.credStore.storage[s.k] = s.v;
           else if (s.op === 'del') delete this.credStore.storage[s.k];
+          this.persistStateDebounced();
         } catch (e) {}
       }
     });
@@ -419,6 +441,7 @@ class TrueBlinkSession {
       seedStorage: this.credStore.storage || {},
       virtualStorage: this.virtualStorage,
       sid: this.sid,
+      assetPrefix: this.assetPrefix,
     });
     await this.cdp.send('Page.enable');
     await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: bridgeSrc });
@@ -564,6 +587,9 @@ class TrueBlinkSession {
       try { process.kill(this.rendererPid, 'SIGCONT'); } catch (e) {}
     }
     this.state = 'cold';
+    if (this.stateStore) {
+      await this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
+    }
     await this._releaseContext();
     this.sendOps([[OP.META, { state: 'hibernated', dropWs }]]);
     if (dropWs && this.onDropWs) {
@@ -732,6 +758,10 @@ class TrueBlinkSession {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    if (this.stateStore) {
+      await this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
+    }
     await this._releaseContext();
   }
 }

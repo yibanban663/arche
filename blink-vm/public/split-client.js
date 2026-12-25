@@ -34,10 +34,15 @@
 
   function ensureHud() {
     if (hudEl && hudEl.isConnected) return hudEl;
+    var existing = document.querySelector('[data-split-hud="1"]');
+    if (existing) {
+      hudEl = existing;
+      return hudEl;
+    }
     hudEl = document.createElement('div');
     hudEl.setAttribute('data-split-hud', '1');
     hudEl.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;padding:6px 12px;border-radius:999px;background:rgba(15,23,42,.88);color:#f8fafc;font:12px/1.2 system-ui,sans-serif;pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,.22)';
-    hudEl.textContent = '⚡ Arche 3.0 真Blink裂脑 (0源站JS·0GPU) · 连接中...';
+    hudEl.textContent = '⚡ Arche 3.3 真Blink裂脑 (0源站JS·0GPU) · 连接中...';
     document.documentElement.appendChild(hudEl);
     return hudEl;
   }
@@ -50,14 +55,14 @@
       return;
     }
     if (lifeState === 'warm') {
-      h.textContent = '❄️ Arche 3.0 温冻结 (0%CPU·保留草稿) · 点击3ms唤醒';
+      h.textContent = '❄️ Arche 3.3 温冻结 (0%CPU·保留草稿) · 点击3ms唤醒';
       return;
     }
     if (lifeState === 'hibernated') {
-      h.textContent = '💤 Arche 3.0 冷休眠 (0MB) · 点击瞬时重水合';
+      h.textContent = '💤 Arche 3.3 冷休眠 (0MB) · 点击瞬时重水合';
       return;
     }
-    h.textContent = '⚡ Arche 3.0 真Blink裂脑 (0源站JS·0GPU) · 服务端 ' + lastServerUs + 'µs · RTT ' + lastRttMs + 'ms · ' + totalBatches + '帧/' + Math.round(totalOpsBytes / 1024) + 'KB';
+    h.textContent = '⚡ Arche 3.3 真Blink裂脑 (0源站JS·0GPU) · 服务端 ' + lastServerUs + 'µs · RTT ' + lastRttMs + 'ms · ' + totalBatches + '帧/' + Math.round(totalOpsBytes / 1024) + 'KB';
   }
 
   function safeSetAttr(el, k, v) {
