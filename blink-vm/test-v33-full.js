@@ -360,12 +360,17 @@ async function wsSnapshot(port, opts = {}) {
     assert(snapB.allText().includes('BetaBank Portal'), 'Host: beta.local rendered Origin B (BetaBank) on same Arche instance');
     snapB.ws.close();
 
-    // 1.5 Verify Xuying trusted X-RBI-Origin dynamic header routing (without prior admin registration!)
+    // 1.5 Verify Xuying trusted X-RBI-Origin + X-RBI-Upstream TCP-pinning (fake public domain with zero DNS -> dials real backend IP:port directly!)
     const snapHdr = await wsSnapshot(node1.port, {
-      headers: { Host: 'adhoc.local', 'X-RBI-Site': 'adhoc.local', 'X-RBI-Origin': originB.origin },
+      headers: {
+        Host: 'shop.nonexistent-waf-domain.invalid',
+        'X-RBI-Site': 'shop.nonexistent-waf-domain.invalid',
+        'X-RBI-Origin': 'http://shop.nonexistent-waf-domain.invalid',
+        'X-RBI-Upstream': `127.0.0.1:${originB.port}`,
+      },
       sid: 'cccc1111dddd2222eeee3333',
     });
-    assert(snapHdr.allText().includes('BetaBank Portal'), 'X-RBI-Origin dynamic header routes ad-hoc site cleanly');
+    assert(snapHdr.allText().includes('BetaBank Portal'), 'X-RBI-Origin + X-RBI-Upstream TCP-pinning dials real backend IP directly with 0 DNS / 0 WAF loop');
     snapHdr.ws.close();
 
     // 1.6 Verify /rbi/m/ safe asset proxy + 403 on origin .js

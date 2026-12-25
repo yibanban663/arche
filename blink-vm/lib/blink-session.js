@@ -69,6 +69,8 @@ class TrueBlinkSession {
     this.tabId = opts.tabId || opts.sid;
     this.origin = String(opts.origin || 'http://10.1.1.192').replace(/\/+$/, '');
     this.originObj = new URL(this.origin);
+    this.upstreamHost = String(opts.upstreamHost || '');
+    this.upstreamPort = Number(opts.upstreamPort || 0);
     this.serverName = String(opts.serverName || '');
     this.insecure = Boolean(opts.insecure);
     this.assetPrefix = String(opts.assetPrefix || '/rbi');
@@ -270,15 +272,17 @@ class TrueBlinkSession {
       if (bodyBuf && bodyBuf.length) h['content-length'] = bodyBuf.length;
 
       const mod = u.protocol === 'https:' ? https : http;
+      const pinUpstream = Boolean(sameOrigin && this.upstreamHost);
+      if (pinUpstream) h['host'] = u.host;
       const reqOpts = {
-        hostname: u.hostname,
-        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        hostname: pinUpstream ? this.upstreamHost : u.hostname,
+        port: pinUpstream ? (this.upstreamPort || u.port || (u.protocol === 'https:' ? 443 : 80)) : (u.port || (u.protocol === 'https:' ? 443 : 80)),
         method,
         path: u.pathname + u.search,
         headers: h,
       };
       if (u.protocol === 'https:') {
-        if (sameOrigin && this.serverName) reqOpts.servername = this.serverName;
+        if (sameOrigin && (this.serverName || pinUpstream)) reqOpts.servername = this.serverName || u.hostname;
         if (sameOrigin && this.insecure) reqOpts.rejectUnauthorized = false;
       }
       const req = mod.request(reqOpts, (res) => {

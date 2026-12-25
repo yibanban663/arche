@@ -21,6 +21,22 @@ function hostWithoutDefaultPort(h) {
   return String(h || '').replace(/:(?:80|443)$/, '');
 }
 
+function parseUpstream(raw, protocol) {
+  const s = String(raw || '').trim();
+  if (!s) return { upstream: '', upstreamHost: '', upstreamPort: 0 };
+  try {
+    const withScheme = /^https?:\/\//i.test(s) ? s : `${protocol === 'https:' ? 'https' : 'http'}://${s}`;
+    const u = new URL(withScheme);
+    return {
+      upstream: s,
+      upstreamHost: u.hostname,
+      upstreamPort: Number(u.port) || (protocol === 'https:' ? 443 : 80),
+    };
+  } catch (e) {
+    return { upstream: '', upstreamHost: '', upstreamPort: 0 };
+  }
+}
+
 function createSiteRegistry(opts) {
   const o = opts || {};
   const defaultOriginRaw = String(o.defaultOrigin || '').replace(/\/+$/, '');
@@ -68,11 +84,15 @@ function createSiteRegistry(opts) {
       }
     }
 
+    const up = parseUpstream(spec.upstream, u.protocol);
     const rec = {
       id,
       hosts: normHosts,
       origin: u.origin,
       originUrl: u,
+      upstream: up.upstream,
+      upstreamHost: up.upstreamHost,
+      upstreamPort: up.upstreamPort,
       serverName: String(spec.serverName || '').trim(),
       insecure: Boolean(spec.insecure),
       uxMode: String(spec.uxMode || 'universal'),
@@ -118,17 +138,20 @@ function createSiteRegistry(opts) {
     const hdrs = (req && req.headers) || {};
     const rbiSite = trustProxyHeaders ? normalizeHostKey(hdrs['x-rbi-site']) : '';
     const rbiOrigin = trustProxyHeaders ? String(hdrs['x-rbi-origin'] || '').trim().replace(/\/+$/, '') : '';
+    const rbiUpstream = trustProxyHeaders ? String(hdrs['x-rbi-upstream'] || '').trim() : '';
     const rbiServerName = trustProxyHeaders ? String(hdrs['x-rbi-server-name'] || '').trim() : '';
     const rbiInsecure = trustProxyHeaders && String(hdrs['x-rbi-upstream-insecure'] || '').trim() === '1';
     const hostKey = normalizeHostKey(hdrs['x-rbi-host'] || hdrs.host);
 
-    // 1. If trusted X-RBI-Origin header is supplied by Xuying proxy, honor it (and merge with registry entry if any)
+    // 1. If trusted X-RBI-Origin header is supplied by Xuying proxy, honor it AND pin TCP dialing to X-RBI-Upstream
+    //    so public domains pointing at WAF never loop back into WAF (supports 48+ vhosts on 1 internal IP)!
     if (rbiOrigin && /^https?:\/\//i.test(rbiOrigin)) {
       try {
         const u = new URL(rbiOrigin);
         const siteId = rbiSite || hostKey || u.host.toLowerCase();
         const existing = byId.get(siteId) || byHost.get(hostKey);
-        if (existing && existing.origin === u.origin && !rbiServerName && !rbiInsecure) {
+        const up = parseUpstream(rbiUpstream || (existing ? existing.upstream : ''), u.protocol);
+        if (existing && existing.origin === u.origin && !rbiUpstream && !rbiServerName && !rbiInsecure) {
           return existing;
         }
         return {
@@ -136,6 +159,9 @@ function createSiteRegistry(opts) {
           hosts: hostKey ? [hostKey] : [siteId],
           origin: u.origin,
           originUrl: u,
+          upstream: up.upstream,
+          upstreamHost: up.upstreamHost,
+          upstreamPort: up.upstreamPort,
           serverName: rbiServerName || (existing ? existing.serverName : ''),
           insecure: rbiInsecure || (existing ? existing.insecure : false),
           uxMode: existing ? existing.uxMode : 'universal',
