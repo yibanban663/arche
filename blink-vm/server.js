@@ -361,15 +361,16 @@ function pickShardSlot() {
   return slot ? { slot, shard: null } : null;
 }
 
-// Least-loaded IframeMuxHost scheduler per origin (scales horizontally across browser pool!)
+// Least-loaded IframeMuxHost scheduler per (origin + pinned upstream)
 function pickMuxHost(site) {
+  const hostKey = `${site.origin}|${site.upstreamHost || ''}:${site.upstreamPort || 0}`;
   let bestHost = null;
   let bestSlot = null;
   let totalHostsForOrigin = 0;
 
   for (const slot of pool) {
     if (!slot || !slot.browser || !slot.browser.connected) continue;
-    const list = slot.muxHosts.get(site.origin) || [];
+    const list = slot.muxHosts.get(hostKey) || [];
     totalHostsForOrigin += list.length;
     for (const h of list) {
       if (h.recycling || h.activeCount >= h.maxSlots) continue;
@@ -388,8 +389,8 @@ function pickMuxHost(site) {
 
   const slot = pickBrowserSlot();
   if (!slot) return bestHost ? { slot: bestSlot, host: bestHost } : null;
-  let list = slot.muxHosts.get(site.origin);
-  if (!list) { list = []; slot.muxHosts.set(site.origin, list); }
+  let list = slot.muxHosts.get(hostKey);
+  if (!list) { list = []; slot.muxHosts.set(hostKey, list); }
   if (list.length >= MUX_HOSTS_PER_BROWSER && bestHost) {
     return { slot: bestSlot, host: bestHost };
   }
@@ -397,6 +398,8 @@ function pickMuxHost(site) {
     id: `b${slot.idx}_h${list.length}_${site.id}`,
     browser: slot.browser,
     origin: site.origin,
+    upstreamHost: site.upstreamHost,
+    upstreamPort: site.upstreamPort,
     serverName: site.serverName,
     insecure: site.insecure,
     useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
@@ -521,7 +524,9 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
   }
   const cleanPath = targetUrl.pathname;
   const ext = path.posix.extname(cleanPath).toLowerCase();
-  if (FORBIDDEN_ASSET_EXT.has(ext) || (ext && !SAFE_ASSET_EXT.has(ext))) {
+  // Pre-block known script/document extensions immediately; let dot-in-ID image/CDN URLs (e.g. Bing ODLS.xxx)
+  // proceed to the strict response MIME allowlist + magic-byte sniffer so 0 JS/HTML ever passes!
+  if (FORBIDDEN_ASSET_EXT.has(ext)) {
     serverStats.jsBlocked++;
     res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
     return res.end('Blocked by Arche 3.3 True-RBI: origin scripts never leave the server');
@@ -553,15 +558,17 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     reqHeaders.authorization = 'Bearer ' + cred.realToken;
   }
   const mod = targetUrl.protocol === 'https:' ? https : http;
+  const pinUpstream = Boolean(!isExternal && effSite.upstreamHost);
+  if (pinUpstream) reqHeaders.host = targetUrl.host;
   const reqOpts = {
-    hostname: targetUrl.hostname,
-    port: targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80),
+    hostname: pinUpstream ? effSite.upstreamHost : targetUrl.hostname,
+    port: pinUpstream ? (effSite.upstreamPort || targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80)) : (targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80)),
     method: 'GET',
     path: targetUrl.pathname + targetUrl.search,
     headers: reqHeaders,
   };
   if (targetUrl.protocol === 'https:' && !isExternal) {
-    if (effSite.serverName) reqOpts.servername = effSite.serverName;
+    if (effSite.serverName || pinUpstream) reqOpts.servername = effSite.serverName || targetUrl.hostname;
     if (effSite.insecure) reqOpts.rejectUnauthorized = false;
   }
   const upReq = mod.request(reqOpts, (upRes) => {
@@ -1091,6 +1098,8 @@ server.on('upgrade', (req, socket, head) => {
     } else {
       sess = new TrueBlinkSession(Object.assign({}, commonOpts, {
         origin: site.origin,
+        upstreamHost: site.upstreamHost,
+        upstreamPort: site.upstreamPort,
         serverName: site.serverName,
         insecure: site.insecure,
         assetPrefix: ASSET_PREFIX,

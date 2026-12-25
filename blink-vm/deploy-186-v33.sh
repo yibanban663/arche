@@ -16,8 +16,9 @@ docker build -t "${IMAGE}" "${APP_DIR}"
 echo "[2/4] Deploying arche-v3-blink (:18210, mode=${MODE})..."
 docker rm -f arche-v3-blink 2>/dev/null || true
 docker run -d --name arche-v3-blink --restart unless-stopped \
-  --network host \
-  --memory=8g --cpus=8 \
+  --cap-drop=ALL --security-opt no-new-privileges:true --security-opt seccomp=unconfined \
+  --shm-size 512m --memory=8g --cpus=8 -p 18210:18210 \
+  -v /sys/kernel/mm/ksm:/sys/kernel/mm/ksm:ro \
   -e SPLIT_PORT=18210 \
   -e SPLIT_ORIGIN=http://10.1.1.192 \
   -e SPLIT_ISOLATION_MODE="${MODE}" \
