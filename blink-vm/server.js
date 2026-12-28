@@ -29,6 +29,7 @@ const { TrueBlinkSession, sharedImageStubCache, sharedStaticCache } = require('.
 const { IframeMuxHost, IframeMuxSession, muxIncompatibleOrigins } = require('./lib/iframe-mux');
 const { createSiteRegistry } = require('./lib/site-registry');
 const { createStateStore } = require('./lib/state-store');
+const { createDosGuard } = require('./lib/dos-guard');
 const { SAFE_ASSET_EXT } = require('./lib/protocol');
 const { createPhantomEngine } = require('./lib/phantom');
 
@@ -60,8 +61,16 @@ const BROWSER_POOL_SIZE = Math.max(1, Math.min(12, Number(process.env.SPLIT_BROW
 const SHARDS_PER_BROWSER = Math.max(1, Math.min(8, Number(process.env.SPLIT_SHARDS_PER_BROWSER || 4)));
 const MUX_MAX_SLOTS = Math.max(10, Math.min(200, Number(process.env.SPLIT_MUX_MAX_SLOTS || 100)));
 const MUX_HOSTS_PER_BROWSER = Math.max(1, Math.min(8, Number(process.env.SPLIT_MUX_HOSTS_PER_BROWSER || 4)));
-const MAX_HOT_PER_USER = Number(process.env.SPLIT_MAX_HOT_PER_USER || 2);
+const MAX_HOT_PER_USER = Number(process.env.SPLIT_MAX_HOT_PER_USER || 3);
 const MAX_ACTIVE_SESSIONS = Number(process.env.SPLIT_MAX_ACTIVE || 2500);
+const WS_STRICT_AUTH = process.env.SPLIT_WS_STRICT_AUTH !== '0';
+const WAKE_BURST_SID = Number(process.env.SPLIT_WAKE_BURST_SID || 4);
+const WAKE_PER_MIN_SID = Number(process.env.SPLIT_WAKE_PER_MIN_SID || 6);
+const WAKE_BURST_IP = Number(process.env.SPLIT_WAKE_BURST_IP || 16);
+const WAKE_PER_MIN_IP = Number(process.env.SPLIT_WAKE_PER_MIN_IP || 30);
+const AUTH_POOL_RESERVE_RATIO = Number(process.env.SPLIT_AUTH_POOL_RESERVE || 0.80);
+const MAX_ANON_HOT_PER_IP = Number(process.env.SPLIT_MAX_ANON_HOT_PER_IP || 8);
+const COOKIE_SECRET = String(process.env.SPLIT_COOKIE_SECRET || ADMIN_SECRET || PHANTOM_SECRET);
 const DROP_WS_ON_COLD = process.env.SPLIT_DROP_WS_ON_COLD !== '0';
 const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
 const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
@@ -88,6 +97,17 @@ const siteRegistry = createSiteRegistry({
   strictMultiSite: STRICT_MULTI_SITE,
 });
 const stateStore = createStateStore({ redisUrl: REDIS_URL, ttlSec: REDIS_TTL_SEC });
+const dosGuard = createDosGuard({
+  secret: COOKIE_SECRET,
+  trustProxyHeaders: TRUST_PROXY_HEADERS,
+  wsStrictAuth: WS_STRICT_AUTH,
+  wakeBurstSid: WAKE_BURST_SID,
+  wakePerMinSid: WAKE_PER_MIN_SID,
+  wakeBurstIp: WAKE_BURST_IP,
+  wakePerMinIp: WAKE_PER_MIN_IP,
+  authPoolReserveRatio: AUTH_POOL_RESERVE_RATIO,
+  maxAnonHotPerIp: MAX_ANON_HOT_PER_IP,
+});
 const phantomEngine = createPhantomEngine(PHANTOM_SECRET);
 const CLIENT_JS = fs.readFileSync(path.join(__dirname, 'public', 'split-client.js'));
 const LAZY_JS = fs.readFileSync(path.join(__dirname, 'public', 'l0-lazy.js'));
@@ -411,8 +431,13 @@ function pickMuxHost(site) {
 }
 
 function parseSid(cookieHdr) {
-  const m = /(?:^|;\s*)split_sid=([a-f0-9]{24,64})/.exec(String(cookieHdr || ''));
-  return m ? m[1] : '';
+  const parsed = dosGuard.parseSignedSidCookie(cookieHdr);
+  if (WS_STRICT_AUTH) return parsed.signed ? parsed.sid : '';
+  return parsed.tampered ? '' : parsed.sid;
+}
+
+function makeSignedSidCookieHeader(cookieVal) {
+  return `split_sid=${cookieVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`;
 }
 
 // 3-Tier Adaptive Thermal Sweeper + Background Tab Fast Dehydration (3s Warm / 15s Cold + Idle-WS-Drop!)
@@ -447,6 +472,7 @@ const sweeper = setInterval(() => {
     if (now - rec.at > 120000) pendingDownloads.delete(tok);
   }
   stateStore.pruneLocal(8000, 7200000);
+  dosGuard.prune();
 }, 2000);
 if (sweeper.unref) sweeper.unref();
 
@@ -462,9 +488,10 @@ const SHELL_CSP = [
   "base-uri 'self'",
 ].join('; ');
 
-function buildShellHtml(sid, wafRiskScore, wafAction) {
+function buildShellHtml(sid, wafRiskScore, wafAction, wsTicket) {
   let phStyle = '';
   let phMeta = '';
+  let tkMeta = '';
   if (PHANTOM_ON && sid) {
     const c = phantomEngine.getSessionCipher(sid);
     phStyle = `<style data-split-shell="1">@font-face{font-family:'${c.family}';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}@font-face{font-family:'XyPh';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}body{font-family:'${c.family}','XyPh',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}</style>`;
@@ -472,12 +499,16 @@ function buildShellHtml(sid, wafRiskScore, wafAction) {
   if (wafRiskScore > 0 || wafAction) {
     phMeta = `<meta name="arche-waf" content="risk=${Number(wafRiskScore) || 0};act=${String(wafAction || '').replace(/[^a-z0-9_-]/gi, '')}" data-split-shell="1">`;
   }
+  if (wsTicket) {
+    tkMeta = `<meta name="arche-ws-ticket" content="${String(wsTicket).replace(/[^a-zA-Z0-9._-]/g, '')}" data-split-shell="1">`;
+  }
   return Buffer.from(
     '<!doctype html><html lang="zh-CN"><head>'
     + '<meta charset="utf-8" data-split-shell="1">'
     + '<meta name="viewport" content="width=device-width,initial-scale=1" data-split-shell="1">'
     + '<title data-split-shell="1">Arche 3.3 True-Blink Split-VM</title>'
     + phMeta
+    + tkMeta
     + phStyle
     + '<script src="/rbi-split.js" defer data-split-shell="1"></script>'
     + '</head><body></body></html>',
@@ -668,11 +699,15 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
 function getStats() {
   const mem = process.memoryUsage();
   const chrome = getChromePssStats();
-  let hot = 0, warm = 0, cold = 0, totalEvents = 0, totalUs = 0, sigstopBound = 0, muxActive = 0;
+  let hot = 0, warm = 0, cold = 0, authPoolActive = 0, anonPoolActive = 0, totalEvents = 0, totalUs = 0, sigstopBound = 0, muxActive = 0;
   for (const s of activeSessions) {
     if (s.state === 'warm') warm++;
     else if (s.state === 'cold') cold++;
     else hot++;
+    if (s.state !== 'cold') {
+      if (s.isAuthenticated) authPoolActive++;
+      else anonPoolActive++;
+    }
     if (s.rendererPid > 0) sigstopBound++;
     if (s instanceof IframeMuxSession) muxActive++;
     totalEvents += s.stats.events;
@@ -732,6 +767,10 @@ function getStats() {
     shieldEscalations: serverStats.shieldEscalations,
     staticSnapshotsServed: serverStats.staticSnapshotsServed,
     staticSnapshotsCached: staticSnapshotCache.size,
+    authPoolActive,
+    anonPoolActive,
+    maxHotPerUser: MAX_HOT_PER_USER,
+    dosGuard: dosGuard.stats(),
   };
 }
 
@@ -834,6 +873,9 @@ const server = http.createServer((req, res) => {
       `arche_blink_ksm_saved_bytes ${Math.round(st.ksmSavedMB * 1048576)}`,
       `arche_blink_pressure_mode ${st.pressureMode ? 1 : 0}`,
       `arche_blink_js_blocked_total ${st.jsBlocked}`,
+      `arche_blink_ws_unauth_blocked_total ${st.dosGuard.wsRejectedUnauth + st.dosGuard.wsRejectedBadTicket}`,
+      `arche_blink_wake_storm_blocked_total ${st.dosGuard.wakeStormBlockedSid + st.dosGuard.wakeStormBlockedIp}`,
+      `arche_blink_anon_evictions_total ${st.dosGuard.anonPoolEvictions}`,
       `arche_blink_avg_compute_us ${st.avgServerUs}`,
       '',
     ].join('\n'));
@@ -849,8 +891,12 @@ const server = http.createServer((req, res) => {
 
   if (p === '/split/static' || p === '/rbi/static') {
     let sid = parseSid(req.headers.cookie);
-    const needCookie = !sid;
-    if (!sid) sid = crypto.randomBytes(16).toString('hex');
+    let setCookieVal = '';
+    if (!sid) {
+      const minted = dosGuard.mintSignedSid();
+      sid = minted.sid;
+      setCookieVal = minted.cookieValue;
+    }
     const targetP = u.searchParams.get('path') || '/';
     const lazy = u.searchParams.get('lazy') !== '0';
     buildStaticCleanSnapshot(site, targetP, sid, lazy).then((htmlBuf) => {
@@ -861,7 +907,7 @@ const server = http.createServer((req, res) => {
         'x-content-type-options': 'nosniff',
         'x-arche-tier': 'L0-static-clean',
       };
-      if (needCookie) hdrs['set-cookie'] = `split_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200`;
+      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
     }).catch((err) => {
@@ -933,6 +979,8 @@ const server = http.createServer((req, res) => {
   }
 
   let sid = parseSid(req.headers.cookie);
+  let setCookieVal = '';
+  const clientIp = dosGuard.extractClientIp(req);
   const { wafAction, wafRiskScore } = parseWafDecision(req, u);
   if (wafAction === 'block') {
     res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
@@ -943,9 +991,12 @@ const server = http.createServer((req, res) => {
   const shouldServeL0 = wafAction === 'static'
     || (L0_LAZY_PUBLIC && req.method === 'GET' && !hasAuth && wafAction !== 'rbi' && wafAction !== 'shield' && wafRiskScore < WAF_RISK_SHIELD_THRESHOLD);
   if (shouldServeL0) {
-    const needCookie = !sid;
-    const l0Sid = sid || crypto.randomBytes(16).toString('hex');
-    buildStaticCleanSnapshot(site, p + u.search, l0Sid, true).then((htmlBuf) => {
+    if (!sid) {
+      const minted = dosGuard.mintSignedSid();
+      sid = minted.sid;
+      setCookieVal = minted.cookieValue;
+    }
+    buildStaticCleanSnapshot(site, p + u.search, sid, true).then((htmlBuf) => {
       const hdrs = {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
@@ -953,7 +1004,7 @@ const server = http.createServer((req, res) => {
         'x-content-type-options': 'nosniff',
         'x-arche-tier': 'L0-static-clean',
       };
-      if (needCookie) hdrs['set-cookie'] = `split_sid=${l0Sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200`;
+      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
     }).catch(() => {
@@ -970,11 +1021,14 @@ const server = http.createServer((req, res) => {
     'x-arche-tier': (wafAction === 'shield' || wafRiskScore >= WAF_RISK_SHIELD_THRESHOLD) ? 'L2-xuying-shield' : 'L1-true-blink',
   };
   if (!sid) {
-    sid = crypto.randomBytes(16).toString('hex');
-    hdrs['set-cookie'] = `split_sid=${sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200`;
+    const minted = dosGuard.mintSignedSid();
+    sid = minted.sid;
+    setCookieVal = minted.cookieValue;
+    hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
   }
+  const wsTicket = dosGuard.mintWsTicket(sid, site.id, clientIp);
   res.writeHead(200, hdrs);
-  res.end(buildShellHtml(sid, wafRiskScore, wafAction));
+  res.end(buildShellHtml(sid, wafRiskScore, wafAction, wsTicket));
 });
 
 const wss = new WebSocketServer({
@@ -993,12 +1047,101 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  let liveHot = 0;
-  for (const s of activeSessions) if (s.state !== 'cold') liveHot++;
-  if (liveHot >= MAX_ACTIVE_SESSIONS) {
-    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+
+  // Layer 1 Anti-DoS: Strict HMAC-signed split_sid or short-lived ws_ticket enforcement (0ms, 0MB, 0 Chrome!)
+  const auth = dosGuard.authorizeWsUpgrade(req, u, site.id);
+  if (!auth.ok) {
+    recordSecurityAlert({ type: 'ws_unauth_blocked', reason: auth.reason, ip: auth.clientIp, site: site.id });
+    socket.write(
+      `HTTP/1.1 ${auth.status || 403} Forbidden\r\n`
+      + `X-RBI-Challenge-Required: ${auth.reason}\r\n`
+      + 'Cache-Control: no-store\r\n'
+      + 'Connection: close\r\n\r\n'
+    );
     socket.destroy();
     return;
+  }
+  const sid = auth.sid;
+  const clientIp = auth.clientIp;
+
+  // Layer 2 Anti-DoS: Cold-Wake & Tab-Thrash Token Bucket (defeats 50-tab Wake-Storm at 0 CPU!)
+  // Charges token ONLY when this sid is waking from cold dehydration OR thrashing past MAX_HOT_PER_USER!
+  const sameUserLiveNow = [];
+  let liveHot = 0;
+  let anonHotTotal = 0;
+  let anonHotThisIp = 0;
+  for (const s of activeSessions) {
+    if (s.closed || s.state === 'cold') continue;
+    liveHot++;
+    if (!s.isAuthenticated) {
+      anonHotTotal++;
+      if (s.clientIp === clientIp) anonHotThisIp++;
+    }
+    if (s.sid === sid) sameUserLiveNow.push(s);
+  }
+  const isWakeOrThrash = dosGuard.hasRecentColdEviction(sid) || (MAX_HOT_PER_USER > 0 && sameUserLiveNow.length >= MAX_HOT_PER_USER);
+  if (isWakeOrThrash) {
+    const wakeGate = dosGuard.consumeColdWake(sid, clientIp);
+    if (!wakeGate.ok) {
+      recordSecurityAlert({ type: 'wake_storm_blocked', scope: wakeGate.scope, sid: sid.slice(0, 12), ip: clientIp, site: site.id, retryAfterSec: wakeGate.retryAfterSec });
+      socket.write(
+        'HTTP/1.1 429 Too Many Requests\r\n'
+        + `X-RBI-Challenge-Required: ${wakeGate.reason}\r\n`
+        + `Retry-After: ${wakeGate.retryAfterSec}\r\n`
+        + 'Cache-Control: no-store\r\n'
+        + 'Connection: close\r\n\r\n'
+      );
+      socket.destroy();
+      return;
+    }
+  }
+
+  // Layer 3 Anti-DoS: Smart Dual-Pool Admission (80% reserved for authenticated users + per-IP anon cap!)
+  const credLocalSync = stateStore.getSync(site.id, sid);
+  const isAuthenticated = Boolean(
+    (credLocalSync && (credLocalSync.realToken || (credLocalSync.cookies && credLocalSync.cookies.size > 0)))
+    || String(req.headers['x-rbi-trust'] || '').toLowerCase() === 'auth'
+  );
+  const anonSoftLimit = Math.max(4, Math.floor(MAX_ACTIVE_SESSIONS * (1 - dosGuard.authPoolReserveRatio)));
+
+  if (!isAuthenticated) {
+    if (anonHotThisIp >= dosGuard.maxAnonHotPerIp) {
+      dosGuard.recordAnonIpCap();
+      recordSecurityAlert({ type: 'anon_ip_cap_blocked', ip: clientIp, anonHotThisIp, site: site.id });
+      socket.write(
+        'HTTP/1.1 429 Too Many Requests\r\n'
+        + 'X-RBI-Challenge-Required: anon_ip_flood\r\n'
+        + 'Retry-After: 10\r\n'
+        + 'Cache-Control: no-store\r\n'
+        + 'Connection: close\r\n\r\n'
+      );
+      socket.destroy();
+      return;
+    }
+    if (liveHot >= MAX_ACTIVE_SESSIONS || (liveHot >= Math.floor(MAX_ACTIVE_SESSIONS * 0.85) && anonHotTotal >= anonSoftLimit)) {
+      dosGuard.recordAnonRejected();
+      socket.write(
+        'HTTP/1.1 503 Service Unavailable\r\n'
+        + 'X-RBI-Pool-Saturated: anon\r\n'
+        + 'Retry-After: 5\r\n'
+        + 'Connection: close\r\n\r\n'
+      );
+      socket.destroy();
+      return;
+    }
+  } else if (liveHot >= MAX_ACTIVE_SESSIONS) {
+    // Authenticated business user arrives at full capacity -> evict oldest anonymous session to honor 80% auth SLA!
+    const oldestAnon = [...activeSessions]
+      .filter((s) => !s.closed && s.state !== 'cold' && !s.isAuthenticated)
+      .sort((a, b) => a.lastActivityAt - b.lastActivityAt)[0];
+    if (oldestAnon) {
+      dosGuard.recordAnonEviction();
+      oldestAnon.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
+    } else {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
   }
 
   let useMux = ISOLATION_MODE === 'iframe-mux' && !muxIncompatibleOrigins.has(site.origin);
@@ -1022,7 +1165,6 @@ server.on('upgrade', (req, socket, head) => {
     shard = picked.shard;
   }
 
-  const sid = parseSid(req.headers.cookie) || crypto.randomBytes(16).toString('hex');
   if (socket && typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
 
   wss.handleUpgrade(req, socket, head, async (ws) => {
@@ -1039,6 +1181,7 @@ server.on('upgrade', (req, socket, head) => {
       if (shard) shard.active = Math.max(0, shard.active - 1);
       return;
     }
+    const isAuthLoaded = isAuthenticated || Boolean(credStore && (credStore.realToken || (credStore.cookies && credStore.cookies.size > 0)));
 
     const startPath = u.searchParams.get('path') || '/';
     const w = Number(u.searchParams.get('w')) || 1280;
@@ -1072,6 +1215,8 @@ server.on('upgrade', (req, socket, head) => {
       sid,
       siteId: site.id,
       tabId,
+      clientIp,
+      isAuthenticated: isAuthLoaded,
       credStore,
       stateStore,
       phantomCipher: phCipher,
@@ -1080,6 +1225,12 @@ server.on('upgrade', (req, socket, head) => {
       aiShieldLevel,
       wafRiskScore: wsRisk,
       onSecurityAlert: recordSecurityAlert,
+      onColdEvict: (evSid) => dosGuard.markColdEviction(evSid),
+      onBeforeColdWake: (wSid, wIp) => dosGuard.consumeColdWake(wSid, wIp),
+      onRateLimited: (gate) => {
+        recordSecurityAlert({ type: 'wake_storm_blocked', scope: gate.scope, sid: sid.slice(0, 12), ip: clientIp, site: site.id, retryAfterSec: gate.retryAfterSec });
+        setTimeout(() => { if (ws.readyState === 1) ws.close(4429, gate.reason || 'wake_storm'); }, 40);
+      },
       w, h,
       acceptLanguage,
       onSend: (buf) => { if (ws.readyState === 1) ws.send(buf, { binary: true }); },

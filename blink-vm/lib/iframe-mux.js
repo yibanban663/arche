@@ -12,6 +12,8 @@
 const http = require('node:http');
 const https = require('node:https');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { OP, encodePacket } = require('./protocol');
 const { parseImageDimensions, makeStubSvg } = require('./img-header');
@@ -66,6 +68,7 @@ class IframeMuxHost {
     this.slots = new Map();          // slotId -> IframeMuxSession
     this.frameIdToSlot = new Map();  // CDP frameId -> IframeMuxSession
     this.parentFrameMap = new Map(); // childFrameId -> parentFrameId
+    this.lastActiveSlot = null;      // tracks latest interacting slot for dialog attribution
     this.peakSlots = 0;
   }
 
@@ -148,7 +151,7 @@ class IframeMuxHost {
       setTimeout(() => {
         if (slot.closed || slot.state !== 'hot' || slot._navGen !== gen) return;
         slot.startSnapshot().catch(() => {});
-      }, 320);
+      }, 90);
     });
 
     // Detect origin frame-busting (if an iframe attempts to navigate window.top!)
@@ -159,8 +162,17 @@ class IframeMuxHost {
       }
     });
 
+    // Forward native alert/confirm/prompt dialogs to the triggering slot without deadlocking the shared host!
     this.page.on('dialog', async (dialog) => {
-      try { await dialog.accept(); } catch (e) {}
+      try {
+        const target = (this.lastActiveSlot && !this.lastActiveSlot.closed)
+          ? this.lastActiveSlot
+          : (this.slots.size === 1 ? this.slots.values().next().value : null);
+        if (target) {
+          target.sendOps([[OP.DIALOG, dialog.type(), dialog.message(), dialog.defaultValue()]]);
+        }
+        await dialog.accept();
+      } catch (e) {}
     });
 
     // Inject ONE bridge script for ALL frames (top host + all multiplexed subframes!)
@@ -455,7 +467,24 @@ class IframeMuxHost {
         let done = false;
         const fin = () => { if (!done) { done = true; resolve(true); } };
         const timer = setTimeout(fin, 12000);
-        ifr.onload = () => { clearTimeout(timer); setTimeout(fin, 420); };
+        const smartWait = () => {
+          const t0 = performance.now();
+          const poll = () => {
+            if (done) return;
+            const elapsed = performance.now() - t0;
+            try {
+              const doc = ifr.contentDocument;
+              const b = doc && doc.body;
+              const populated = b && ((b.innerText || '').trim().length > 0 || b.querySelectorAll('img,svg,canvas,input,button,form,table').length > 0);
+              if (elapsed >= 280 || (populated && elapsed >= 55)) return fin();
+            } catch (e) {
+              if (elapsed >= 80) return fin();
+            }
+            setTimeout(poll, 25);
+          };
+          setTimeout(poll, 35);
+        };
+        ifr.onload = () => { clearTimeout(timer); smartWait(); };
         ifr.src = url;
       });
     }, slot.slotId, targetUrl);
@@ -500,6 +529,12 @@ class IframeMuxSession {
     this.siteId = opts.siteId || 'default';
     this.tabId = opts.tabId || (opts.sid + ':' + randomHex(4));
     this.slotId = 's_' + randomHex(6);
+    this.clientIp = String(opts.clientIp || 'unknown');
+    this.isAuthenticated = Boolean(opts.isAuthenticated);
+    this.onBeforeColdWake = typeof opts.onBeforeColdWake === 'function' ? opts.onBeforeColdWake : null;
+    this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
+    this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
+    this._tempFiles = [];
     this.host = opts.host;
     this.origin = this.host.origin;
     this.credStore = opts.credStore;
@@ -664,13 +699,30 @@ class IframeMuxSession {
     if (this.closed || this.state !== 'hot') return;
     this.state = 'warm';
     this.stats.warmFreezes++;
+    if (this.host.page && this.host.ready) {
+      await this.host.page.evaluate((slotId) => {
+        const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
+        if (w && typeof w.__archeSetFrozen === 'function') w.__archeSetFrozen(true);
+        const ifr = document.getElementById('arche_slot_' + slotId);
+        if (ifr) ifr.style.display = 'none';
+      }, this.slotId).catch(() => {});
+    }
     this.sendOps([[OP.META, { state: 'warm' }]]);
   }
 
   async warmWake() {
     if (this.closed || this.state !== 'warm') return;
+    const t0 = performance.now();
+    if (this.host.page && this.host.ready) {
+      await this.host.page.evaluate((slotId) => {
+        const ifr = document.getElementById('arche_slot_' + slotId);
+        if (ifr) ifr.style.display = '';
+        const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
+        if (w && typeof w.__archeSetFrozen === 'function') w.__archeSetFrozen(false);
+      }, this.slotId).catch(() => {});
+    }
     this.state = 'hot';
-    this.stats.warmWakeMs = 0.5;
+    this.stats.warmWakeMs = +(performance.now() - t0).toFixed(1);
     this.sendOps([[OP.META, { state: 'hot' }]]);
   }
 
@@ -678,6 +730,9 @@ class IframeMuxSession {
     if (this.closed || this.state === 'cold') return;
     const dropWs = Boolean(opts && opts.dropWs);
     this.state = 'cold';
+    if (this.onColdEvict) {
+      try { this.onColdEvict(this.sid, this.clientIp); } catch (e) {}
+    }
     if (this.stateStore) {
       await this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
     }
@@ -688,8 +743,36 @@ class IframeMuxSession {
     }
   }
 
-  async handleFileUpload() {
-    // File upload inside mux iframe falls back cleanly if needed
+  async handleFileUpload(inputNid, files) {
+    if (this.closed) return false;
+    if (this.state === 'warm') await this.warmWake();
+    if (this.state !== 'hot' || !this.host.cdp || !this.host.ready) return false;
+    this.lastActivityAt = Date.now();
+    const upDir = fs.mkdtempSync(path.join(os.tmpdir(), 'arche3-mux-up-'));
+    const paths = [];
+    for (const f of files) {
+      const safe = path.basename(String(f.name || 'upload.bin')).replace(/[^A-Za-z0-9._\u4e00-\u9fff-]/g, '_');
+      const tmp = path.join(upDir, safe);
+      fs.writeFileSync(tmp, f.body);
+      paths.push(tmp);
+      this._tempFiles.push(tmp);
+    }
+    this._tempFiles.push(upDir);
+    try {
+      await this.host.cdp.send('DOM.enable');
+      const slotLit = JSON.stringify(this.slotId);
+      const evalRes = await this.host.cdp.send('Runtime.evaluate', {
+        expression: `(function(){var w=window.__archeMuxFrames&&window.__archeMuxFrames.get(${slotLit});return w&&w.__archeGetNode?w.__archeGetNode(${Number(inputNid)}):null;})()`,
+        returnByValue: false,
+      });
+      if (evalRes && evalRes.result && evalRes.result.objectId) {
+        await this.host.cdp.send('DOM.setFileInputFiles', {
+          objectId: evalRes.result.objectId,
+          files: paths,
+        });
+        return true;
+      }
+    } catch (e) {}
     return false;
   }
 
@@ -708,6 +791,14 @@ class IframeMuxSession {
         this.lastActivityAt = Date.now();
         if (this.state === 'warm') await this.warmWake();
         else if (this.state === 'cold' && !this._waking) {
+          if (this.onBeforeColdWake) {
+            const gate = this.onBeforeColdWake(this.sid, this.clientIp);
+            if (gate && gate.ok === false) {
+              this.sendOps([[OP.META, { state: 'hibernated', challengeRequired: gate.reason || 'wake_storm', retryAfterSec: gate.retryAfterSec || 15 }]]);
+              if (this.onRateLimited) this.onRateLimited(gate);
+              return;
+            }
+          }
           this._waking = this.start(this.lastPath || '/').finally(() => { this._waking = null; });
           await this._waking;
         }
@@ -718,6 +809,14 @@ class IframeMuxSession {
     if (this.state === 'warm') await this.warmWake();
     else if (this.state === 'cold') {
       if (msg.t === 'scroll') return;
+      if (this.onBeforeColdWake) {
+        const gate = this.onBeforeColdWake(this.sid, this.clientIp);
+        if (gate && gate.ok === false) {
+          this.sendOps([[OP.META, { state: 'hibernated', challengeRequired: gate.reason || 'wake_storm', retryAfterSec: gate.retryAfterSec || 15 }]]);
+          if (this.onRateLimited) this.onRateLimited(gate);
+          return;
+        }
+      }
       if (!this._waking) {
         this._waking = this.start(this.lastPath || '/').finally(() => { this._waking = null; });
       }
@@ -725,6 +824,7 @@ class IframeMuxSession {
       return;
     }
     if (this.state !== 'hot' || !this.host.page) return;
+    this.host.lastActiveSlot = this;
 
     const t0 = process.hrtime.bigint();
     const seq = Number(msg.seq) || 0;
@@ -813,7 +913,10 @@ class IframeMuxSession {
     if (this.stateStore) {
       await this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
     }
+    if (this.host.lastActiveSlot === this) this.host.lastActiveSlot = null;
     await this.host.unmountSlot(this);
+    for (const f of this._tempFiles) { try { fs.rmSync(f, { recursive: true, force: true }); } catch (e) {} }
+    this._tempFiles = [];
   }
 }
 

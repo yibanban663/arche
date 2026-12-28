@@ -30,9 +30,18 @@
   var hibernatedDropped = false;
   var reconnectTimer = null;
   var hasInited = false;
+  var rateLimitedUntil = 0;
   var hudEl = null;
+  var noticeEl = null;
+  var showHud = false;
+  try {
+    showHud = (location.search.indexOf('__arche_hud=1') >= 0)
+      || (window.__ARCHE_SHOW_HUD__ === true)
+      || (typeof localStorage !== 'undefined' && localStorage.getItem('__arche_hud') === '1');
+  } catch (e) {}
 
   function ensureHud() {
+    if (!showHud) return null;
     if (hudEl && hudEl.isConnected) return hudEl;
     var existing = document.querySelector('[data-split-hud="1"]');
     if (existing) {
@@ -48,8 +57,24 @@
   }
   ensureHud();
 
+  function showNotice(text, autoHideMs) {
+    if (!noticeEl || !noticeEl.isConnected) {
+      noticeEl = document.createElement('div');
+      noticeEl.setAttribute('data-split-hud', '1');
+      noticeEl.style.cssText = 'position:fixed;left:50%;top:16px;transform:translateX(-50%);z-index:2147483647;padding:10px 18px;border-radius:10px;background:rgba(15,23,42,.92);color:#f8fafc;font:13px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.24);max-width:85vw;text-align:center;';
+      document.documentElement.appendChild(noticeEl);
+    }
+    noticeEl.textContent = String(text || '');
+    noticeEl.style.display = 'block';
+    if (autoHideMs > 0) {
+      setTimeout(function () { if (noticeEl) noticeEl.style.display = 'none'; }, autoHideMs);
+    }
+  }
+
   function updateHud() {
+    try { document.documentElement.dataset.archeState = lifeState; } catch (e) {}
     var h = ensureHud();
+    if (!h) return;
     if (shieldState === 'trapped') {
       h.textContent = '🛡️ 虚影 AI 蜜罐已触发 · 已切换高强度防御态';
       return;
@@ -252,6 +277,13 @@
     if (code === OP.META) {
       var m = op[1] || {};
       if (m.state) { lifeState = m.state; updateHud(); }
+      if (m.challengeRequired) {
+        var waitSec = Math.max(5, Number(m.retryAfterSec) || 15);
+        rateLimitedUntil = Date.now() + waitSec * 1000;
+        hibernatedDropped = true;
+        showNotice('检测到短时间高频切换标签页，请等待 ' + waitSec + ' 秒或刷新页面完成安全验证。', waitSec * 1000);
+        return;
+      }
       if (m.dropWs) {
         hibernatedDropped = true;
         if (ws && ws.readyState === 1) { try { ws.close(1000, 'idle-dehydrated'); } catch (e) {} }
@@ -264,6 +296,11 @@
           else history.replaceState({}, '', m.path);
         } catch (e) {}
       }
+      return;
+    }
+    if (code === OP.DIALOG) {
+      var msgText = String(op[2] || '').trim();
+      if (msgText) showNotice(msgText, 4500);
       return;
     }
     if (code === OP.CANVAS) { replayCanvas(op[1], op[2], op[3], op[4]); return; }
@@ -303,6 +340,7 @@
 
   function send(obj) {
     if (hibernatedDropped && obj && obj.t !== 'scroll') {
+      if (rateLimitedUntil && Date.now() < rateLimitedUntil) return;
       hibernatedDropped = false;
       connect();
       return;
@@ -443,8 +481,17 @@
   }, true);
   document.addEventListener('keydown', function (e) {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === 'Enter' || e.key === 'Escape' || e.key === 'Tab' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      send({ t: 'key', nid: nidOf(eventTargetOf(e)), k: e.key, c: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
+    var k = e.key;
+    var isNavOrEdit = (k === 'Enter' || k === 'Escape' || k === 'Tab' || k === 'Backspace' || k === 'Delete'
+      || k === 'Home' || k === 'End' || k === 'PageUp' || k === 'PageDown'
+      || k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight');
+    var hasMod = (e.ctrlKey || e.metaKey || e.altKey);
+    var tgt = eventTargetOf(e);
+    var inEditable = tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable);
+    // Keep browser-native Ctrl/Cmd+C/V/X/A inside text fields intact while forwarding app shortcuts (Ctrl+S/K/Z/Enter etc.)
+    var isNativeClipboard = inEditable && (e.ctrlKey || e.metaKey) && !e.altKey && /^[cvxa]$/i.test(k);
+    if (isNavOrEdit || (hasMod && !isNativeClipboard && k !== 'Control' && k !== 'Meta' && k !== 'Alt' && k !== 'Shift')) {
+      send({ t: 'key', nid: nidOf(tgt), k: k, c: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
     }
   }, true);
   window.addEventListener('popstate', function () {
@@ -457,6 +504,7 @@
     if (document.hidden) {
       send({ t: 'vis', hidden: true });
     } else if (hibernatedDropped) {
+      if (rateLimitedUntil && Date.now() < rateLimitedUntil) return;
       hibernatedDropped = false;
       connect();
     } else {
@@ -466,6 +514,7 @@
 
   function connect() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (rateLimitedUntil && Date.now() < rateLimitedUntil) return;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     var wafMeta = document.querySelector('meta[name="arche-waf"]');
@@ -476,6 +525,11 @@
       var ma = /act=([a-z0-9_-]+)/i.exec(c);
       if (mr) wafQs += '&risk=' + encodeURIComponent(mr[1]);
       if (ma) wafQs += '&act=' + encodeURIComponent(ma[1]);
+    }
+    var ticketMeta = document.querySelector('meta[name="arche-ws-ticket"]');
+    if (ticketMeta) {
+      var tk = String(ticketMeta.getAttribute('content') || '').trim();
+      if (tk) wafQs += '&t=' + encodeURIComponent(tk);
     }
     var url = proto + '//' + location.host + '/rbi/ws?path=' + encodeURIComponent(location.pathname + location.search) + '&w=' + window.innerWidth + '&h=' + window.innerHeight + wafQs;
     ws = new WebSocket(url);
@@ -495,20 +549,31 @@
         for (var i = 0; i < ops.length; i++) applyOp(ops[i]);
       }
     };
-    ws.onclose = function () {
+    ws.onclose = function (ev) {
+      if (ev && ev.code === 4429) {
+        hibernatedDropped = true;
+        lifeState = 'hibernated';
+        if (!rateLimitedUntil || Date.now() >= rateLimitedUntil) {
+          rateLimitedUntil = Date.now() + 15000;
+          showNotice('检测到短时间高频切换标签页，请稍后刷新页面完成安全验证。', 15000);
+        }
+        updateHud();
+        return;
+      }
       if (hibernatedDropped) {
         lifeState = 'hibernated';
         updateHud();
         return; // Zero idle WS connections until user clicks or returns to this tab!
       }
-      ensureHud().textContent = '⚡ Arche 3.0 真Blink裂脑 · 重连中...';
-      reconnectTimer = setTimeout(connect, 1200);
+      var h = ensureHud();
+      if (h) h.textContent = '⚡ Arche 3.3 真Blink裂脑 · 重连中...';
+      reconnectTimer = setTimeout(connect, 1500);
     };
   }
 
   window.__splitDebug = function () {
     return {
-      engine: 'arche-3.0-true-blink',
+      engine: 'arche-3.3-true-blink',
       nodes: nodeMap.size,
       lifeState: lifeState,
       lastServerUs: lastServerUs,

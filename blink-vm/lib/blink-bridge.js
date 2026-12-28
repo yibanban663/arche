@@ -82,6 +82,32 @@ function buildBlinkBridgeScript(opts) {
   var SKIP_TAGS = { SCRIPT: 1, NOSCRIPT: 1 };
 
   // 1. Keep animations, React/d3-zoom & ResizeObserver instantaneous under --enable-begin-frame-control (0 Skia raster!)
+  //    Plus real CPU pause (__archeSetFrozen) for Iframe-Mux warmFreeze() without losing JS state or form drafts!
+  var __archeFrozen = false;
+  var __archeDeferredRafs = [];
+  window.__archeSetFrozen = function (v) {
+    var next = Boolean(v);
+    if (__archeFrozen === next) return;
+    __archeFrozen = next;
+    if (!__archeFrozen && __archeDeferredRafs.length) {
+      var pending = __archeDeferredRafs.slice();
+      __archeDeferredRafs.length = 0;
+      for (var i = 0; i < pending.length; i++) {
+        try { pending[i](performance.now()); } catch (e) {}
+      }
+    }
+  };
+  if (MUX_MODE && typeof window.setInterval === 'function') {
+    var _origSetInterval = window.setInterval.bind(window);
+    window.setInterval = function (fn, delay) {
+      var args = Array.prototype.slice.call(arguments, 2);
+      if (typeof fn !== 'function') return _origSetInterval.apply(window, arguments);
+      return _origSetInterval(function () {
+        if (__archeFrozen) return;
+        return fn.apply(this, args);
+      }, delay);
+    };
+  }
   if (USE_RAF_POLY) {
     var rafId = 1;
     var rafMap = new Map();
@@ -89,6 +115,10 @@ function buildBlinkBridgeScript(opts) {
       var id = rafId++;
       var tid = setTimeout(function () {
         rafMap.delete(id);
+        if (__archeFrozen) {
+          if (__archeDeferredRafs.length < 32) __archeDeferredRafs.push(cb);
+          return;
+        }
         try { cb(performance.now()); } catch (e) {}
       }, 16);
       rafMap.set(id, tid);

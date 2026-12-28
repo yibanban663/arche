@@ -245,11 +245,30 @@ async function spawnArcheNode(envOverrides) {
   };
 }
 
+// Helper: obtain a real server-signed split_sid cookie from HTML shell (just like a real browser!)
+async function mintShellCookie(port, headers = {}) {
+  const r = await httpReq(port, '/', { headers });
+  const sc = r.headers['set-cookie'];
+  const arr = Array.isArray(sc) ? sc : (sc ? [sc] : []);
+  for (const line of arr) {
+    const m = /^split_sid=([^;]+)/.exec(line);
+    if (m) return m[1];
+  }
+  return '';
+}
+
 // Helper: open a headless WS client to an Arche server and collect decoded DOM text
 async function wsSnapshot(port, opts = {}) {
   const wsPath = opts.wsPath || '/rbi/ws?path=' + encodeURIComponent(opts.pagePath || '/') + '&w=1280&h=800';
   const headers = Object.assign({}, opts.headers || {});
-  if (opts.sid) headers.Cookie = `split_sid=${opts.sid}`;
+  if (opts.rawCookie) {
+    headers.Cookie = opts.rawCookie;
+  } else if (opts.sidCookie) {
+    headers.Cookie = `split_sid=${opts.sidCookie}`;
+  } else if (!opts.noAuth) {
+    const sc = await mintShellCookie(port, opts.headers || {});
+    if (sc) headers.Cookie = `split_sid=${sc}`;
+  }
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`, { headers });
     const texts = [];
@@ -284,7 +303,10 @@ async function wsSnapshot(port, opts = {}) {
     ws.on('error', (err) => { clearTimeout(timer); reject(err); });
     ws.on('unexpected-response', (req, res) => {
       clearTimeout(timer);
-      reject(new Error('HTTP_' + res.statusCode));
+      const err = new Error('HTTP_' + res.statusCode);
+      err.statusCode = res.statusCode;
+      err.headers = res.headers;
+      reject(err);
     });
   });
 }
@@ -352,11 +374,11 @@ async function wsSnapshot(port, opts = {}) {
     }
 
     // 1.4 Verify Host-based multi-site routing on ONE Arche instance simultaneously
-    const snapA = await wsSnapshot(node1.port, { headers: { Host: 'alpha.local' }, sid: 'aaaa1111bbbb2222cccc3333' });
+    const snapA = await wsSnapshot(node1.port, { headers: { Host: 'alpha.local' } });
     assert(snapA.allText().includes('AlphaCorp Portal'), 'Host: alpha.local rendered Origin A (AlphaCorp)');
     snapA.ws.close();
 
-    const snapB = await wsSnapshot(node1.port, { headers: { Host: 'beta.local' }, sid: 'bbbb1111cccc2222dddd3333' });
+    const snapB = await wsSnapshot(node1.port, { headers: { Host: 'beta.local' } });
     assert(snapB.allText().includes('BetaBank Portal'), 'Host: beta.local rendered Origin B (BetaBank) on same Arche instance');
     snapB.ws.close();
 
@@ -368,7 +390,6 @@ async function wsSnapshot(port, opts = {}) {
         'X-RBI-Origin': 'http://shop.nonexistent-waf-domain.invalid',
         'X-RBI-Upstream': `127.0.0.1:${originB.port}`,
       },
-      sid: 'cccc1111dddd2222eeee3333',
     });
     assert(snapHdr.allText().includes('BetaBank Portal'), 'X-RBI-Origin + X-RBI-Upstream TCP-pinning dials real backend IP directly with 0 DNS / 0 WAF loop');
     snapHdr.ws.close();
@@ -384,10 +405,10 @@ async function wsSnapshot(port, opts = {}) {
     // =========================================================================
     // Open TWO different users (Alice & Bob) simultaneously on deny.local (which sends X-Frame-Options: DENY!)
     // Both share the EXACT SAME single IframeMuxHost (1 WebContents, 1 CDP Session)!
-    const sidAlice = 'a11ce0000000000000000001';
-    const sidBob = 'b0b000000000000000000002';
-    const alice = await wsSnapshot(node1.port, { headers: { Host: 'deny.local' }, sid: sidAlice, pagePath: '/?u=alice' });
-    const bob = await wsSnapshot(node1.port, { headers: { Host: 'deny.local' }, sid: sidBob, pagePath: '/?u=bob' });
+    const sidAliceCookie = await mintShellCookie(node1.port, { Host: 'deny.local' });
+    const sidBobCookie = await mintShellCookie(node1.port, { Host: 'deny.local' });
+    const alice = await wsSnapshot(node1.port, { headers: { Host: 'deny.local' }, sidCookie: sidAliceCookie, pagePath: '/?u=alice' });
+    const bob = await wsSnapshot(node1.port, { headers: { Host: 'deny.local' }, sidCookie: sidBobCookie, pagePath: '/?u=bob' });
 
     assert(alice.allText().includes('FrameDenyApp Portal'), 'Iframe-Mux stripped X-Frame-Options: DENY & rendered Alice');
     assert(bob.allText().includes('FrameDenyApp Portal'), 'Iframe-Mux rendered Bob inside SAME Host WebContents');
@@ -429,8 +450,8 @@ async function wsSnapshot(port, opts = {}) {
     const rStats = redis.stats();
     assert(rStats.setCount >= 1 && rStats.keys >= 1, `Node 1 persisted dehydrated session to Redis (keys=${rStats.keys}, sets=${rStats.setCount})`);
 
-    // Now Alice reconnects with the SAME split_sid to Node 2 (a completely separate OS process!)
-    const aliceNode2 = await wsSnapshot(node2.port, { headers: { Host: 'deny.local' }, sid: sidAlice, pagePath: '/page2.htm' });
+    // Now Alice reconnects with the SAME signed split_sid to Node 2 (both nodes share ADMIN_SECRET as cookie secret!)
+    const aliceNode2 = await wsSnapshot(node2.port, { headers: { Host: 'deny.local' }, sidCookie: sidAliceCookie, pagePath: '/page2.htm' });
     await new Promise((r) => setTimeout(r, 400));
     const n2Text = aliceNode2.allText();
     assert(n2Text.includes('USER:alice') && n2Text.includes('LS:SECRET_alice'),
@@ -474,12 +495,57 @@ async function wsSnapshot(port, opts = {}) {
     await page.setExtraHTTPHeaders({ 'X-RBI-Site': 'alpha.local' });
     await page.click('#btn-read');
     await page.waitForFunction(() => {
-      const hud = document.querySelector('[data-split-hud="1"]');
-      return hud && hud.textContent && hud.textContent.includes('Arche 3.3');
+      return window.__splitDebug && window.__splitDebug().ready === true && document.documentElement.dataset.archeState === 'hot';
     }, { timeout: 15000 });
-    assert(wsOpenedCount >= 1, `Clicking on L0 page auto-upgraded seamlessly to live Arche 3.3 Blink (wsOpened=${wsOpenedCount})`);
+    const hudHiddenByDefault = await page.evaluate(() => !document.querySelector('[data-split-hud="1"]'));
+    assert(wsOpenedCount >= 1 && hudHiddenByDefault, `Clicking on L0 page auto-upgraded seamlessly to live Arche 3.3 Blink with clean zero-HUD UI (wsOpened=${wsOpenedCount})`);
 
-    console.log('\n🎉 ALL 4 ARCHE 3.3 E2E SUITES PASSED 100%! 🎉\n');
+    // =========================================================================
+    console.log('\n=== [Suite 5] 3-Layer Anti-DoS & 50-Tab Wake-Storm Defense ===');
+    // =========================================================================
+    // 5.1 Raw unauthenticated WS without signed cookie or ws_ticket -> 403 Forbidden (0 Chrome!)
+    let unauthErr = null;
+    try { await wsSnapshot(node1.port, { headers: { Host: 'alpha.local' }, noAuth: true }); } catch (e) { unauthErr = e; }
+    assert(unauthErr && unauthErr.statusCode === 403 && unauthErr.headers['x-rbi-challenge-required'] === 'ws_unauth',
+      'Raw unauthenticated /rbi/ws rejected with 403 + X-RBI-Challenge-Required: ws_unauth');
+
+    // 5.2 Forged / unsigned split_sid cookie -> 403 Forbidden!
+    let forgedErr = null;
+    try { await wsSnapshot(node1.port, { headers: { Host: 'alpha.local' }, rawCookie: 'split_sid=deadbeef0000111122223333.0000000000000000' }); } catch (e) { forgedErr = e; }
+    assert(forgedErr && forgedErr.statusCode === 403 && forgedErr.headers['x-rbi-challenge-required'] === 'tampered_sid',
+      'Tampered split_sid cookie rejected with 403 + X-RBI-Challenge-Required: tampered_sid');
+
+    // 5.3 50-Tab Wake-Storm Attack using a real signed cookie -> blocked at 429 X-RBI-Challenge-Required: wake_storm!
+    const attackerCookie = await mintShellCookie(node1.port, { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.77' });
+    const openSockets = [];
+    let blocked429 = 0;
+    let sawWakeHeader = false;
+    for (let i = 0; i < 15; i++) {
+      try {
+        const s = await wsSnapshot(node1.port, {
+          headers: { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.77' },
+          sidCookie: attackerCookie,
+          pagePath: '/?tab=' + i,
+        });
+        openSockets.push(s.ws);
+      } catch (e) {
+        if (e.statusCode === 429) {
+          blocked429++;
+          if (e.headers && String(e.headers['x-rbi-challenge-required'] || '').includes('wake_storm')) {
+            sawWakeHeader = true;
+          }
+        }
+      }
+    }
+    for (const sock of openSockets) { try { sock.close(); } catch (e) {} }
+    assert(blocked429 >= 6 && sawWakeHeader,
+      `Multi-tab Wake-Storm blocked (${blocked429}/15 requests stopped with 429 + X-RBI-Challenge-Required: wake_storm at 0 CPU)`);
+
+    const dosStats = JSON.parse((await httpReq(node1.port, '/rbi/stats')).body).dosGuard;
+    assert(dosStats.wsRejectedUnauth >= 2 && dosStats.wakeStormBlockedSid >= 6,
+      `Telemetry verified: wsRejectedUnauth=${dosStats.wsRejectedUnauth}, wakeStormBlockedSid=${dosStats.wakeStormBlockedSid}`);
+
+    console.log('\n🎉 ALL 5 ARCHE 3.3 E2E + ANTI-DOS SUITES PASSED 100%! 🎉\n');
   } finally {
     if (browser) await browser.close().catch(() => {});
     if (node1) await node1.kill().catch(() => {});

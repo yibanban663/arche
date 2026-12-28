@@ -67,6 +67,11 @@ class TrueBlinkSession {
     this.sid = opts.sid;
     this.siteId = opts.siteId || 'default';
     this.tabId = opts.tabId || opts.sid;
+    this.clientIp = String(opts.clientIp || 'unknown');
+    this.isAuthenticated = Boolean(opts.isAuthenticated);
+    this.onBeforeColdWake = typeof opts.onBeforeColdWake === 'function' ? opts.onBeforeColdWake : null;
+    this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
+    this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
     this.origin = String(opts.origin || 'http://10.1.1.192').replace(/\/+$/, '');
     this.originObj = new URL(this.origin);
     this.upstreamHost = String(opts.upstreamHost || '');
@@ -517,18 +522,18 @@ class TrueBlinkSession {
       this._hadFullDocNav = true;
       const gen = ++this._navGen;
       const pageRef = this.page;
-      setTimeout(() => {
+      this._waitSmartSettle(pageRef, 220).then(() => {
         if (this.closed || this.state !== 'hot' || this.page !== pageRef || this._navGen !== gen) return;
-        pageRef.evaluate(() => {
+        return pageRef.evaluate(() => {
           if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
-        }).catch(() => {});
-      }, 350);
+        });
+      }).catch(() => {});
     });
 
-    // 5. Navigate real Blink to origin & wait for initial mount
+    // 5. Navigate real Blink to origin & wait for smart DOM settle (no fixed 550ms sleep!)
     await this.page.goto(this.origin + startPath, { waitUntil: 'domcontentloaded', timeout: 25000 });
     if (this.closed) return;
-    await new Promise((r) => setTimeout(r, 550));
+    await this._waitSmartSettle(this.page, 320);
     if (this.closed) return;
 
     // Emit initial DOM + ShadowDOM + CSS-in-JS snapshot & start live MutationObserver
@@ -547,6 +552,31 @@ class TrueBlinkSession {
       }
     }
     this.state = 'hot';
+  }
+
+  // Smart paint settle: resolves in ~50-80ms for SSR/ready pages, waits up to maxMs ONLY if CSR root is still mounting!
+  async _waitSmartSettle(pageRef, maxMs = 320) {
+    if (!pageRef || this.closed) return;
+    try {
+      await pageRef.evaluate((budgetMs) => new Promise((resolve) => {
+        const start = performance.now();
+        const isPopulated = () => {
+          const b = document.body;
+          if (!b) return false;
+          const txt = (b.innerText || '').trim();
+          if (txt.length > 0) return true;
+          return b.querySelectorAll('img,svg,canvas,input,button,form,table,iframe').length > 0;
+        };
+        const check = () => {
+          const elapsed = performance.now() - start;
+          if (elapsed >= budgetMs) return resolve();
+          if (document.readyState === 'complete' && isPopulated() && elapsed >= 45) return resolve();
+          if (isPopulated() && elapsed >= 90) return resolve();
+          setTimeout(check, 25);
+        };
+        setTimeout(check, 35);
+      }), maxMs);
+    } catch (e) {}
   }
 
   // Tier-2 Warm Freeze: Critical Blink Memory Purge + GC + Frozen lifecycle + Linux SIGSTOP
@@ -591,6 +621,9 @@ class TrueBlinkSession {
       try { process.kill(this.rendererPid, 'SIGCONT'); } catch (e) {}
     }
     this.state = 'cold';
+    if (this.onColdEvict) {
+      try { this.onColdEvict(this.sid, this.clientIp); } catch (e) {}
+    }
     if (this.stateStore) {
       await this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
     }
@@ -672,6 +705,14 @@ class TrueBlinkSession {
         this.lastActivityAt = Date.now();
         if (this.state === 'warm') await this.warmWake();
         else if (this.state === 'cold' && !this._waking) {
+          if (this.onBeforeColdWake) {
+            const gate = this.onBeforeColdWake(this.sid, this.clientIp);
+            if (gate && gate.ok === false) {
+              this.sendOps([[OP.META, { state: 'hibernated', challengeRequired: gate.reason || 'wake_storm', retryAfterSec: gate.retryAfterSec || 15 }]]);
+              if (this.onRateLimited) this.onRateLimited(gate);
+              return;
+            }
+          }
           this._waking = this.start(this.lastPath || '/').finally(() => { this._waking = null; });
           await this._waking;
         }
@@ -684,6 +725,14 @@ class TrueBlinkSession {
       await this.warmWake();
     } else if (this.state === 'cold') {
       if (msg.t === 'scroll') return;
+      if (this.onBeforeColdWake) {
+        const gate = this.onBeforeColdWake(this.sid, this.clientIp);
+        if (gate && gate.ok === false) {
+          this.sendOps([[OP.META, { state: 'hibernated', challengeRequired: gate.reason || 'wake_storm', retryAfterSec: gate.retryAfterSec || 15 }]]);
+          if (this.onRateLimited) this.onRateLimited(gate);
+          return;
+        }
+      }
       if (!this._waking) {
         this._waking = this.start(this.lastPath || '/login').finally(() => { this._waking = null; });
       }

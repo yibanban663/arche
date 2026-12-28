@@ -8,11 +8,19 @@
     if (upgraded) return;
     upgraded = true;
     window.__archeL0UpgradeHint = actionHint || null;
-    var hud = document.createElement('div');
-    hud.setAttribute('data-split-hud', '1');
-    hud.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;padding:6px 12px;border-radius:999px;background:rgba(15,23,42,.88);color:#f8fafc;font:12px/1.2 system-ui,sans-serif;pointer-events:none;';
-    hud.textContent = '⚡ L0 静态页 ──► 正在毫秒级升级至 Arche 3.3 活体隔离...';
-    document.documentElement.appendChild(hud);
+    var showHud = false;
+    try {
+      showHud = (location.search.indexOf('__arche_hud=1') >= 0)
+        || (window.__ARCHE_SHOW_HUD__ === true)
+        || (typeof localStorage !== 'undefined' && localStorage.getItem('__arche_hud') === '1');
+    } catch (e) {}
+    if (showHud) {
+      var hud = document.createElement('div');
+      hud.setAttribute('data-split-hud', '1');
+      hud.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;padding:6px 12px;border-radius:999px;background:rgba(15,23,42,.88);color:#f8fafc;font:12px/1.2 system-ui,sans-serif;pointer-events:none;';
+      hud.textContent = '⚡ L0 静态页 ──► 正在毫秒级升级至 Arche 3.3 活体隔离...';
+      document.documentElement.appendChild(hud);
+    }
     var s = document.createElement('script');
     s.src = '/rbi-split.js';
     s.defer = true;
