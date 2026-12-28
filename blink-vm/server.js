@@ -117,6 +117,7 @@ const activeSessions = new Set();
 const pendingDownloads = new Map();
 const assetCache = new Map();
 const staticSnapshotCache = new Map(); // `${siteId}:${path}` -> { html, at }
+const staticSnapshotInflight = new Map(); // `${siteId}:${path}` -> Promise<string> (single-flight coalescing!)
 const securityAlerts = []; // ring buffer (last 200 WAF/Xuying alerts)
 const serverStats = {
   jsBlocked: 0, assetsServed: 0, totalConnections: 0, uploadsTotal: 0, pressureMode: false,
@@ -193,61 +194,71 @@ async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade =
   if (cached && (Date.now() - cached.at) < STATIC_SNAPSHOT_TTL_MS) {
     baseHtml = cached.html;
   } else {
-    const slot = pickBrowserSlot();
-    if (!slot) throw new Error('no browser pool ready');
-    const ctx = await slot.browser.createBrowserContext();
-    try {
-      const page = await ctx.newPage();
-      await page.setViewport({ width: 1280, height: 800 });
-      await page.setRequestInterception(true);
-      page.on('request', (rq) => {
-        const rt = rq.resourceType();
-        if (rt === 'image' || rt === 'font' || rt === 'media') return rq.abort().catch(() => {});
-        rq.continue().catch(() => {});
-      });
-      await page.goto(site.origin + cleanPath, { waitUntil: 'domcontentloaded', timeout: 20000 });
-      await new Promise((r) => setTimeout(r, 450));
-      baseHtml = await page.evaluate((originStr, assetPrefix) => {
-        const o = new URL(originStr);
-        const mPfx = (assetPrefix || '/rbi') + '/m';
-        const xPfx = (assetPrefix || '/rbi') + '/x/';
-        const toB64 = (s) => { try { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } };
-        const rwUrl = (raw) => {
-          const p = String(raw || '').trim();
-          if (!p || p.startsWith('/m/') || p.startsWith('/x/') || p.startsWith(mPfx + '/') || p.startsWith(xPfx) || /^(?:data:|blob:|#|mailto:|tel:)/i.test(p)) return p;
-          try {
-            const u = new URL(p, location.href);
-            if (u.origin === o.origin) return mPfx + u.pathname + u.search;
-            if (u.protocol === 'http:' || u.protocol === 'https:') return xPfx + toB64(u.href);
-          } catch (e) {}
-          return p;
-        };
-        document.querySelectorAll('script,noscript,iframe,frame,object,embed,link[rel="modulepreload"],link[rel="manifest"]').forEach((el) => el.remove());
-        document.querySelectorAll('*').forEach((el) => {
-          for (const a of Array.from(el.attributes)) {
-            const k = a.name.toLowerCase();
-            if (k.startsWith('on') || ((k === 'href' || k === 'src' || k === 'action') && /^\s*(?:javascript|vbscript):/i.test(a.value))) {
-              el.removeAttribute(a.name);
-              continue;
-            }
-            if (k === 'src' || k === 'poster') el.setAttribute(a.name, rwUrl(a.value));
-            else if (k === 'srcset') el.setAttribute(a.name, a.value.split(',').map((pt) => { const t = pt.trim(); const sp = t.search(/\s/); return sp < 0 ? rwUrl(t) : rwUrl(t.slice(0, sp)) + t.slice(sp); }).join(', '));
-            else if (k === 'href' && el.tagName === 'LINK') el.setAttribute(a.name, rwUrl(a.value));
-            else if (k === 'href' && el.tagName === 'A') {
+    let inflight = staticSnapshotInflight.get(cacheKey);
+    if (!inflight) {
+      inflight = (async () => {
+        const slot = pickBrowserSlot();
+        if (!slot) throw new Error('no browser pool ready');
+        const ctx = await slot.browser.createBrowserContext();
+        try {
+          const page = await ctx.newPage();
+          await page.setViewport({ width: 1280, height: 800 });
+          await page.setRequestInterception(true);
+          page.on('request', (rq) => {
+            const rt = rq.resourceType();
+            if (rt === 'image' || rt === 'font' || rt === 'media') return rq.abort().catch(() => {});
+            rq.continue().catch(() => {});
+          });
+          await page.goto(site.origin + cleanPath, { waitUntil: 'domcontentloaded', timeout: 20000 });
+          await new Promise((r) => setTimeout(r, 320));
+          const rendered = await page.evaluate((originStr, assetPrefix) => {
+            const o = new URL(originStr);
+            const mPfx = (assetPrefix || '/rbi') + '/m';
+            const xPfx = (assetPrefix || '/rbi') + '/x/';
+            const toB64 = (s) => { try { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); } catch (e) { return ''; } };
+            const rwUrl = (raw) => {
+              const p = String(raw || '').trim();
+              if (!p || p.startsWith('/m/') || p.startsWith('/x/') || p.startsWith(mPfx + '/') || p.startsWith(xPfx) || /^(?:data:|blob:|#|mailto:|tel:)/i.test(p)) return p;
               try {
-                const au = new URL(a.value, location.href);
-                if (au.origin === o.origin) el.setAttribute('href', au.pathname + au.search + au.hash);
+                const u = new URL(p, location.href);
+                if (u.origin === o.origin) return mPfx + u.pathname + u.search;
+                if (u.protocol === 'http:' || u.protocol === 'https:') return xPfx + toB64(u.href);
               } catch (e) {}
-            }
-          }
-        });
-        return '<!doctype html>' + document.documentElement.outerHTML;
-      }, site.origin, ASSET_PREFIX);
-      if (staticSnapshotCache.size >= 100) staticSnapshotCache.delete(staticSnapshotCache.keys().next().value);
-      staticSnapshotCache.set(cacheKey, { html: baseHtml, at: Date.now() });
-    } finally {
-      await ctx.close().catch(() => {});
+              return p;
+            };
+            document.querySelectorAll('script,noscript,iframe,frame,object,embed,link[rel="modulepreload"],link[rel="manifest"]').forEach((el) => el.remove());
+            document.querySelectorAll('*').forEach((el) => {
+              for (const a of Array.from(el.attributes)) {
+                const k = a.name.toLowerCase();
+                if (k.startsWith('on') || ((k === 'href' || k === 'src' || k === 'action') && /^\s*(?:javascript|vbscript):/i.test(a.value))) {
+                  el.removeAttribute(a.name);
+                  continue;
+                }
+                if (k === 'src' || k === 'poster') el.setAttribute(a.name, rwUrl(a.value));
+                else if (k === 'srcset') el.setAttribute(a.name, a.value.split(',').map((pt) => { const t = pt.trim(); const sp = t.search(/\s/); return sp < 0 ? rwUrl(t) : rwUrl(t.slice(0, sp)) + t.slice(sp); }).join(', '));
+                else if (k === 'href' && el.tagName === 'LINK') el.setAttribute(a.name, rwUrl(a.value));
+                else if (k === 'href' && el.tagName === 'A') {
+                  try {
+                    const au = new URL(a.value, location.href);
+                    if (au.origin === o.origin) el.setAttribute('href', au.pathname + au.search + au.hash);
+                  } catch (e) {}
+                }
+              }
+            });
+            return '<!doctype html>' + document.documentElement.outerHTML;
+          }, site.origin, ASSET_PREFIX);
+          if (staticSnapshotCache.size >= 100) staticSnapshotCache.delete(staticSnapshotCache.keys().next().value);
+          staticSnapshotCache.set(cacheKey, { html: rendered, at: Date.now() });
+          return rendered;
+        } finally {
+          await ctx.close().catch(() => {});
+        }
+      })().finally(() => {
+        staticSnapshotInflight.delete(cacheKey);
+      });
+      staticSnapshotInflight.set(cacheKey, inflight);
     }
+    baseHtml = await inflight;
   }
   // Apply per-session PhantomDOM PUA digit encryption onto the cached clean static HTML (0 Blink cost!)
   let outHtml = baseHtml;
