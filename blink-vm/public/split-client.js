@@ -237,6 +237,30 @@
       }
       hasInited = true;
       updateHud();
+      if (window.__archeL0UpgradeHint) {
+        var hint = window.__archeL0UpgradeHint;
+        window.__archeL0UpgradeHint = null;
+        setTimeout(function () {
+          try {
+            var target = null;
+            if (hint.id) target = document.getElementById(hint.id);
+            else if (hint.name) target = document.querySelector('[name="' + String(hint.name).replace(/"/g, '\\"') + '"]');
+            else if (hint.tag && hint.text) {
+              var cands = document.querySelectorAll(hint.tag);
+              for (var ci = 0; ci < cands.length; ci++) {
+                if (String(cands[ci].textContent || '').trim() === hint.text) { target = cands[ci]; break; }
+              }
+            }
+            if (!target) return;
+            if (hint.action === 'focus') {
+              if (typeof target.focus === 'function') target.focus();
+            } else if (hint.action === 'click') {
+              var r = target.getBoundingClientRect ? target.getBoundingClientRect() : { left: 0, top: 0, width: 10, height: 10 };
+              send({ t: 'mouse', e: 'click', nid: nidOf(target), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), rx: 0.5, ry: 0.5, b: 0, bs: 0 });
+            }
+          } catch (ex) {}
+        }, 30);
+      }
       return;
     }
     if (code === OP.CREATE) { createNode(op[1], op[2], op[3], op[4]); return; }

@@ -145,6 +145,7 @@ function serializeCred(cred, lastPath) {
     fakeToken: cred.fakeToken || '',
     cookies: cred.cookies ? [...cred.cookies.entries()] : [],
     storage: cred.storage || {},
+    drafts: cred.drafts || {},
     lastPath: lastPath || cred.lastPath || '/',
     at: Date.now(),
   });
@@ -157,6 +158,7 @@ function hydrateCred(rawJson) {
     fakeToken: String(j.fakeToken || ''),
     cookies: new Map(Array.isArray(j.cookies) ? j.cookies : []),
     storage: (j.storage && typeof j.storage === 'object') ? j.storage : {},
+    drafts: (j.drafts && typeof j.drafts === 'object') ? j.drafts : {},
     lastPath: String(j.lastPath || '/'),
     at: Number(j.at) || Date.now(),
   };
@@ -182,9 +184,10 @@ function createStateStore(opts) {
     const k = makeKey(siteId, sid);
     let c = localMap.get(k);
     if (!c) {
-      c = { realToken: '', fakeToken: '', cookies: new Map(), storage: {}, lastPath: '/', at: Date.now() };
+      c = { realToken: '', fakeToken: '', cookies: new Map(), storage: {}, drafts: {}, lastPath: '/', at: Date.now() };
       localMap.set(k, c);
     }
+    if (!c.drafts || typeof c.drafts !== 'object') c.drafts = {};
     c.at = Date.now();
     return c;
   }

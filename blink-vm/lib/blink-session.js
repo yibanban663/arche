@@ -72,6 +72,7 @@ class TrueBlinkSession {
     this.onBeforeColdWake = typeof opts.onBeforeColdWake === 'function' ? opts.onBeforeColdWake : null;
     this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
     this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
+    this.onDraftEvent = typeof opts.onDraftEvent === 'function' ? opts.onDraftEvent : null;
     this.origin = String(opts.origin || 'http://10.1.1.192').replace(/\/+$/, '');
     this.originObj = new URL(this.origin);
     this.upstreamHost = String(opts.upstreamHost || '');
@@ -536,6 +537,13 @@ class TrueBlinkSession {
     await this._waitSmartSettle(this.page, 320);
     if (this.closed) return;
 
+    // Restore any dehydrated form drafts & scroll position for this path before taking snapshot!
+    const savedDraft = this.credStore && this.credStore.drafts ? this.credStore.drafts[startPath] : null;
+    if (savedDraft) {
+      const ok = await this.page.evaluate((d) => (typeof window.__archeRestoreDraft === 'function' ? window.__archeRestoreDraft(d) : false), savedDraft).catch(() => false);
+      if (ok && this.onDraftEvent) { try { this.onDraftEvent('restored'); } catch (e) {} }
+    }
+
     // Emit initial DOM + ShadowDOM + CSS-in-JS snapshot & start live MutationObserver
     this._initialStarted = true;
     await this.page.evaluate(() => {
@@ -621,6 +629,18 @@ class TrueBlinkSession {
       try { process.kill(this.rendererPid, 'SIGCONT'); } catch (e) {}
     }
     this.state = 'cold';
+    if (this.page) {
+      try {
+        const draft = await this.page.evaluate(() => (typeof window.__archeCaptureDraft === 'function' ? window.__archeCaptureDraft() : null)).catch(() => null);
+        if (draft && this.credStore) {
+          if (!this.credStore.drafts) this.credStore.drafts = {};
+          const keys = Object.keys(this.credStore.drafts);
+          if (keys.length >= 16) delete this.credStore.drafts[keys[0]];
+          this.credStore.drafts[this.lastPath || '/'] = draft;
+          if (this.onDraftEvent) { try { this.onDraftEvent('preserved'); } catch (e) {} }
+        }
+      } catch (e) {}
+    }
     if (this.onColdEvict) {
       try { this.onColdEvict(this.sid, this.clientIp); } catch (e) {}
     }

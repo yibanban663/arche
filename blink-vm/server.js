@@ -122,6 +122,7 @@ const serverStats = {
   jsBlocked: 0, assetsServed: 0, totalConnections: 0, uploadsTotal: 0, pressureMode: false,
   aiTrapsTriggered: 0, staticSnapshotsServed: 0, shieldEscalations: 0,
   muxSessionsStarted: 0, muxFallbacks: 0, sitesMisdirected421: 0,
+  sameUserAffinityHits: 0, draftsPreserved: 0, draftsRestored: 0,
 };
 
 function checkAdminSecret(req) {
@@ -363,10 +364,24 @@ function pickBrowserSlot() {
   return best;
 }
 
-function pickShardSlot() {
+function pickShardSlot(sid) {
   if (ISOLATION_MODE === 'strict-process') {
     const slot = pickBrowserSlot();
     return slot ? { slot, shard: null } : null;
+  }
+  // Same-User Shard Affinity: pin all tabs of the same sid to the SAME Chrome Renderer & V8 Isolate!
+  if (sid) {
+    for (const s of activeSessions) {
+      if (s.closed || s.sid !== sid || !s.sharedContext) continue;
+      for (const slot of pool) {
+        if (!slot || !slot.browser || !slot.browser.connected || !slot.shards) continue;
+        const found = slot.shards.find((sh) => !sh.recycling && sh.ctx === s.sharedContext);
+        if (found) {
+          serverStats.sameUserAffinityHits++;
+          return { slot, shard: found };
+        }
+      }
+    }
   }
   let best = null;
   for (const slot of pool) {
@@ -381,9 +396,28 @@ function pickShardSlot() {
   return slot ? { slot, shard: null } : null;
 }
 
-// Least-loaded IframeMuxHost scheduler per (origin + pinned upstream)
-function pickMuxHost(site) {
+// Least-loaded IframeMuxHost scheduler per (origin + pinned upstream) with Same-User Host Affinity!
+function pickMuxHost(site, sid) {
   const hostKey = `${site.origin}|${site.upstreamHost || ''}:${site.upstreamPort || 0}`;
+
+  // Same-User Host Affinity: reuse the EXACT same Chrome WebContents / V8 bytecode cache for all tabs of this sid!
+  if (sid) {
+    for (const s of activeSessions) {
+      if (s.closed || s.sid !== sid || !(s instanceof IframeMuxSession) || !s.host) continue;
+      const h = s.host;
+      if (!h.recycling && h.activeCount < h.maxSlots && h.origin === site.origin) {
+        for (const slot of pool) {
+          if (!slot || !slot.browser || !slot.browser.connected) continue;
+          const list = slot.muxHosts.get(hostKey) || [];
+          if (list.includes(h)) {
+            serverStats.sameUserAffinityHits++;
+            return { slot, host: h };
+          }
+        }
+      }
+    }
+  }
+
   let bestHost = null;
   let bestSlot = null;
   let totalHostsForOrigin = 0;
@@ -770,6 +804,9 @@ function getStats() {
     authPoolActive,
     anonPoolActive,
     maxHotPerUser: MAX_HOT_PER_USER,
+    sameUserAffinityHits: serverStats.sameUserAffinityHits,
+    draftsPreserved: serverStats.draftsPreserved,
+    draftsRestored: serverStats.draftsRestored,
     dosGuard: dosGuard.stats(),
   };
 }
@@ -1149,7 +1186,7 @@ server.on('upgrade', (req, socket, head) => {
   let shard = null;
   let muxHost = null;
   if (useMux) {
-    const pickedMux = pickMuxHost(site);
+    const pickedMux = pickMuxHost(site, sid);
     if (pickedMux) {
       slot = pickedMux.slot;
       muxHost = pickedMux.host;
@@ -1159,7 +1196,7 @@ server.on('upgrade', (req, socket, head) => {
   }
   if (!useMux) {
     if (ISOLATION_MODE === 'iframe-mux') serverStats.muxFallbacks++;
-    const picked = pickShardSlot();
+    const picked = pickShardSlot(sid);
     if (!picked) { socket.destroy(); return; }
     slot = picked.slot;
     shard = picked.shard;
@@ -1227,6 +1264,10 @@ server.on('upgrade', (req, socket, head) => {
       onSecurityAlert: recordSecurityAlert,
       onColdEvict: (evSid) => dosGuard.markColdEviction(evSid),
       onBeforeColdWake: (wSid, wIp) => dosGuard.consumeColdWake(wSid, wIp),
+      onDraftEvent: (kind) => {
+        if (kind === 'preserved') serverStats.draftsPreserved++;
+        else if (kind === 'restored') serverStats.draftsRestored++;
+      },
       onRateLimited: (gate) => {
         recordSecurityAlert({ type: 'wake_storm_blocked', scope: gate.scope, sid: sid.slice(0, 12), ip: clientIp, site: site.id, retryAfterSec: gate.retryAfterSec });
         setTimeout(() => { if (ws.readyState === 1) ws.close(4429, gate.reason || 'wake_storm'); }, 40);

@@ -534,6 +534,7 @@ class IframeMuxSession {
     this.onBeforeColdWake = typeof opts.onBeforeColdWake === 'function' ? opts.onBeforeColdWake : null;
     this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
     this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
+    this.onDraftEvent = typeof opts.onDraftEvent === 'function' ? opts.onDraftEvent : null;
     this._tempFiles = [];
     this.host = opts.host;
     this.origin = this.host.origin;
@@ -690,6 +691,14 @@ class IframeMuxSession {
     this.lastPath = startPath;
     await this.host.mountSlot(this, startPath);
     if (this.closed) return;
+    const savedDraft = this.credStore && this.credStore.drafts ? this.credStore.drafts[startPath] : null;
+    if (savedDraft && this.host.page && this.host.ready) {
+      const ok = await this.host.page.evaluate((slotId, d) => {
+        const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
+        return w && typeof w.__archeRestoreDraft === 'function' ? w.__archeRestoreDraft(d) : false;
+      }, this.slotId, savedDraft).catch(() => false);
+      if (ok && this.onDraftEvent) { try { this.onDraftEvent('restored'); } catch (e) {} }
+    }
     this._initialStarted = true;
     await this.startSnapshot();
     this.state = 'hot';
@@ -730,6 +739,21 @@ class IframeMuxSession {
     if (this.closed || this.state === 'cold') return;
     const dropWs = Boolean(opts && opts.dropWs);
     this.state = 'cold';
+    if (this.host.page && this.host.ready) {
+      try {
+        const draft = await this.host.page.evaluate((slotId) => {
+          const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
+          return w && typeof w.__archeCaptureDraft === 'function' ? w.__archeCaptureDraft() : null;
+        }, this.slotId).catch(() => null);
+        if (draft && this.credStore) {
+          if (!this.credStore.drafts) this.credStore.drafts = {};
+          const keys = Object.keys(this.credStore.drafts);
+          if (keys.length >= 16) delete this.credStore.drafts[keys[0]];
+          this.credStore.drafts[this.lastPath || '/'] = draft;
+          if (this.onDraftEvent) { try { this.onDraftEvent('preserved'); } catch (e) {} }
+        }
+      } catch (e) {}
+    }
     if (this.onColdEvict) {
       try { this.onColdEvict(this.sid, this.clientIp); } catch (e) {}
     }

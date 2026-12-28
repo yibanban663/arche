@@ -175,6 +175,7 @@ function startMockOrigin(siteName, extraOpts = {}) {
       <div id="ls-val">LS:EMPTY</div>
       <div id="dc-val">DC:EMPTY</div>
       <div id="bc-val">BC:NONE</div>
+      <input id="draft-box" name="draft_note" type="text" placeholder="Type draft here" />
       <button id="btn-plant">Plant User Secret</button>
       <button id="btn-read">Read State</button>
       <a id="link-p2" href="/page2.htm">Go Page 2</a>
@@ -545,7 +546,36 @@ async function wsSnapshot(port, opts = {}) {
     assert(dosStats.wsRejectedUnauth >= 2 && dosStats.wakeStormBlockedSid >= 6,
       `Telemetry verified: wsRejectedUnauth=${dosStats.wsRejectedUnauth}, wakeStormBlockedSid=${dosStats.wakeStormBlockedSid}`);
 
-    console.log('\n🎉 ALL 5 ARCHE 3.3 E2E + ANTI-DOS SUITES PASSED 100%! 🎉\n');
+    // =========================================================================
+    console.log('\n=== [Suite 6] Same-User Host Affinity + 0-MB Cold Draft-Preserving Reuse ===');
+    // =========================================================================
+    const reuseCookie = await mintShellCookie(node1.port, { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.88' });
+    const tab1 = await wsSnapshot(node1.port, { headers: { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.88' }, sidCookie: reuseCookie, pagePath: '/?tab=draft1' });
+    assert(tab1.nidById['draft-box'] > 0, 'Tab 1 rendered #draft-box input');
+    // User types a form draft into Tab 1 (NOT submitted!)
+    tab1.ws.send(JSON.stringify({ t: 'input', nid: tab1.nidById['draft-box'], v: 'IMPORTANT_UNSAVED_DRAFT_2026', change: true, seq: 1 }));
+    await new Promise((r) => setTimeout(r, 250));
+
+    // User opens Tab 2, Tab 3, Tab 4 -> Tab 2 & 3 hit Same-User Host Affinity; Tab 4 LRU-dehydrates Tab 1 to 0 MB!
+    const tab2 = await wsSnapshot(node1.port, { headers: { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.88' }, sidCookie: reuseCookie, pagePath: '/?tab=draft2' });
+    const tab3 = await wsSnapshot(node1.port, { headers: { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.88' }, sidCookie: reuseCookie, pagePath: '/?tab=draft3' });
+    const tab4 = await wsSnapshot(node1.port, { headers: { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.88' }, sidCookie: reuseCookie, pagePath: '/?tab=draft4' });
+    await new Promise((r) => setTimeout(r, 400));
+
+    const stReuse = JSON.parse((await httpReq(node1.port, '/rbi/stats')).body);
+    assert(stReuse.sameUserAffinityHits >= 2 && stReuse.draftsPreserved >= 1,
+      `Same-User Host Affinity & Draft Dehydration verified (affinityHits=${stReuse.sameUserAffinityHits}, draftsPreserved=${stReuse.draftsPreserved})`);
+
+    // Now user clicks back to Tab 1 (wakes from 0 MB Cold!) -> verify unsaved draft is automatically restored!
+    const tab1Wake = await wsSnapshot(node1.port, { headers: { Host: 'alpha.local', 'X-RBI-Client-IP': '198.51.100.88' }, sidCookie: reuseCookie, pagePath: '/?tab=draft1' });
+    await new Promise((r) => setTimeout(r, 300));
+    const stAfterWake = JSON.parse((await httpReq(node1.port, '/rbi/stats')).body);
+    assert(stAfterWake.draftsRestored >= 1,
+      `Tab 1 cold-wake automatically restored unsaved form draft (draftsRestored=${stAfterWake.draftsRestored})`);
+
+    for (const t of [tab1, tab2, tab3, tab4, tab1Wake]) { try { t.ws.close(); } catch (e) {} }
+
+    console.log('\n🎉 ALL 6 ARCHE 3.3 E2E + ANTI-DOS + REUSE SUITES PASSED 100%! 🎉\n');
   } finally {
     if (browser) await browser.close().catch(() => {});
     if (node1) await node1.kill().catch(() => {});

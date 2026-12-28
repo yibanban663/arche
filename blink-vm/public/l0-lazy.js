@@ -28,6 +28,17 @@
     document.head.appendChild(s);
   }
 
+  function buildHint(el, action) {
+    if (!el) return null;
+    var h = { action: action || 'click', tag: el.tagName || '' };
+    if (el.id) h.id = String(el.id);
+    else if (el.name) h.name = String(el.name);
+    if (el.type) h.type = String(el.type);
+    var txt = String(el.textContent || '').trim();
+    if (txt && txt.length <= 64) h.text = txt;
+    return h;
+  }
+
   document.addEventListener('click', function (e) {
     if (upgraded) return;
     var t = e.target;
@@ -42,24 +53,26 @@
       if (href[0] === '/' && href.indexOf('/rbi/') !== 0 && href.indexOf('/split/') !== 0) {
         try { history.pushState({}, '', href); } catch (ex) {}
       }
+      upgradeToLiveBlink(interactive, { action: 'nav', tag: 'A' });
+      return;
     } else {
       e.preventDefault();
     }
-    upgradeToLiveBlink(interactive, { tag: interactive.tagName });
+    upgradeToLiveBlink(interactive, buildHint(interactive, 'click'));
   }, true);
 
   document.addEventListener('focusin', function (e) {
     if (upgraded) return;
     var t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) {
-      upgradeToLiveBlink(t, { tag: t.tagName });
+      upgradeToLiveBlink(t, buildHint(t, 'focus'));
     }
   }, true);
 
   document.addEventListener('submit', function (e) {
     if (upgraded) return;
     e.preventDefault();
-    upgradeToLiveBlink(e.target, { tag: 'FORM' });
+    upgradeToLiveBlink(e.target, buildHint(e.target, 'submit'));
   }, true);
 
   window.__archeL0State = function () { return { tier: 'L0-static-lazy', upgraded: upgraded }; };

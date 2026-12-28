@@ -940,6 +940,79 @@ function buildBlinkBridgeScript(opts) {
     }
   };
 
+  // Lightweight Form-Draft & Scroll-Position Capture/Restore for 0-MB Cold Dehydration Reuse!
+  // Never captures password fields. Allows 1 user to open dozens of tabs with 0 lost drafts!
+  window.__archeCaptureDraft = function () {
+    var fields = [];
+    try {
+      var list = document.querySelectorAll('input, textarea, select');
+      for (var i = 0; i < list.length && fields.length < 48; i++) {
+        var el = list[i];
+        var tag = el.tagName;
+        var type = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : tag.toLowerCase();
+        if (type === 'password' || type === 'hidden' || type === 'file' || type === 'submit' || type === 'button' || type === 'reset') continue;
+        var id = el.id ? ('#' + el.id) : '';
+        var name = !id && el.name ? (tag.toLowerCase() + '[name="' + String(el.name).replace(/"/g, '\\"') + '"]') : '';
+        var sel = id || name || (tag.toLowerCase() + ':idx:' + i);
+        if (type === 'checkbox' || type === 'radio') {
+          if (el.checked !== el.defaultChecked) fields.push({ s: sel, k: 'chk', v: !!el.checked });
+        } else {
+          var val = String(el.value || '');
+          if (val && val !== String(el.defaultValue || '') && val.length <= 4096) {
+            fields.push({ s: sel, k: 'val', v: val });
+          }
+        }
+      }
+    } catch (e) {}
+    var sx = Math.round(window.scrollX || 0);
+    var sy = Math.round(window.scrollY || 0);
+    if (!fields.length && sx === 0 && sy === 0) return null;
+    return { sx: sx, sy: sy, fields: fields, at: Date.now() };
+  };
+
+  window.__archeRestoreDraft = function (draft) {
+    if (!draft || typeof draft !== 'object') return false;
+    var restored = false;
+    try {
+      var list = document.querySelectorAll('input, textarea, select');
+      var fields = Array.isArray(draft.fields) ? draft.fields : [];
+      for (var i = 0; i < fields.length; i++) {
+        var f = fields[i];
+        if (!f || !f.s) continue;
+        var el = null;
+        if (f.s.indexOf(':idx:') > 0) {
+          var idx = Number(f.s.split(':idx:')[1]);
+          if (idx >= 0 && idx < list.length) el = list[idx];
+        } else {
+          try { el = document.querySelector(f.s); } catch (e) {}
+        }
+        if (!el) continue;
+        if (f.k === 'chk') {
+          el.checked = !!f.v;
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          restored = true;
+        } else if (f.k === 'val') {
+          var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : (el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
+          var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          var prev = el.value;
+          if (desc && typeof desc.set === 'function') desc.set.call(el, String(f.v));
+          else el.value = String(f.v);
+          if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+            try { el._valueTracker.setValue(prev); } catch (e) {}
+          }
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          restored = true;
+        }
+      }
+      if ((draft.sx || draft.sy) && typeof window.scrollTo === 'function') {
+        window.scrollTo(Number(draft.sx) || 0, Number(draft.sy) || 0);
+        restored = true;
+      }
+    } catch (e) {}
+    return restored;
+  };
+
   // Ultra-fast (<500us) direct Blink DOM event dispatch (zero InputRouter BeginFrame-ACK 5s stall!)
   var dragAnchor = null;
   window.__archeDispatch = function (msg) {
