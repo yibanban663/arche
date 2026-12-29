@@ -19,6 +19,7 @@ const OP = Object.freeze({
   SHADOW: 13,    // [13, hostNid, shadowNid, mode('open'|'closed')]
   UPLOAD: 14,    // [14, inputNid, accept, multiple]
   DIALOG: 15,    // [15, type('alert'|'confirm'|'prompt'), message, defaultValue?]
+  CHECKPOINT: 16, // [16, tabKey, gen, b64Envelope, meta] — Arche 4.0 encrypted CoW state offload
 });
 
 const SAFE_ASSET_EXT = new Set([

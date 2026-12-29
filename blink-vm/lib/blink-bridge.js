@@ -839,6 +839,7 @@ function buildBlinkBridgeScript(opts) {
   // 11. Exposed helpers called by Node Edge over CDP
   var lastTitle = '';
   var lastPath = '';
+  var titlePollStarted = false;
   window.__archeStartSnapshot = function () {
     nextNid = 4;
     nodeToId = new WeakMap();
@@ -862,15 +863,18 @@ function buildBlinkBridgeScript(opts) {
       headNodes: headNodes,
       bodyNodes: bodyNodes,
     }]]);
-    setInterval(function () {
-      var t = String(document.title || '');
-      var p = String(location.pathname + location.search);
-      if (t !== lastTitle || p !== lastPath) {
-        lastTitle = t;
-        lastPath = p;
-        queueOp([OP.META, { title: t, path: p }]);
-      }
-    }, 150);
+    if (!titlePollStarted) {
+      titlePollStarted = true;
+      setInterval(function () {
+        var t = String(document.title || '');
+        var p = String(location.pathname + location.search);
+        if (t !== lastTitle || p !== lastPath) {
+          lastTitle = t;
+          lastPath = p;
+          queueOp([OP.META, { title: t, path: p }]);
+        }
+      }, 150);
+    }
   };
 
   window.__archeGetNode = function (nid) {

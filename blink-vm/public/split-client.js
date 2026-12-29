@@ -3,7 +3,98 @@
   // Arche 3.0 True-Blink Split-Browser Client Executor (~8 KB, ZERO origin JS, ZERO origin APIs!)
   // Replays binary DOM / ShadowDOM / CSS-in-JS / Canvas2D opcodes natively on visitor's Chrome Blink + GPU.
   var SVG_NS = 'http://www.w3.org/2000/svg';
-  var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15 };
+  var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15, CHECKPOINT: 16 };
+
+  // Browser-native per-tab key (sessionStorage is strictly isolated per tab!)
+  var tabKey = '';
+  try {
+    tabKey = sessionStorage.getItem('__arche_tab_key') || '';
+    if (!tabKey) {
+      tabKey = 't_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+      sessionStorage.setItem('__arche_tab_key', tabKey);
+    }
+  } catch (e) {
+    tabKey = 't_' + Math.random().toString(36).slice(2, 10);
+  }
+
+  // Arche 4.0 Visitor-Side IndexedDB Ciphertext Vault (stores ONLY opaque server-encrypted blobs; 0 keys on client!)
+  var idbPromise = null;
+  function openVaultDb() {
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise(function (resolve) {
+      if (typeof indexedDB === 'undefined') return resolve(null);
+      try {
+        var req = indexedDB.open('arche4_vault', 1);
+        req.onupgradeneeded = function () {
+          var db = req.result;
+          if (!db.objectStoreNames.contains('checkpoints')) {
+            db.createObjectStore('checkpoints', { keyPath: 'tabKey' });
+          }
+        };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { resolve(null); };
+      } catch (e) { resolve(null); }
+    });
+    return idbPromise;
+  }
+
+  function vaultSave(key, gen, b64Data, kb) {
+    return openVaultDb().then(function (db) {
+      if (!db) return false;
+      return new Promise(function (resolve) {
+        try {
+          var bin = atob(String(b64Data || ''));
+          var bytes = new Uint8Array(bin.length);
+          for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          var tx = db.transaction('checkpoints', 'readwrite');
+          tx.objectStore('checkpoints').put({ tabKey: key, gen: gen, blob: bytes, kb: kb || 0, at: Date.now() });
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+        } catch (e) { resolve(false); }
+      });
+    });
+  }
+
+  function vaultLoad(key) {
+    return openVaultDb().then(function (db) {
+      if (!db) return null;
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction('checkpoints', 'readonly');
+          var req = tx.objectStore('checkpoints').get(key);
+          req.onsuccess = function () { resolve(req.result || null); };
+          req.onerror = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+    });
+  }
+
+  function vaultDelete(key) {
+    return openVaultDb().then(function (db) {
+      if (!db) return;
+      try {
+        var tx = db.transaction('checkpoints', 'readwrite');
+        tx.objectStore('checkpoints').delete(key);
+      } catch (e) {}
+    });
+  }
+
+  // Prune stale ciphertext checkpoints (>4h old) once on page boot
+  openVaultDb().then(function (db) {
+    if (!db) return;
+    try {
+      var tx = db.transaction('checkpoints', 'readwrite');
+      var store = tx.objectStore('checkpoints');
+      var cur = store.openCursor();
+      var cutoff = Date.now() - 4 * 3600 * 1000;
+      cur.onsuccess = function (ev) {
+        var c = ev.target.result;
+        if (!c) return;
+        if (c.value && c.value.at && c.value.at < cutoff) c.delete();
+        c.continue();
+      };
+    } catch (e) {}
+  });
 
   var nodeMap = new Map();
   var elemToNid = new WeakMap();
@@ -27,7 +118,12 @@
   var totalBatches = 0;
   var lifeState = 'hot'; // 'hot' | 'warm' | 'hibernated'
   var shieldState = '';
+  var engineLabel = 'arche-3.3';
   var hibernatedDropped = false;
+  var hasCheckpointInVault = false;
+  var lastCheckpointKB = 0;
+  var resurrectionCount = 0;
+  var resurrecting = false;
   var reconnectTimer = null;
   var hasInited = false;
   var rateLimitedUntil = 0;
@@ -84,10 +180,13 @@
       return;
     }
     if (lifeState === 'hibernated') {
-      h.textContent = '💤 Arche 3.3 冷休眠 (0MB) · 点击瞬时重水合';
+      h.textContent = hasCheckpointInVault
+        ? ('🔐 Arche 4.0 密文卸载 (' + lastCheckpointKB + 'KB存本地 · 服务端0MB) · 点击毫秒复活')
+        : '💤 Arche 3.3 冷休眠 (0MB) · 点击瞬时重水合';
       return;
     }
-    h.textContent = '⚡ Arche 3.3 真Blink裂脑 (0源站JS·0GPU) · 服务端 ' + lastServerUs + 'µs · RTT ' + lastRttMs + 'ms · ' + totalBatches + '帧/' + Math.round(totalOpsBytes / 1024) + 'KB';
+    h.textContent = (engineLabel === 'arche-4.0-kvm' ? '🚀 Arche 4.0 KVM算存分离' : '⚡ Arche 3.3 真Blink裂脑')
+      + ' (0源站JS) · 服务端 ' + lastServerUs + 'µs · RTT ' + lastRttMs + 'ms · ' + totalBatches + '帧/' + Math.round(totalOpsBytes / 1024) + 'KB';
   }
 
   function safeSetAttr(el, k, v) {
@@ -300,6 +399,9 @@
     }
     if (code === OP.META) {
       var m = op[1] || {};
+      if (m.engine) engineLabel = m.engine;
+      if (m.resurrected) resurrectionCount++;
+      if (m.offloaded) { hasCheckpointInVault = true; if (m.kb) lastCheckpointKB = m.kb; }
       if (m.state) { lifeState = m.state; updateHud(); }
       if (m.challengeRequired) {
         var waitSec = Math.max(5, Number(m.retryAfterSec) || 15);
@@ -320,6 +422,21 @@
           else history.replaceState({}, '', m.path);
         } catch (e) {}
       }
+      return;
+    }
+    if (code === OP.CHECKPOINT) {
+      var cpTab = String(op[1] || tabKey);
+      var cpGen = Number(op[2]) || 0;
+      var cpB64 = String(op[3] || '');
+      var cpMeta = op[4] || {};
+      lastCheckpointKB = Number(cpMeta.kb) || Math.round((cpB64.length * 0.75) / 1024);
+      vaultSave(cpTab, cpGen, cpB64, lastCheckpointKB).then(function (saved) {
+        if (saved) hasCheckpointInVault = true;
+        if (ws && ws.readyState === 1) {
+          try { ws.send(JSON.stringify({ t: 'checkpoint_ack', gen: cpGen, saved: saved })); } catch (e) {}
+        }
+        updateHud();
+      });
       return;
     }
     if (code === OP.DIALOG) {
@@ -444,7 +561,7 @@
       hoverTimer = setTimeout(function () {
         hoverTimer = null;
         send(payload);
-      }, 110);
+      }, 180);
     }
   }, true);
   (function pumpMove() {
@@ -490,16 +607,32 @@
     send({ t: 'wheel', nid: nidOf(hit), x: Math.round(e.clientX), y: Math.round(e.clientY), dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
   }, { capture: true, passive: false });
 
+  var inputTimers = new WeakMap();
+  function flushPendingInput(el) {
+    var rec = inputTimers.get(el);
+    if (!rec) return;
+    clearTimeout(rec.tid);
+    inputTimers.delete(el);
+    send(rec.payload);
+  }
   document.addEventListener('input', function (e) {
     var t = e.target;
     if (!t || !elemToNid.has(t)) return;
-    if (t.isContentEditable) send({ t: 'input', nid: nidOf(t), v: String(t.textContent || '') });
-    else if (t.type === 'checkbox' || t.type === 'radio') return;
-    else send({ t: 'input', nid: nidOf(t), v: String(t.value || '') });
+    if (t.type === 'checkbox' || t.type === 'radio') return;
+    var payload = { t: 'input', nid: nidOf(t), v: String(t.isContentEditable ? (t.textContent || '') : (t.value || '')) };
+    var prev = inputTimers.get(t);
+    if (prev) clearTimeout(prev.tid);
+    var tid = setTimeout(function () {
+      inputTimers.delete(t);
+      send(payload);
+    }, 28);
+    inputTimers.set(t, { tid: tid, payload: payload });
   }, true);
   document.addEventListener('change', function (e) {
     var t = e.target;
     if (!t || !elemToNid.has(t)) return;
+    var prev = inputTimers.get(t);
+    if (prev) { clearTimeout(prev.tid); inputTimers.delete(t); }
     if (t.type === 'checkbox' || t.type === 'radio') send({ t: 'check', nid: nidOf(t), checked: !!t.checked });
     else send({ t: 'input', nid: nidOf(t), v: String(t.value || ''), change: true });
   }, true);
@@ -512,6 +645,7 @@
     var hasMod = (e.ctrlKey || e.metaKey || e.altKey);
     var tgt = eventTargetOf(e);
     var inEditable = tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable);
+    if (inEditable && (k === 'Enter' || k === 'Tab')) flushPendingInput(tgt);
     // Keep browser-native Ctrl/Cmd+C/V/X/A inside text fields intact while forwarding app shortcuts (Ctrl+S/K/Z/Enter etc.)
     var isNativeClipboard = inEditable && (e.ctrlKey || e.metaKey) && !e.altKey && /^[cvxa]$/i.test(k);
     if (isNavOrEdit || (hasMod && !isNativeClipboard && k !== 'Control' && k !== 'Meta' && k !== 'Alt' && k !== 'Shift')) {
@@ -536,13 +670,49 @@
     }
   });
 
-  function connect() {
+  function connect(restoreToken) {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (rateLimitedUntil && Date.now() < rateLimitedUntil) return;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+
+    // If this tab was offloaded to visitor IndexedDB, resurrect bit-exact state BEFORE opening WS!
+    if (!restoreToken && hasCheckpointInVault && !resurrecting) {
+      resurrecting = true;
+      vaultLoad(tabKey).then(function (rec) {
+        if (!rec || !rec.blob) {
+          hasCheckpointInVault = false;
+          resurrecting = false;
+          connect('');
+          return;
+        }
+        return fetch('/rbi/checkpoint/restore?tab=' + encodeURIComponent(tabKey), {
+          method: 'POST',
+          headers: { 'content-type': 'application/octet-stream' },
+          body: rec.blob,
+          credentials: 'same-origin',
+        }).then(function (r) { return r.json().catch(function () { return {}; }); })
+          .then(function (j) {
+            resurrecting = false;
+            hasCheckpointInVault = false;
+            vaultDelete(tabKey);
+            if (j && j.ok && j.restoreToken) {
+              connect(j.restoreToken);
+            } else {
+              connect('');
+            }
+          });
+      }).catch(function () {
+        resurrecting = false;
+        hasCheckpointInVault = false;
+        connect('');
+      });
+      return;
+    }
+
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     var wafMeta = document.querySelector('meta[name="arche-waf"]');
-    var wafQs = '';
+    var wafQs = '&tab=' + encodeURIComponent(tabKey);
+    if (restoreToken) wafQs += '&rt=' + encodeURIComponent(restoreToken);
     if (wafMeta) {
       var c = String(wafMeta.getAttribute('content') || '');
       var mr = /risk=(\d+)/.exec(c);
@@ -590,16 +760,20 @@
         return; // Zero idle WS connections until user clicks or returns to this tab!
       }
       var h = ensureHud();
-      if (h) h.textContent = '⚡ Arche 3.3 真Blink裂脑 · 重连中...';
-      reconnectTimer = setTimeout(connect, 1500);
+      if (h) h.textContent = '⚡ Arche 4.0 · 重连中...';
+      reconnectTimer = setTimeout(function () { connect(''); }, 1500);
     };
   }
 
   window.__splitDebug = function () {
     return {
-      engine: 'arche-3.3-true-blink',
+      engine: engineLabel,
+      tabKey: tabKey,
       nodes: nodeMap.size,
       lifeState: lifeState,
+      hasCheckpointInVault: hasCheckpointInVault,
+      lastCheckpointKB: lastCheckpointKB,
+      resurrectionCount: resurrectionCount,
       lastServerUs: lastServerUs,
       lastRttMs: lastRttMs,
       totalBatches: totalBatches,
@@ -607,5 +781,5 @@
       ready: !!(ws && ws.readyState === 1),
     };
   };
-  connect();
+  connect('');
 })();

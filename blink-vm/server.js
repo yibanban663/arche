@@ -27,6 +27,8 @@ try {
 
 const { TrueBlinkSession, sharedImageStubCache, sharedStaticCache } = require('./lib/blink-session');
 const { IframeMuxHost, IframeMuxSession, muxIncompatibleOrigins } = require('./lib/iframe-mux');
+const { isKvmAvailable, KvmEngineManager, KvmMicroVmSession } = require('./lib/kvm-engine');
+const { createCryptoVault } = require('./lib/crypto-vault');
 const { createSiteRegistry } = require('./lib/site-registry');
 const { createStateStore } = require('./lib/state-store');
 const { createDosGuard } = require('./lib/dos-guard');
@@ -56,8 +58,15 @@ const BG_COLD_MS = Number(process.env.SPLIT_BG_COLD_MS || 15000);
 const PRESSURE_WARM_MS = Number(process.env.SPLIT_PRESSURE_WARM_MS || 15000);
 const PRESSURE_COLD_MS = Number(process.env.SPLIT_PRESSURE_COLD_MS || 90000);
 const MEM_BUDGET_MB = Number(process.env.SPLIT_MEM_BUDGET_MB || 3200);
-const ISOLATION_MODE = String(process.env.SPLIT_ISOLATION_MODE || 'shared-shard').trim().toLowerCase(); // 'iframe-mux' | 'shared-shard' | 'strict-process'
-const BROWSER_POOL_SIZE = Math.max(1, Math.min(12, Number(process.env.SPLIT_BROWSER_POOL || 4)));
+const RAW_ISOLATION_MODE = String(process.env.SPLIT_ISOLATION_MODE || 'shared-shard').trim().toLowerCase(); // 'auto' | 'kvm-stateless' | 'iframe-mux' | 'shared-shard' | 'strict-process'
+const KVM_AVAILABLE = isKvmAvailable();
+const ISOLATION_MODE = (RAW_ISOLATION_MODE === 'auto' || RAW_ISOLATION_MODE === 'kvm-stateless')
+  ? (KVM_AVAILABLE ? 'kvm-stateless' : 'iframe-mux')
+  : RAW_ISOLATION_MODE;
+const USE_KVM_ENGINE = ISOLATION_MODE === 'kvm-stateless';
+const BROWSER_POOL_SIZE = USE_KVM_ENGINE
+  ? Math.max(1, Math.min(2, Number(process.env.SPLIT_BROWSER_POOL || 1))) // 1 tiny helper browser only for L0 static snapshots if requested
+  : Math.max(1, Math.min(12, Number(process.env.SPLIT_BROWSER_POOL || 4)));
 const SHARDS_PER_BROWSER = Math.max(1, Math.min(8, Number(process.env.SPLIT_SHARDS_PER_BROWSER || 4)));
 const MUX_MAX_SLOTS = Math.max(10, Math.min(200, Number(process.env.SPLIT_MUX_MAX_SLOTS || 100)));
 const MUX_HOSTS_PER_BROWSER = Math.max(1, Math.min(8, Number(process.env.SPLIT_MUX_HOSTS_PER_BROWSER || 4)));
@@ -97,6 +106,10 @@ const siteRegistry = createSiteRegistry({
   strictMultiSite: STRICT_MULTI_SITE,
 });
 const stateStore = createStateStore({ redisUrl: REDIS_URL, ttlSec: REDIS_TTL_SEC });
+const cryptoVault = createCryptoVault({
+  epochRotateMs: Number(process.env.ARCHE4_EPOCH_ROTATE_MS || 15 * 60 * 1000),
+});
+const kvmManager = USE_KVM_ENGINE ? new KvmEngineManager({ cryptoVault, assetPrefix: ASSET_PREFIX }) : null;
 const dosGuard = createDosGuard({
   secret: COOKIE_SECRET,
   trustProxyHeaders: TRUST_PROXY_HEADERS,
@@ -488,8 +501,8 @@ function makeSignedSidCookieHeader(cookieVal) {
 // 3-Tier Adaptive Thermal Sweeper + Background Tab Fast Dehydration (3s Warm / 15s Cold + Idle-WS-Drop!)
 const sweeper = setInterval(() => {
   const now = Date.now();
-  const chrome = getChromePssStats();
-  const pressure = MEM_BUDGET_MB > 0 && chrome.pssMB >= MEM_BUDGET_MB * 0.7;
+  const totalPssMB = (USE_KVM_ENGINE && kvmManager) ? kvmManager.getKvmMemoryStats().kvmPssMB : getChromePssStats().pssMB;
+  const pressure = MEM_BUDGET_MB > 0 && totalPssMB >= MEM_BUDGET_MB * 0.7;
   serverStats.pressureMode = pressure;
   const effWarmMs = pressure ? Math.min(WARM_FREEZE_MS, PRESSURE_WARM_MS) : WARM_FREEZE_MS;
   const effColdMs = pressure ? Math.min(COLD_HIBERNATE_MS, PRESSURE_COLD_MS) : COLD_HIBERNATE_MS;
@@ -516,8 +529,12 @@ const sweeper = setInterval(() => {
   for (const [tok, rec] of pendingDownloads.entries()) {
     if (now - rec.at > 120000) pendingDownloads.delete(tok);
   }
+  for (const [ck, rec] of assetCache.entries()) {
+    if (now - rec.at > 300000) assetCache.delete(ck);
+  }
   stateStore.pruneLocal(8000, 7200000);
   dosGuard.prune();
+  if (kvmManager) kvmManager.prunePendingRestores();
 }, 2000);
 if (sweeper.unref) sweeper.unref();
 
@@ -551,7 +568,7 @@ function buildShellHtml(sid, wafRiskScore, wafAction, wsTicket) {
     '<!doctype html><html lang="zh-CN"><head>'
     + '<meta charset="utf-8" data-split-shell="1">'
     + '<meta name="viewport" content="width=device-width,initial-scale=1" data-split-shell="1">'
-    + '<title data-split-shell="1">Arche 3.3 True-Blink Split-VM</title>'
+    + '<title data-split-shell="1">Loading...</title>'
     + phMeta
     + tkMeta
     + phStyle
@@ -683,6 +700,15 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     upRes.on('data', (c) => chunks.push(c));
     upRes.on('end', () => {
       let out = Buffer.concat(chunks);
+      const ce = String(upRes.headers['content-encoding'] || '').toLowerCase().trim();
+      if (ce && ce !== 'identity' && out.length) {
+        try {
+          const zlibMod = require('node:zlib');
+          if (ce.includes('gzip')) out = zlibMod.gunzipSync(out);
+          else if (ce.includes('br') && typeof zlibMod.brotliDecompressSync === 'function') out = zlibMod.brotliDecompressSync(out);
+          else if (ce.includes('deflate')) out = zlibMod.inflateSync(out);
+        } catch {}
+      }
       let ct = rawCt;
       let mime = rawMime;
       if (!isDirectlySafeMime) {
@@ -763,13 +789,21 @@ function getStats() {
     if (!slot || !slot.muxHosts) continue;
     for (const list of slot.muxHosts.values()) muxHostsTotal += list.length;
   }
-  const modeLabel = ISOLATION_MODE === 'iframe-mux'
-    ? 'Iframe-Mux 3.3 (Host Reuse + Auto-Fallback)'
-    : (ISOLATION_MODE === 'shared-shard' ? 'Shared-Shard Reuse + Virtual Storage' : 'Strict OS-Process');
+  const modeLabel = USE_KVM_ENGINE
+    ? 'Arche 4.0 KVM Stateless (0MB Encrypted Client-Offload + Zero-Copy UFFD)'
+    : (ISOLATION_MODE === 'iframe-mux'
+      ? 'Iframe-Mux 3.3 (Host Reuse + Auto-Fallback)'
+      : (ISOLATION_MODE === 'shared-shard' ? 'Shared-Shard Reuse + Virtual Storage' : 'Strict OS-Process'));
+  const kvmStats = kvmManager ? kvmManager.getStats() : null;
   return {
-    ok: pool.some((s) => s && s.browser && s.browser.connected),
-    engine: `arche-3.3-true-blink (${modeLabel} + Multi-Site + Redis Bus + Xuying PhantomDOM 2.0)`,
+    ok: USE_KVM_ENGINE ? Boolean(kvmManager && kvmManager.ready) : pool.some((s) => s && s.browser && s.browser.connected),
+    engine: USE_KVM_ENGINE
+      ? `arche-4.0-kvm-stateless (${modeLabel} + Multi-Site + HKDF-Dual-AEAD + PhantomDOM 2.0)`
+      : `arche-3.3-true-blink (${modeLabel} + Multi-Site + Redis Bus + Xuying PhantomDOM 2.0)`,
     isolationMode: ISOLATION_MODE,
+    kvmAvailable: KVM_AVAILABLE,
+    kvm: kvmStats,
+    cryptoVault: cryptoVault.stats(),
     defaultOrigin: DEFAULT_ORIGIN || null,
     strictMultiSite: STRICT_MULTI_SITE,
     sitesRegistered: siteRegistry.size(),
@@ -838,10 +872,24 @@ const server = http.createServer((req, res) => {
     const st = getStats();
     res.writeHead(st.ok ? 200 : 503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({
-      ok: st.ok, engine: 'arche-3.3-true-blink', mode: st.isolationMode, pool: st.browserPool,
-      sites: st.sitesRegistered, rasterless: st.rasterless, activeSessions: st.activeSessions,
-      hot: st.hotSessions, warm: st.warmFrozenSessions, cold: st.coldHibernatedSessions,
-      blinkPssMB: st.blinkPssMB, ksmSavedMB: st.ksmSavedMB, stateBackend: st.stateStore.backend,
+      ok: st.ok,
+      engine: USE_KVM_ENGINE ? 'arche-4.0-kvm-stateless' : 'arche-3.3-true-blink',
+      mode: st.isolationMode,
+      kvmAvailable: st.kvmAvailable,
+      pool: st.browserPool,
+      sites: st.sitesRegistered,
+      rasterless: st.rasterless,
+      activeSessions: st.activeSessions,
+      hot: st.hotSessions,
+      warm: st.warmFrozenSessions,
+      cold: st.coldHibernatedSessions,
+      activeMicroVms: st.kvm ? st.kvm.activeMicroVms : 0,
+      kvmPssMB: st.kvm ? st.kvm.kvmPssMB : 0,
+      offloadsTotal: st.kvm ? st.kvm.offloadsTotal : 0,
+      resurrectionsTotal: st.kvm ? st.kvm.resurrectionsTotal : 0,
+      blinkPssMB: st.blinkPssMB,
+      ksmSavedMB: st.ksmSavedMB,
+      stateBackend: st.stateStore.backend,
     }));
   }
   if (p === '/split/stats' || p === '/rbi/stats') {
@@ -924,6 +972,12 @@ const server = http.createServer((req, res) => {
       `arche_blink_ws_unauth_blocked_total ${st.dosGuard.wsRejectedUnauth + st.dosGuard.wsRejectedBadTicket}`,
       `arche_blink_wake_storm_blocked_total ${st.dosGuard.wakeStormBlockedSid + st.dosGuard.wakeStormBlockedIp}`,
       `arche_blink_anon_evictions_total ${st.dosGuard.anonPoolEvictions}`,
+      `arche_kvm_active_vms ${st.kvm ? st.kvm.activeMicroVms : 0}`,
+      `arche_kvm_pss_bytes ${st.kvm ? Math.round(st.kvm.kvmPssMB * 1048576) : 0}`,
+      `arche_kvm_offloads_total ${st.kvm ? st.kvm.offloadsTotal : 0}`,
+      `arche_kvm_resurrections_total ${st.kvm ? st.kvm.resurrectionsTotal : 0}`,
+      `arche_vault_tamper_blocked_total ${st.cryptoVault.tamperBlocked}`,
+      `arche_vault_replay_blocked_total ${st.cryptoVault.antiReplayBlocked}`,
       `arche_blink_avg_compute_us ${st.avgServerUs}`,
       '',
     ].join('\n'));
@@ -961,6 +1015,61 @@ const server = http.createServer((req, res) => {
     }).catch((err) => {
       res.writeHead(502, { 'content-type': 'text/plain' });
       res.end('static snapshot error: ' + (err && err.message || err));
+    });
+    return;
+  }
+
+  // Arche 4.0 Stateless Checkpoint Resurrection Endpoint: Visitor uploads encrypted IndexedDB blob -> Zero-Copy UFFD MicroVM!
+  if ((p === '/rbi/checkpoint/restore' || p === '/split/checkpoint/restore') && req.method === 'POST') {
+    if (!USE_KVM_ENGINE || !kvmManager) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: 'kvm_engine_inactive' }));
+    }
+    const sid = parseSid(req.headers.cookie);
+    if (!sid) {
+      recordSecurityAlert({ type: 'checkpoint_unauth', ip: dosGuard.extractClientIp(req), site: site.id });
+      res.writeHead(403, { 'content-type': 'application/json', 'x-rbi-challenge-required': 'checkpoint_unauth' });
+      return res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+    }
+    const tabKey = String(u.searchParams.get('tab') || 'default').slice(0, 80);
+    const chunks = [];
+    let total = 0;
+    const maxBytes = 64 * 1024 * 1024;
+    let aborted = false;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > maxBytes) {
+        aborted = true;
+        req.destroy();
+        if (!res.headersSent) { res.writeHead(413, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: 'payload_too_large' })); }
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', async () => {
+      if (aborted) return;
+      try {
+        const envelopeBuf = Buffer.concat(chunks);
+        const restored = await kvmManager.prepareResurrection(envelopeBuf, {
+          siteId: site.id,
+          sid,
+          tabKey,
+        });
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify(Object.assign({ ok: true }, restored)));
+      } catch (err) {
+        const msg = String(err && err.message || 'restore_failed');
+        const isSecurity = /TAMPER|AEAD|REPLAY|MALFORMED|UNKNOWN_CHECKPOINT/i.test(msg);
+        if (isSecurity) {
+          recordSecurityAlert({ type: 'checkpoint_security_rejected', reason: msg, sid: sid.slice(0, 12), ip: dosGuard.extractClientIp(req), site: site.id });
+        }
+        res.writeHead(isSecurity ? 403 : 410, {
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+          ...(isSecurity ? { 'x-rbi-challenge-required': 'checkpoint_rejected' } : {}),
+        });
+        res.end(JSON.stringify({ ok: false, error: msg }));
+      }
     });
     return;
   }
@@ -1112,8 +1221,14 @@ server.on('upgrade', (req, socket, head) => {
   const sid = auth.sid;
   const clientIp = auth.clientIp;
 
+  const restoreToken = String(u.searchParams.get('rt') || '').trim();
+  const tabKeyParam = String(u.searchParams.get('tab') || '').trim().slice(0, 80);
+  const pendingRec = (USE_KVM_ENGINE && kvmManager && restoreToken) ? kvmManager.pendingRestores.get(restoreToken) : null;
+  const hasValidRestore = Boolean(pendingRec && pendingRec.siteId === site.id && pendingRec.sid === sid);
+
   // Layer 2 Anti-DoS: Cold-Wake & Tab-Thrash Token Bucket (defeats 50-tab Wake-Storm at 0 CPU!)
   // Charges token ONLY when this sid is waking from cold dehydration OR thrashing past MAX_HOT_PER_USER!
+  // Note: A valid single-use restoreToken already passed 4-Layer AEAD + generation verification on /rbi/checkpoint/restore.
   const sameUserLiveNow = [];
   let liveHot = 0;
   let anonHotTotal = 0;
@@ -1127,7 +1242,7 @@ server.on('upgrade', (req, socket, head) => {
     }
     if (s.sid === sid) sameUserLiveNow.push(s);
   }
-  const isWakeOrThrash = dosGuard.hasRecentColdEviction(sid) || (MAX_HOT_PER_USER > 0 && sameUserLiveNow.length >= MAX_HOT_PER_USER);
+  const isWakeOrThrash = !hasValidRestore && (dosGuard.hasRecentColdEviction(sid) || (MAX_HOT_PER_USER > 0 && sameUserLiveNow.length >= MAX_HOT_PER_USER));
   if (isWakeOrThrash) {
     const wakeGate = dosGuard.consumeColdWake(sid, clientIp);
     if (!wakeGate.ok) {
@@ -1192,32 +1307,37 @@ server.on('upgrade', (req, socket, head) => {
     }
   }
 
-  let useMux = ISOLATION_MODE === 'iframe-mux' && !muxIncompatibleOrigins.has(site.origin);
+  const claimedRestore = (USE_KVM_ENGINE && kvmManager && restoreToken)
+    ? kvmManager.claimPendingRestore(restoreToken, site.id, sid)
+    : null;
+  let useMux = !USE_KVM_ENGINE && ISOLATION_MODE === 'iframe-mux' && !muxIncompatibleOrigins.has(site.origin);
   let slot = null;
   let shard = null;
   let muxHost = null;
-  if (useMux) {
-    const pickedMux = pickMuxHost(site, sid);
-    if (pickedMux) {
-      slot = pickedMux.slot;
-      muxHost = pickedMux.host;
-    } else {
-      useMux = false;
+  if (!USE_KVM_ENGINE) {
+    if (useMux) {
+      const pickedMux = pickMuxHost(site, sid);
+      if (pickedMux) {
+        slot = pickedMux.slot;
+        muxHost = pickedMux.host;
+      } else {
+        useMux = false;
+      }
     }
-  }
-  if (!useMux) {
-    if (ISOLATION_MODE === 'iframe-mux') serverStats.muxFallbacks++;
-    const picked = pickShardSlot(sid);
-    if (!picked) { socket.destroy(); return; }
-    slot = picked.slot;
-    shard = picked.shard;
+    if (!useMux) {
+      if (ISOLATION_MODE === 'iframe-mux') serverStats.muxFallbacks++;
+      const picked = pickShardSlot(sid);
+      if (!picked) { socket.destroy(); return; }
+      slot = picked.slot;
+      shard = picked.shard;
+    }
   }
 
   if (socket && typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
 
   wss.handleUpgrade(req, socket, head, async (ws) => {
     serverStats.totalConnections++;
-    slot.active++;
+    if (slot) slot.active++;
     if (shard) {
       shard.active++;
       if (shard.active > shard.peakActive) shard.peakActive = shard.active;
@@ -1225,8 +1345,9 @@ server.on('upgrade', (req, socket, head) => {
 
     const credStore = await stateStore.load(site.id, sid);
     if (ws.readyState !== 1) {
-      slot.active = Math.max(0, slot.active - 1);
+      if (slot) slot.active = Math.max(0, slot.active - 1);
       if (shard) shard.active = Math.max(0, shard.active - 1);
+      if (claimedRestore && kvmManager) kvmManager.destroyVm(claimedRestore.vmHandle);
       return;
     }
     const isAuthLoaded = isAuthenticated || Boolean(credStore && (credStore.realToken || (credStore.cookies && credStore.cookies.size > 0)));
@@ -1247,22 +1368,23 @@ server.on('upgrade', (req, socket, head) => {
       }
     }
 
-    // Per-User Hot Tab Hard Quota (Anti-Multi-Tab DoS): LRU-dehydrate oldest excess tabs for this sid!
+    // Per-User Hot Tab Hard Quota: LRU-offload hidden background tabs first (in Arche 4.0 KVM -> encrypted to visitor IndexedDB!)
     if (MAX_HOT_PER_USER > 0) {
       const sameUserLive = [...activeSessions]
         .filter((s) => !s.closed && s.sid === sid && s.state !== 'cold')
-        .sort((a, b) => a.lastActivityAt - b.lastActivityAt);
+        .sort((a, b) => ((a.hidden ? 0 : 1) - (b.hidden ? 0 : 1)) || (a.lastActivityAt - b.lastActivityAt));
       while (sameUserLive.length >= MAX_HOT_PER_USER) {
         const victim = sameUserLive.shift();
         if (victim) victim.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
       }
     }
 
-    const tabId = sid + ':' + crypto.randomBytes(4).toString('hex');
+    const tabId = tabKeyParam || (sid + ':' + crypto.randomBytes(4).toString('hex'));
     const commonOpts = {
       sid,
       siteId: site.id,
       tabId,
+      tabKey: tabId,
       clientIp,
       isAuthenticated: isAuthLoaded,
       credStore,
@@ -1295,7 +1417,18 @@ server.on('upgrade', (req, socket, head) => {
     };
 
     let sess;
-    if (useMux && muxHost) {
+    if (USE_KVM_ENGINE && kvmManager) {
+      sess = new KvmMicroVmSession(Object.assign({}, commonOpts, {
+        manager: kvmManager,
+        origin: site.origin,
+        upstreamHost: site.upstreamHost,
+        upstreamPort: site.upstreamPort,
+        serverName: site.serverName,
+        insecure: site.insecure,
+        assetPrefix: ASSET_PREFIX,
+        resurrectedHandle: claimedRestore ? claimedRestore.vmHandle : null,
+      }));
+    } else if (useMux && muxHost) {
       serverStats.muxSessionsStarted++;
       sess = new IframeMuxSession(Object.assign({}, commonOpts, { host: muxHost }));
     } else {
@@ -1326,7 +1459,7 @@ server.on('upgrade', (req, socket, head) => {
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      slot.active = Math.max(0, slot.active - 1);
+      if (slot) slot.active = Math.max(0, slot.active - 1);
       if (shard) {
         shard.active = Math.max(0, shard.active - 1);
         shard.closedSinceGc = (shard.closedSinceGc || 0) + 1;
@@ -1342,7 +1475,7 @@ server.on('upgrade', (req, socket, head) => {
       activeSessions.delete(sess);
       if (sessionByKey.get(sessKey) === sess) sessionByKey.delete(sessKey);
       sess.close().then(async () => {
-        if (shard && shard.active === 0 && shard.peakActive >= 4 && !shard.recycling && slot.browser && slot.browser.connected) {
+        if (shard && shard.active === 0 && shard.peakActive >= 4 && !shard.recycling && slot && slot.browser && slot.browser.connected) {
           shard.recycling = true;
           const oldCtx = shard.ctx;
           try {
@@ -1362,18 +1495,38 @@ server.on('upgrade', (req, socket, head) => {
     ws.on('error', cleanup);
 
     sess.start(startPath).catch((err) => {
-      console.error('[arche-3.3] session start failed:', err && err.message || err);
+      console.error('[arche-4.0] session start failed:', err && err.message || err);
       cleanup();
       if (ws.readyState === 1) ws.close(1011, 'blink session failed');
     });
   });
 });
 
+function gracefulShutdown(sig) {
+  console.log(`[arche-4.0] received ${sig}, cleaning up all MicroVMs & browsers...`);
+  if (kvmManager) kvmManager.shutdownAll();
+  cryptoVault.destroy();
+  for (const s of pool) { try { if (s && s.browser) s.browser.close(); } catch {} }
+  process.exit(0);
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
 (async () => {
-  for (let i = 0; i < BROWSER_POOL_SIZE; i++) {
-    pool.push(await launchRasterlessBrowser(i));
+  if (USE_KVM_ENGINE && kvmManager) {
+    await kvmManager.ensureBaseReady();
+    if (DEFAULT_ORIGIN) {
+      // Pre-warm default origin's Per-Site CoW Base + Standby Pool so Visitor #1 gets instant ~100ms paint & ~500KB deltas!
+      kvmManager.ensureSiteBase({ origin: DEFAULT_ORIGIN }).then((b) => kvmManager._refillStandbyPool(b)).catch(() => {});
+    }
+    // Optional lightweight helper browser for L0 static snapshots (never fails startup if unavailable)
+    try { pool.push(await launchRasterlessBrowser(0)); } catch (e) { console.warn('[arche-4.0] L0 helper browser skipped:', e && e.message); }
+  } else {
+    for (let i = 0; i < BROWSER_POOL_SIZE; i++) {
+      pool.push(await launchRasterlessBrowser(i));
+    }
   }
   server.listen(PORT, BIND, () => {
-    console.log(`[arche-3.3-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)})`);
+    console.log(`[arche-4.0] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, kvm=${USE_KVM_ENGINE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${pool.length}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC})`);
   });
 })().catch((e) => { console.error(e); process.exit(1); });
