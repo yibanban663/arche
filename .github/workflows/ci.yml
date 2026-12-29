@@ -76,3 +76,40 @@ jobs:
       - name: 清理冒烟容器
         if: always()
         run: docker rm -f ci-collector || true
+
+  blink-vm:
+    name: Arche 3.3 (blink-vm) 语法、Docker 与毕业门验证
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: blink-vm 语法检查
+        run: |
+          for f in blink-vm/*.js blink-vm/lib/*.js blink-vm/public/*.js; do
+            node --check "$f"
+          done
+          echo BLINK_VM_SYNTAX_OK
+      - name: 构建 Arche 3.3 镜像（基于 arche:ci）
+        run: |
+          docker build -t arche:ci .
+          docker build --build-arg BASE_IMAGE=arche:ci -t arche:v3.3-ci ./blink-vm
+      - name: 非 root 与健康检查冒烟
+        run: |
+          docker run --security-opt "seccomp=$PWD/docker/seccomp-chromium.json" \
+            --security-opt no-new-privileges:true \
+            --rm --memory 1g arche:v3.3-ci id -u | grep -qx '10042'
+          echo NON_ROOT_OK
+      - name: Arche 3.3 全量回归（通用性 8/8 + E2E 6/6 + 毕业门 3/3）
+        run: |
+          docker run --security-opt "seccomp=$PWD/docker/seccomp-chromium.json" \
+            --security-opt no-new-privileges:true \
+            --rm --shm-size 512m --memory 4g --memory-swap 4g --cpus 3 \
+            arche:v3.3-ci sh -ec '
+              timeout 300 node test-generality-suite.js
+              timeout 420 node test-v33-full.js
+              timeout 420 node test-v33-graduation.js
+            '
+          echo BLINK_VM_GRADUATION_OK

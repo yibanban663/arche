@@ -55,8 +55,30 @@ const BG_WARM_MS = Number(process.env.SPLIT_BG_WARM_MS || 3000);
 const BG_COLD_MS = Number(process.env.SPLIT_BG_COLD_MS || 15000);
 const PRESSURE_WARM_MS = Number(process.env.SPLIT_PRESSURE_WARM_MS || 15000);
 const PRESSURE_COLD_MS = Number(process.env.SPLIT_PRESSURE_COLD_MS || 90000);
-const MEM_BUDGET_MB = Number(process.env.SPLIT_MEM_BUDGET_MB || 3200);
-const ISOLATION_MODE = String(process.env.SPLIT_ISOLATION_MODE || 'shared-shard').trim().toLowerCase(); // 'iframe-mux' | 'shared-shard' | 'strict-process'
+function detectContainerMemoryMB() {
+  if (process.platform !== 'linux') return 0;
+  const readBytes = (p) => {
+    try {
+      const s = fs.readFileSync(p, 'utf8').trim();
+      if (!s || s === 'max') return 0;
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0 || n > 1e14) return 0; // ignore unlimited sentinel (~9e18)
+      return n;
+    } catch (e) { return 0; }
+  };
+  const bytes = readBytes('/sys/fs/cgroup/memory.max') || readBytes('/sys/fs/cgroup/memory/memory.limit_in_bytes');
+  return bytes > 0 ? Math.round(bytes / 1048576) : 0;
+}
+
+const CONTAINER_MEM_MB = detectContainerMemoryMB();
+const MEM_BUDGET_MB = (() => {
+  if (process.env.SPLIT_MEM_BUDGET_MB !== undefined && String(process.env.SPLIT_MEM_BUDGET_MB).trim() !== '') {
+    return Number(process.env.SPLIT_MEM_BUDGET_MB);
+  }
+  return CONTAINER_MEM_MB > 0 ? Math.max(1024, Math.round(CONTAINER_MEM_MB * 0.78)) : 3200;
+})();
+const RAW_ISOLATION_MODE = String(process.env.SPLIT_ISOLATION_MODE || 'iframe-mux').trim().toLowerCase();
+const ISOLATION_MODE = RAW_ISOLATION_MODE === 'strict' ? 'strict-process' : RAW_ISOLATION_MODE; // 'iframe-mux' | 'shared-shard' | 'strict-process'
 const BROWSER_POOL_SIZE = Math.max(1, Math.min(12, Number(process.env.SPLIT_BROWSER_POOL || 4)));
 const SHARDS_PER_BROWSER = Math.max(1, Math.min(8, Number(process.env.SPLIT_SHARDS_PER_BROWSER || 4)));
 const MUX_MAX_SLOTS = Math.max(10, Math.min(200, Number(process.env.SPLIT_MUX_MAX_SLOTS || 100)));
@@ -71,11 +93,14 @@ const WAKE_PER_MIN_IP = Number(process.env.SPLIT_WAKE_PER_MIN_IP || 30);
 const AUTH_POOL_RESERVE_RATIO = Number(process.env.SPLIT_AUTH_POOL_RESERVE || 0.80);
 const MAX_ANON_HOT_PER_IP = Number(process.env.SPLIT_MAX_ANON_HOT_PER_IP || 8);
 const COOKIE_SECRET = String(process.env.SPLIT_COOKIE_SECRET || ADMIN_SECRET || PHANTOM_SECRET);
+const STATE_ENC_SECRET = String(process.env.SPLIT_STATE_ENC_SECRET || process.env.SPLIT_COOKIE_SECRET || ADMIN_SECRET || '');
 const DROP_WS_ON_COLD = process.env.SPLIT_DROP_WS_ON_COLD !== '0';
 const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
 const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
 const CHROME_NO_SANDBOX = process.env.SPLIT_CHROME_NO_SANDBOX === '1';
 const KSM_PRELOAD_PATH = process.env.SPLIT_KSM_PRELOAD || '';
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 });
 const CHROME_EXECUTABLE_PATH = (() => {
   if (process.env.SPLIT_CHROME_EXECUTABLE_PATH) return process.env.SPLIT_CHROME_EXECUTABLE_PATH;
   if (!usingPuppeteerCore) return '';
@@ -96,7 +121,7 @@ const siteRegistry = createSiteRegistry({
   trustProxyHeaders: TRUST_PROXY_HEADERS,
   strictMultiSite: STRICT_MULTI_SITE,
 });
-const stateStore = createStateStore({ redisUrl: REDIS_URL, ttlSec: REDIS_TTL_SEC });
+const stateStore = createStateStore({ redisUrl: REDIS_URL, ttlSec: REDIS_TTL_SEC, encSecret: STATE_ENC_SECRET });
 const dosGuard = createDosGuard({
   secret: COOKIE_SECRET,
   trustProxyHeaders: TRUST_PROXY_HEADERS,
@@ -516,6 +541,12 @@ const sweeper = setInterval(() => {
   for (const [tok, rec] of pendingDownloads.entries()) {
     if (now - rec.at > 120000) pendingDownloads.delete(tok);
   }
+  for (const [ck, ce] of assetCache.entries()) {
+    if (now - ce.at > 300000) assetCache.delete(ck);
+  }
+  for (const [sk, se] of staticSnapshotCache.entries()) {
+    if (now - se.at > STATIC_SNAPSHOT_TTL_MS) staticSnapshotCache.delete(sk);
+  }
   stateStore.pruneLocal(8000, 7200000);
   dosGuard.prune();
 }, 2000);
@@ -642,6 +673,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     method: 'GET',
     path: targetUrl.pathname + targetUrl.search,
     headers: reqHeaders,
+    agent: targetUrl.protocol === 'https:' ? (effSite.insecure ? undefined : httpsAgent) : httpAgent,
   };
   if (targetUrl.protocol === 'https:' && !isExternal) {
     if (effSite.serverName || pinUpstream) reqOpts.servername = effSite.serverName || targetUrl.hostname;
@@ -724,7 +756,8 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
         }
         out = Buffer.from(css, 'utf8');
       }
-      if (status === 200 && out.length <= 2 * 1024 * 1024 && assetCache.size < 400) {
+      if (status === 200 && out.length <= 2 * 1024 * 1024) {
+        if (assetCache.size >= 400) assetCache.delete(assetCache.keys().next().value);
         assetCache.set(cacheKey, { status, contentType: ct, body: out, at: Date.now() });
       }
       res.writeHead(status, {
@@ -786,7 +819,10 @@ function getStats() {
     muxIncompatibleOrigins: [...muxIncompatibleOrigins],
     perBrowserActive: pool.map((s) => (s ? s.active : 0)),
     rasterless: USE_BEGIN_FRAME_CONTROL,
+    containerMemMB: CONTAINER_MEM_MB,
+    memBudgetMB: MEM_BUDGET_MB,
     pressureMode: serverStats.pressureMode,
+    assetCacheSize: assetCache.size,
     activeSessions: activeSessions.size,
     hotSessions: hot,
     warmFrozenSessions: warm,
@@ -918,8 +954,11 @@ const server = http.createServer((req, res) => {
       `arche_blink_sessions_cold_hibernated ${st.coldHibernatedSessions}`,
       `arche_blink_renderers ${st.blinkRenderers}`,
       `arche_blink_pss_bytes ${Math.round(st.blinkPssMB * 1048576)}`,
+      `arche_blink_node_rss_bytes ${Math.round(st.nodeRssMB * 1048576)}`,
+      `arche_blink_mem_budget_bytes ${Math.round(st.memBudgetMB * 1048576)}`,
       `arche_blink_ksm_saved_bytes ${Math.round(st.ksmSavedMB * 1048576)}`,
       `arche_blink_pressure_mode ${st.pressureMode ? 1 : 0}`,
+      `arche_blink_static_snapshots_served_total ${st.staticSnapshotsServed}`,
       `arche_blink_js_blocked_total ${st.jsBlocked}`,
       `arche_blink_ws_unauth_blocked_total ${st.dosGuard.wsRejectedUnauth + st.dosGuard.wsRejectedBadTicket}`,
       `arche_blink_wake_storm_blocked_total ${st.dosGuard.wakeStormBlockedSid + st.dosGuard.wakeStormBlockedIp}`,
@@ -1369,11 +1408,36 @@ server.on('upgrade', (req, socket, head) => {
   });
 });
 
+let shuttingDown = false;
+async function gracefulShutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[arche-3.3-true-blink] received ${sig}, flushing ${activeSessions.size} sessions & shutting down...`);
+  clearInterval(sweeper);
+  const forceTimer = setTimeout(() => process.exit(0), 6000);
+  if (forceTimer.unref) forceTimer.unref();
+  try { server.close(); } catch (e) {}
+  try {
+    const flushes = [];
+    for (const s of activeSessions) {
+      if (s.closed) continue;
+      flushes.push(stateStore.save(s.siteId, s.sid, s.credStore, s.lastPath).catch(() => {}));
+      flushes.push(s.close().catch(() => {}));
+    }
+    await Promise.allSettled(flushes);
+    await Promise.allSettled(pool.map((slot) => (slot && slot.browser ? slot.browser.close().catch(() => {}) : Promise.resolve())));
+    stateStore.close();
+  } catch (e) {}
+  process.exit(0);
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
 (async () => {
   for (let i = 0; i < BROWSER_POOL_SIZE; i++) {
     pool.push(await launchRasterlessBrowser(i));
   }
   server.listen(PORT, BIND, () => {
-    console.log(`[arche-3.3-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)})`);
+    console.log(`[arche-3.3-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)})`);
   });
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -45,7 +45,9 @@
 
 | 套件 | 复现脚本 | 结果 | 覆盖范围 |
 |---|---|---|---|
-| **v3.3 全量 6 套件 E2E + 防 DoS + 复用** | [test-v33-full.js](../blink-vm/test-v33-full.js) | **6 / 6 PASS** | ① 多站点动态路由 + 421 + `X-RBI-Upstream` + `.js` 403；② Iframe-Mux 去 `X-Frame-Options` + 6 隔离面零泄露 + MPA 导航；③ Redis 跨节点冷唤醒；④ L0 静态懒升级 + 风险分升档；⑤ 裸连 WS 403 + 伪造 Cookie 403 + 唤醒风暴拦截（8/15 返回 429）；⑥ 同用户亲和 + 0-MB 草稿保留与恢复 |
+| **v3.3 全量 6 套件 E2E + 防 DoS + 复用** | [test-v33-full.js](../blink-vm/test-v33-full.js) | **6 / 6 PASS** | ① 多站点动态路由 + 421 + `X-RBI-Upstream` + `.js` 403；② Iframe-Mux 去 `X-Frame-Options` + 6 隔离面零泄露 + MPA 导航；③ AES-256-GCM 加密 Redis 跨节点冷唤醒；④ L0 静态懒升级 + 风险分升档；⑤ 裸连 WS 403 + 伪造 Cookie 403 + 唤醒风暴拦截（8/15 返回 429）；⑥ 同用户亲和 + 0-MB 草稿保留与恢复 |
+| **v3.3 毕业门 3 套件（硬断电切换 + 单活跃配额 + 零泄漏浸泡）** | [test-v33-graduation.js](../blink-vm/test-v33-graduation.js) | **3 / 3 PASS**（186 真实 Redis 复测通过） | ① `SIGKILL` Node A 后 Node B 从 AES-256-GCM 加密 Redis（`enc1.` 0 明文泄露）无损恢复 Cookie/JWT/localStorage 与未提交草稿；② `SPLIT_MAX_HOT_PER_USER=1` 下单人开 5 标签服务端仅保活 1 热页；③ 3 轮并发浸泡 `activeSessions=0`、`blinkPssMB=[182.4, 182.7, 182.9] MB` 零泄漏 + `strict` 别名 + `SIGTERM` 退出码 `0` |
+| **L0 公开静态快照高并发基准** | `10.1.1.186:18210` 现网实测 | **500 / 500 PASS（`728 RPS`）** | 50 并发共 500 请求耗时 `687 ms`，P50 `35.87 ms` / P95 `66.26 ms` / Max `92.52 ms`；`activeSessions=0`、`blinkPssMB=292.5 MB`（0 额外 Chromium 内存） |
 | **7 大 Web 技术通用性套件** | [test-generality-suite.js](../blink-vm/test-generality-suite.js) | **8 / 8 PASS** | CSS-in-JS (`insertRule`)、Shadow DOM、Canvas2D、Header-Only 图片尺寸桩、文件上传、源站 WebSocket、`contenteditable` 富文本、0 源站 `<script>` |
 
 ---
@@ -58,12 +60,13 @@ cd blink-vm
 gcc -O2 -shared -fPIC -Wall -o native/libarche_ksm.so native/arche_ksm.c -ldl
 
 # 2. 构建镜像
-docker build -t arche:v3.3.0-mux .
+docker build -t arche:v3.3.1-prod .
 
-# 3. 非 root 运行（保持 Chromium userns 沙箱与最低权限）
+# 3. 非 root 运行（启用 seccomp-chromium.json + no-new-privileges，保留 Chromium userns 沙箱；自动按容器内存 78% 计算 memBudgetMB）
 docker run -d --name arche-v3-blink --restart unless-stopped \
-  -p 18210:18210 --shm-size=1g --memory=8g --cpus=8 \
-  --cap-drop=ALL --security-opt no-new-privileges:true \
+  -p 18210:18210 --shm-size=1g --memory=8g --memory-swap=8g --cpus=8 \
+  --security-opt no-new-privileges:true \
+  --security-opt seccomp=../docker/seccomp-chromium.json \
   -v /sys/kernel/mm/ksm:/sys/kernel/mm/ksm:ro \
   -e SPLIT_ORIGIN=http://10.1.1.192 \
   -e SPLIT_PORT=18210 \
@@ -72,8 +75,10 @@ docker run -d --name arche-v3-blink --restart unless-stopped \
   -e SPLIT_MAX_ACTIVE=1500 \
   -e SPLIT_MAX_HOT_PER_USER=3 \
   -e SPLIT_ADMIN_SECRET=change-me \
+  -e SPLIT_COOKIE_SECRET=change-me \
+  -e SPLIT_REDIS_URL=redis://redis:6379/2 \
   -e SPLIT_KSM_PRELOAD=/app-blink/native/libarche_ksm.so \
-  arche:v3.3.0-mux
+  arche:v3.3.1-prod
 ```
 
 - **健康检查与观测**：`GET /rbi/healthz`、`GET /rbi/stats`、`GET /metrics`（Prometheus）。

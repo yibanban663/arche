@@ -6,6 +6,7 @@
 //   When SPLIT_REDIS_URL is unset, transparently falls back to an in-memory LRU Map with identical async API.
 
 const net = require('node:net');
+const crypto = require('node:crypto');
 
 function encodeRespCommandBuf(args) {
   const parts = [Buffer.from(`*${args.length}\r\n`, 'utf8')];
@@ -164,17 +165,46 @@ function hydrateCred(rawJson) {
   };
 }
 
+function deriveEncKey(secret) {
+  if (!secret) return null;
+  return crypto.createHash('sha256').update('arche3-state-store-v1:' + String(secret)).digest();
+}
+
+function encryptPayload(plainStr, key) {
+  if (!key) return plainStr;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([cipher.update(Buffer.from(plainStr, 'utf8')), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return 'enc1.' + iv.toString('base64url') + '.' + tag.toString('base64url') + '.' + ct.toString('base64url');
+}
+
+function decryptPayload(rawStr, key) {
+  if (!rawStr || typeof rawStr !== 'string') return '';
+  if (!rawStr.startsWith('enc1.')) return rawStr; // backward-compatible plaintext fallback
+  if (!key) throw new Error('encrypted state payload requires encSecret');
+  const parts = rawStr.split('.');
+  if (parts.length !== 4) throw new Error('malformed encrypted state payload');
+  const iv = Buffer.from(parts[1], 'base64url');
+  const tag = Buffer.from(parts[2], 'base64url');
+  const ct = Buffer.from(parts[3], 'base64url');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+}
+
 function createStateStore(opts) {
   const o = opts || {};
   const redisUrl = String(o.redisUrl || '').trim();
   const ttlSec = Math.max(60, Number(o.ttlSec) || 7200);
   const keyPrefix = String(o.keyPrefix || 'arche:sess:');
+  const encKey = deriveEncKey(o.encSecret || '');
   const localMap = new Map();
   let redis = null;
   if (redisUrl) {
     try { redis = new MiniRedisClient(redisUrl); } catch (e) {}
   }
-  const stats = { backend: redis ? 'redis' : 'memory', redisHits: 0, redisSaves: 0, redisErrors: 0 };
+  const stats = { backend: redis ? 'redis' : 'memory', encrypted: Boolean(encKey), redisHits: 0, redisSaves: 0, redisErrors: 0 };
 
   function makeKey(siteId, sid) {
     return `${keyPrefix}${siteId || 'default'}:${sid}`;
@@ -199,7 +229,8 @@ function createStateStore(opts) {
         const raw = await redis.cmd(['GET', k]);
         if (raw) {
           stats.redisHits++;
-          const hydrated = hydrateCred(raw);
+          const plain = decryptPayload(raw, encKey);
+          const hydrated = hydrateCred(plain);
           localMap.set(k, hydrated);
           return hydrated;
         }
@@ -217,7 +248,8 @@ function createStateStore(opts) {
     localMap.set(k, cred);
     if (redis) {
       try {
-        await redis.cmd(['SETEX', k, String(ttlSec), serializeCred(cred, lastPath)]);
+        const payload = encryptPayload(serializeCred(cred, lastPath), encKey);
+        await redis.cmd(['SETEX', k, String(ttlSec), payload]);
         stats.redisSaves++;
       } catch (e) {
         stats.redisErrors++;
@@ -226,10 +258,12 @@ function createStateStore(opts) {
   }
 
   function pruneLocal(maxEntries = 8000, maxAgeMs = 7200000) {
-    if (localMap.size <= maxEntries) return;
     const now = Date.now();
     for (const [k, c] of localMap.entries()) {
       if (now - c.at > maxAgeMs) localMap.delete(k);
+    }
+    while (localMap.size > maxEntries) {
+      localMap.delete(localMap.keys().next().value);
     }
   }
 

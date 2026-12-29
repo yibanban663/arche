@@ -6,15 +6,31 @@
 //   [Suite 3] P2-4 Stateless Redis RESP2 Cross-Node Cold Dehydration & Wakeup (Node 1 -> Redis -> Node 2 keeps HttpOnly Cookie + localStorage!)
 //   [Suite 4] P2-4 L0 Static Clean Snapshot + /rbi-lazy.js On-Demand Live Upgrade + X-RBI-Risk-Level L2 Shield Escalation
 
+const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const puppeteer = require('puppeteer-core');
+let puppeteer;
+let usingCore = false;
+try {
+  puppeteer = require('puppeteer');
+} catch (e) {
+  puppeteer = require('puppeteer-core');
+  usingCore = true;
+}
 const WebSocket = require('ws');
 const { OP } = require('./lib/protocol');
 
-const CHROME_PATH = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+const CHROME_PATH = (() => {
+  if (process.env.SPLIT_CHROME_EXECUTABLE_PATH) return process.env.SPLIT_CHROME_EXECUTABLE_PATH;
+  if (!usingCore) return '';
+  const candidates = process.platform === 'win32'
+    ? ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe']
+    : ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'];
+  for (const c of candidates) { if (fs.existsSync(c)) return c; }
+  return '';
+})();
 const ADMIN_SECRET = 'xuying-test-secret-9988';
 
 function assert(cond, msg) {
@@ -222,10 +238,9 @@ async function spawnArcheNode(envOverrides) {
     SPLIT_BROWSER_POOL: '1',
     SPLIT_SHARDS_PER_BROWSER: '1',
     SPLIT_PHANTOM_DOM: '1',
-    SPLIT_CHROME_EXECUTABLE_PATH: CHROME_PATH,
     SPLIT_WARM_FREEZE_MS: '600000',
     SPLIT_COLD_HIBERNATE_MS: '600000',
-  }, envOverrides);
+  }, CHROME_PATH ? { SPLIT_CHROME_EXECUTABLE_PATH: CHROME_PATH } : {}, envOverrides);
   const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d.toString(); });
@@ -449,7 +464,10 @@ async function wsSnapshot(port, opts = {}) {
     console.log('\n=== [Suite 3] P2-4 Stateless Redis Cross-Node Cold Wakeup ===');
     // =========================================================================
     const rStats = redis.stats();
-    assert(rStats.setCount >= 1 && rStats.keys >= 1, `Node 1 persisted dehydrated session to Redis (keys=${rStats.keys}, sets=${rStats.setCount})`);
+    const redisRawVals = [...redis.store.values()];
+    const allEncrypted = redisRawVals.length > 0 && redisRawVals.every((v) => String(v).startsWith('enc1.') && !String(v).includes('SECRET_alice') && !String(v).includes('secret_alice'));
+    assert(rStats.setCount >= 1 && rStats.keys >= 1 && allEncrypted,
+      `Node 1 persisted AES-256-GCM encrypted session to Redis (keys=${rStats.keys}, sets=${rStats.setCount}, 0 plaintext leak)`);
 
     // Now Alice reconnects with the SAME signed split_sid to Node 2 (both nodes share ADMIN_SECRET as cookie secret!)
     const aliceNode2 = await wsSnapshot(node2.port, { headers: { Host: 'deny.local' }, sidCookie: sidAliceCookie, pagePath: '/page2.htm' });
@@ -474,7 +492,10 @@ async function wsSnapshot(port, opts = {}) {
       'L0 snapshot stripped all origin JS, PUA-encrypted digits (987654 absent), and injected /rbi-lazy.js');
 
     // 4.3 Real Chrome visitor loads L0 page (0 WS while reading!) -> clicks button -> /rbi-lazy.js auto-upgrades to live /rbi/ws!
-    browser = await puppeteer.launch({ executablePath: CHROME_PATH, headless: 'shell', args: ['--no-sandbox'] });
+    const launchOpts = { headless: 'shell', args: process.platform === 'win32' ? [] : ['--disable-dev-shm-usage'] };
+    if (CHROME_PATH) launchOpts.executablePath = CHROME_PATH;
+    if (process.env.SPLIT_CHROME_NO_SANDBOX === '1') launchOpts.args.push('--no-sandbox', '--disable-setuid-sandbox');
+    browser = await puppeteer.launch(launchOpts);
     const page = await browser.newPage();
     let wsOpenedCount = 0;
     const cdp = await page.createCDPSession();

@@ -130,7 +130,6 @@ const ORIGIN_HTML = `<!doctype html>
       SPLIT_BIND: '127.0.0.1',
       SPLIT_BROWSER_POOL: '1',
       SPLIT_PHANTOM_DOM: '0',
-      SPLIT_CHROME_NO_SANDBOX: '1',
     }),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -141,7 +140,9 @@ const ORIGIN_HTML = `<!doctype html>
   });
 
   // Open visitor Chrome against Arche 3.0 (127.0.0.1:18992)
-  const vb = await puppeteer.launch({ headless: 'shell', args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu'] });
+  const vbArgs = ['--disable-dev-shm-usage', '--disable-gpu'];
+  if (process.env.SPLIT_CHROME_NO_SANDBOX === '1') vbArgs.push('--no-sandbox', '--disable-setuid-sandbox');
+  const vb = await puppeteer.launch({ headless: 'shell', args: vbArgs });
   const vp = await vb.newPage();
   await vp.setViewport({ width: 1280, height: 800 });
   await vp.goto('http://127.0.0.1:18992/', { waitUntil: 'domcontentloaded', timeout: 20000 });
