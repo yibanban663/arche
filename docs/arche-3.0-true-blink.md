@@ -37,18 +37,18 @@
 | 实测场景 | 复现脚本 | 实测结果 | 备注 |
 |---|---|---|---|
 | **v3.3 高密度热并发口径** | `blink-vm/` 压测（`10.1.1.186`） | **单机实测 1,500 热会话** | 视源站页面复杂度浮动；重型登录态大表页约 ~32 MB/热页 |
-| **独立 OS 进程纯热压测** | [bench-v3-ksm.js](../blink-vm/bench-v3-ksm.js) | **300 / 300 通过**，峰值总 PSS `6,026.2 MB`，KSM 物理省下 `1,026.0 MB`，折合 `18.95 MB / 进程` | 目标源站：`http://10.1.1.192` React SPA |
-| **500 标签热/温/冷混合在线** | [bench-v3-online-500.js](../blink-vm/bench-v3-online-500.js) | **500 / 500 在线**（100 热 + 100 温冻 + 300 冷脱水），峰值总 PSS `4,215.6 MB`，折合 `8.43 MB / 在线标签` | 冷脱水重水合 `737 ms`；`SIGSTOP→SIGCONT` 温冻唤醒 `3.0~3.5 ms` |
+| **独立 OS 进程纯热压测** | [bench-v3-ksm.js](../blink-vm/benchmarks/bench-v3-ksm.js) | **300 / 300 通过**，峰值总 PSS `6,026.2 MB`，KSM 物理省下 `1,026.0 MB`，折合 `18.95 MB / 进程` | 目标源站：`http://10.1.1.192` React SPA |
+| **500 标签热/温/冷混合在线** | [bench-v3-online-500.js](../blink-vm/benchmarks/bench-v3-online-500.js) | **500 / 500 在线**（100 热 + 100 温冻 + 300 冷脱水），峰值总 PSS `4,215.6 MB`，折合 `8.43 MB / 在线标签` | 冷脱水重水合 `737 ms`；`SIGSTOP→SIGCONT` 温冻唤醒 `3.0~3.5 ms` |
 | **100 并发登录态 68 行大表** | `10.1.1.186` 真机压测 | 100 进程同时在线（39 路完成全表加载，第 40 路起触发源站登录频控），重页 ~`32.2 MB / 页` | 登录至渲染 P50 `2.36 s` / P95 `3.25 s` |
 
 ### 3. 自动化功能与安全回归套件
 
 | 套件 | 复现脚本 | 结果 | 覆盖范围 |
 |---|---|---|---|
-| **v3.3 全量 6 套件 E2E + 防 DoS + 复用** | [test-v33-full.js](../blink-vm/test-v33-full.js) | **6 / 6 PASS** | ① 多站点动态路由 + 421 + `X-RBI-Upstream` + `.js` 403；② Iframe-Mux 去 `X-Frame-Options` + 6 隔离面零泄露 + MPA 导航；③ AES-256-GCM 加密 Redis 跨节点冷唤醒；④ L0 静态懒升级 + 风险分升档；⑤ 裸连 WS 403 + 伪造 Cookie 403 + 唤醒风暴拦截（8/15 返回 429）；⑥ 同用户亲和 + 0-MB 草稿保留与恢复 |
-| **v3.3 毕业门 3 套件（硬断电切换 + 单活跃配额 + 零泄漏浸泡）** | [test-v33-graduation.js](../blink-vm/test-v33-graduation.js) | **3 / 3 PASS**（186 真实 Redis 复测通过） | ① `SIGKILL` Node A 后 Node B 从 AES-256-GCM 加密 Redis（`enc1.` 0 明文泄露）无损恢复 Cookie/JWT/localStorage 与未提交草稿；② `SPLIT_MAX_HOT_PER_USER=1` 下单人开 5 标签服务端仅保活 1 热页；③ 3 轮并发浸泡 `activeSessions=0`、`blinkPssMB=[182.4, 182.7, 182.9] MB` 零泄漏 + `strict` 别名 + `SIGTERM` 退出码 `0` |
+| **v3.3 全量 6 套件 E2E + 防 DoS + 复用** | [test-v33-full.js](../blink-vm/tests/test-v33-full.js) | **6 / 6 PASS** | ① 多站点动态路由 + 421 + `X-RBI-Upstream` + `.js` 403；② Iframe-Mux 去 `X-Frame-Options` + 6 隔离面零泄露 + MPA 导航；③ AES-256-GCM 加密 Redis 跨节点冷唤醒；④ L0 静态懒升级 + 风险分升档；⑤ 裸连 WS 403 + 伪造 Cookie 403 + 唤醒风暴拦截（8/15 返回 429）；⑥ 同用户亲和 + 0-MB 草稿保留与恢复 |
+| **v3.3 毕业门 4 套件（硬断电切换 + 单活跃配额 + 零泄漏浸泡 + 安全并发）** | [test-v33-graduation.js](../blink-vm/tests/test-v33-graduation.js) | **4 / 4 PASS**（186 真实 Redis 复测通过） | ① `SIGKILL` Node A 后 Node B 从 AES-256-GCM 加密 Redis（`enc1.` 0 明文泄露）无损恢复 Cookie/JWT/localStorage 与未提交草稿；② `SPLIT_MAX_HOT_PER_USER=1` 下单人开 5 标签服务端仅保活 1 热页；③ 3 轮并发浸泡 `activeSessions=0`、`blinkPssMB=[161.3, 161.6, 161.7] MB` 零泄漏 + `strict` 别名 + `SIGTERM` 退出码 `0`；④ 8 用户并发同时 `mountSlot` 零串号 + 公网运维接口 401 封堵 + SSRF 403 拦截 |
 | **L0 公开静态快照高并发基准** | `10.1.1.186:18210` 现网实测 | **500 / 500 PASS（`728 RPS`）** | 50 并发共 500 请求耗时 `687 ms`，P50 `35.87 ms` / P95 `66.26 ms` / Max `92.52 ms`；`activeSessions=0`、`blinkPssMB=292.5 MB`（0 额外 Chromium 内存） |
-| **7 大 Web 技术通用性套件** | [test-generality-suite.js](../blink-vm/test-generality-suite.js) | **8 / 8 PASS** | CSS-in-JS (`insertRule`)、Shadow DOM、Canvas2D、Header-Only 图片尺寸桩、文件上传、源站 WebSocket、`contenteditable` 富文本、0 源站 `<script>` |
+| **7 大 Web 技术通用性套件** | [test-generality-suite.js](../blink-vm/tests/test-generality-suite.js) | **8 / 8 PASS** | CSS-in-JS (`insertRule`)、Shadow DOM、Canvas2D、Header-Only 图片尺寸桩、文件上传、源站 WebSocket、`contenteditable` 富文本、0 源站 `<script>` |
 
 ---
 

@@ -88,7 +88,7 @@ jobs:
           node-version: 22
       - name: blink-vm 语法检查
         run: |
-          for f in blink-vm/*.js blink-vm/lib/*.js blink-vm/public/*.js; do
+          for f in blink-vm/*.js blink-vm/lib/*.js blink-vm/public/*.js blink-vm/tests/*.js blink-vm/benchmarks/*.js; do
             node --check "$f"
           done
           echo BLINK_VM_SYNTAX_OK
@@ -102,14 +102,14 @@ jobs:
             --security-opt no-new-privileges:true \
             --rm --memory 1g arche:v3.3-ci id -u | grep -qx '10042'
           echo NON_ROOT_OK
-      - name: Arche 3.3 全量回归（通用性 8/8 + E2E 6/6 + 毕业门 3/3）
+      - name: Arche 3.3 全量回归（通用性 8/8 + E2E 6/6 + 毕业门 4/4）
         run: |
           docker run --security-opt "seccomp=$PWD/docker/seccomp-chromium.json" \
             --security-opt no-new-privileges:true \
             --rm --shm-size 512m --memory 4g --memory-swap 4g --cpus 3 \
             arche:v3.3-ci sh -ec '
-              timeout 300 node test-generality-suite.js
-              timeout 420 node test-v33-full.js
-              timeout 420 node test-v33-graduation.js
+              timeout 300 node tests/test-generality-suite.js
+              timeout 420 node tests/test-v33-full.js
+              timeout 420 node tests/test-v33-graduation.js
             '
           echo BLINK_VM_GRADUATION_OK

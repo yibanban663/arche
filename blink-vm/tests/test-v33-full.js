@@ -20,7 +20,7 @@ try {
   usingCore = true;
 }
 const WebSocket = require('ws');
-const { OP } = require('./lib/protocol');
+const { OP } = require('../lib/protocol');
 
 const CHROME_PATH = (() => {
   if (process.env.SPLIT_CHROME_EXECUTABLE_PATH) return process.env.SPLIT_CHROME_EXECUTABLE_PATH;
@@ -241,7 +241,7 @@ async function spawnArcheNode(envOverrides) {
     SPLIT_WARM_FREEZE_MS: '600000',
     SPLIT_COLD_HIBERNATE_MS: '600000',
   }, CHROME_PATH ? { SPLIT_CHROME_EXECUTABLE_PATH: CHROME_PATH } : {}, envOverrides);
-  const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d.toString(); });
   await new Promise((resolve, reject) => {

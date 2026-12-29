@@ -122,8 +122,8 @@ const ORIGIN_HTML = `<!doctype html>
   });
   await new Promise((r) => originSrv.listen(18991, '127.0.0.1', r));
 
-  // Spawn Arche 3.0 True-Blink server on 127.0.0.1:18992 pointing to foreign origin 18991
-  const arche = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
+  // Spawn Arche 3.3 True-Blink server on 127.0.0.1:18992 pointing to foreign origin 18991
+  const arche = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     env: Object.assign({}, process.env, {
       SPLIT_ORIGIN: 'http://127.0.0.1:18991',
       SPLIT_PORT: '18992',

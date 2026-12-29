@@ -11,7 +11,7 @@ COPY server.js ./
 COPY lib ./lib
 COPY public ./public
 COPY native ./native
-COPY test-v33-full.js test-generality-suite.js test-v33-graduation.js ./
+COPY tests ./tests
 RUN chown -R 10042:10042 /app-blink
 USER 10042:10042
 ENV PUPPETEER_CACHE_DIR=/home/pptruser/.cache/puppeteer

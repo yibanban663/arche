@@ -1,0 +1,51 @@
+name: Build Arche 3.3 Installer
+
+on:
+  push:
+    branches: [main, feat/arche-3.0-true-blink]
+    paths:
+      - 'installer/**'
+      - '.github/workflows/build-installer.yml'
+  pull_request:
+    paths:
+      - 'installer/**'
+      - '.github/workflows/build-installer.yml'
+  workflow_dispatch:
+
+jobs:
+  build-installer:
+    name: 编译 Windows 图形化 .exe 与校验 Linux .sh
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: 校验 Linux 安装脚本语法
+        run: bash -n installer/install-arche.sh
+      - name: 编译 Windows 单文件图形化安装器 (.exe) 与 Linux 二进制
+        working-directory: installer/gui
+        run: |
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui -s -w" -o ../../dist/Arche-3.3-Installer-win64.exe .
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o ../../dist/arche-installer-linux-amd64 .
+          cp ../install-arche.sh ../../dist/install-arche.sh
+          chmod +x ../../dist/install-arche.sh
+          ls -lh ../../dist/
+      - name: 冒烟测试 Linux 二进制 HTTP 图形界面与 /api/env
+        run: |
+          ./dist/arche-installer-linux-amd64 --bind 127.0.0.1 --port 18298 --no-open > /tmp/ui.log 2>&1 &
+          PID=$!
+          trap "kill $PID 2>/dev/null || true" EXIT
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:18298/api/env | grep -q '"os":"linux/amd64"'; then
+              echo "INSTALLER_UI_SMOKE_OK"
+              break
+            fi
+            sleep 0.5
+          done
+          curl -sf http://127.0.0.1:18298/ | grep -q 'Arche 3.3 原刻'
+      - name: 上传安装器制品
+        uses: actions/upload-artifact@v4
+        with:
+          name: arche-3.3-installers
+          path: dist/

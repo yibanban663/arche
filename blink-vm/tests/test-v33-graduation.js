@@ -11,7 +11,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const WebSocket = require('ws');
-const { OP } = require('./lib/protocol');
+const { OP } = require('../lib/protocol');
 
 const SHARED_SECRET = 'grad-cluster-secret-2026-abc123';
 const REDIS_URL_EXT = String(process.env.TEST_REDIS_URL || '').trim();
@@ -171,7 +171,7 @@ async function spawnArche(envOverrides) {
     SPLIT_WARM_FREEZE_MS: '600000',
     SPLIT_COLD_HIBERNATE_MS: '600000',
   }, envOverrides);
-  const child = spawn(process.execPath, [path.join(__dirname, 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (d) => { stderr += d.toString(); });
   await new Promise((resolve, reject) => {

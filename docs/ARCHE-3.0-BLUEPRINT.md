@@ -1,6 +1,6 @@
 # Arche 3.x（原刻 3.x）架构说明与演进记录
 
-> **口径声明**：本文仅记录已落地并经脚本实测的 Arche 3.0–3.3 架构事实。早期的自编 Chromium C++ 裁剪（Phase 2B）与 App-Zygote CoW Fork（Phase 3）因长期维护成本不可接受，**已正式暂停并归档，不作为生产规格或对外承诺**。毕业线规范见 [docs/ARCHITECTURE_GRADUATION_GATE.md](../docs/ARCHITECTURE_GRADUATION_GATE.md)。
+> **口径声明**：本文仅记录已落地并经脚本实测的 Arche 3.0–3.3 架构事实。早期的自编 Chromium C++ 裁剪（Phase 2B）、App-Zygote CoW Fork（Phase 3）与 Firecracker KVM 路线（v4.0）均已正式放弃并清理，不作为生产规格或对外承诺。毕业线规范见 [ARCHITECTURE_GRADUATION_GATE.md](./ARCHITECTURE_GRADUATION_GATE.md)。
 
 ---
 
@@ -9,8 +9,8 @@
 | 引擎代际 | 服务端底座 | 跨用户隔离 | 已实测容量 / 内存指标 | 复现脚本 / 说明 |
 |---|---|---|---|---|
 | **v1.0.0** | 完整 Chromium（截图/冻页） | OS 进程级 | 重页约 62–200 MB/页 | `main` 稳定生产基线（218 项 CI E2E） |
-| **Arche 3.0（`strict`）** | 无光栅 `chrome-headless-shell` | 每用户独立 `BrowserContext` OS 进程 + userns 沙箱 | 300/300 纯热（18.95 MB/进程，KSM 省 1,026 MB）；500/500 混合在线（8.43 MB/标签）；登录大表 ~32.2 MB/页 | [bench-v3-ksm.js](./bench-v3-ksm.js)、[bench-v3-online-500.js](./bench-v3-online-500.js) |
-| **Arche 3.3（`iframe-mux` / `shared-shard`）** | 无光栅 `chrome-headless-shell` + 同源复用 + 6 隔离面虚拟化 | 按 `frameId` 隔离 `credStore` + 虚拟化 Storage/Cookie/BC/IDB（不兼容站自动回退 `strict`） | 单机实测 **1,500 热会话**；60/60 公网站首屏、403 较 v1.0 降 **83%**、控件响应 **26 ms**；3 层防 DoS + Redis 冷唤醒 + 0-MB 草稿复用 | [test-v33-full.js](./test-v33-full.js)（6/6 PASS）、[test-generality-suite.js](./test-generality-suite.js)（8/8 PASS） |
+| **Arche 3.0（`strict`）** | 无光栅 `chrome-headless-shell` | 每用户独立 `BrowserContext` OS 进程 + userns 沙箱 | 300/300 纯热（18.95 MB/进程，KSM 省 1,026 MB）；500/500 混合在线（8.43 MB/标签）；登录大表 ~32.2 MB/页 | [bench-v3-ksm.js](../blink-vm/benchmarks/bench-v3-ksm.js)、[bench-v3-online-500.js](../blink-vm/benchmarks/bench-v3-online-500.js) |
+| **Arche 3.3（`iframe-mux` / `shared-shard`）** | 无光栅 `chrome-headless-shell` + 同源复用 + 6 隔离面虚拟化 | 按 `frameId` 隔离 `credStore` + 虚拟化 Storage/Cookie/BC/IDB（不兼容站自动回退 `strict`） | 单机实测 **1,500 热会话**；60/60 公网站首屏、403 较 v1.0 降 **83%**、控件响应 **26 ms**；3 层防 DoS + 加密 Redis 冷唤醒 + 0-MB 草稿复用 | [test-v33-full.js](../blink-vm/tests/test-v33-full.js)（6/6 PASS）、[test-generality-suite.js](../blink-vm/tests/test-generality-suite.js)（8/8 PASS）、[test-v33-graduation.js](../blink-vm/tests/test-v33-graduation.js)（4/4 PASS） |
 
 ---
 
@@ -32,7 +32,6 @@
 
 ---
 
-## 三、已暂停历史调研记录（非交付规格）
+## 三、已放弃的历史调研说明（非交付规格）
 
-- `phase2-cpp-kit/` 为早期对 Chromium C++ 源码级裁剪（切除 Skia/Viz）与 App-Zygote `fork()` 的可行性调研原型。
-- **暂停原因**：维护私有 Chromium C++ 分支需要长期跟进上游安全补丁与构建链路，交付给客户后无法承担持续维护成本，故已正式停止，仅保留目录供历史溯源。
+- 早期调研的 Chromium C++ 源码级裁剪（Phase 2B）、App-Zygote `fork()`（Phase 3）与 Firecracker KVM 快照卸载（v4.0）均因长期维护成本或瞬时并发/密文体积物理瓶颈已正式停止并从交付分支清理。
