@@ -6,3 +6,6 @@ __pycache__/
 artifacts/
 *.tgz
 *.bak
+.tmp/
+.npm-cache/
+.arche-v3/

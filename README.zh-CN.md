@@ -85,7 +85,7 @@ tools/     检查脚本；走查每一步的读数 → 六个体验数（只出�
 ### Windows：单文件图形化 `.exe`（零依赖，双击即用）
 
 1. 前往 [GitHub Releases（`v3.3.1-installer`）](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer) 直接下载 **`Arche-3.3-Installer-win64.exe`**。
-2. 确保 Docker Desktop 已启动，**双击运行**即可打开暗夜玻璃态图形控制台：
+2. **双击运行**即可打开极简纯白图形控制台（免 UAC 弹窗；支持**本机 Node + Chrome 免 Docker 极速直跑**，也可开启 Docker Desktop 走非 root 生产沙箱）：
    - **🚀 一键安装部署**：自动构建并启动非 root 沙箱容器（`uid=10042` + `seccomp-chromium.json` + `no-new-privileges`），实时流式展示部署日志。
    - **🌐 全球网站测试台**：输入全球任意 HTTP/HTTPS 网址（或点选内置 12 个热门站点快捷标签）一键切换并打开隔离预览，支持 5 项安全与 0-JS 实时体检。
    - **📊 实时运行监控**：实时查看热/温/冷会话、Blink 真实 PSS 内存、源站 JS 与非法 WS 拦截计数。
@@ -97,7 +97,7 @@ tools/     检查脚本；走查每一步的读数 → 六个体验数（只出�
 # 图形化交互菜单（自动启用 whiptail 弹窗或全彩终端菜单）
 bash installer/install-arche.sh
 
-# 启动浏览器暗夜图形化 Web 控制台 (:18299)
+# 启动浏览器纯白图形化 Web 控制台 (:18299)
 bash installer/install-arche.sh --ui
 
 # 非交互一键命令

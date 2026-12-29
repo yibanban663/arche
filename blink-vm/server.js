@@ -379,14 +379,17 @@ async function launchRasterlessBrowser(idx) {
     '--disable-features=BackForwardCache,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks,Translate,MediaRouter,OptimizationHints,PaintHolding',
     '--js-flags=' + jsFlags,
   ];
+  const useNewHeadless = process.env.SPLIT_CHROME_HEADLESS === 'new' ||
+    (usingPuppeteerCore && CHROME_EXECUTABLE_PATH && !/headless[-_]?shell/i.test(CHROME_EXECUTABLE_PATH));
   if (isShared) args.push('--process-per-site');
-  if (USE_BEGIN_FRAME_CONTROL) args.push('--enable-begin-frame-control');
+  if (USE_BEGIN_FRAME_CONTROL && !useNewHeadless) args.push('--enable-begin-frame-control');
   if (CHROME_NO_SANDBOX) args.push('--no-sandbox', '--disable-setuid-sandbox');
   const env = Object.assign({}, process.env);
   if (KSM_PRELOAD_PATH && fs.existsSync(KSM_PRELOAD_PATH)) {
     env.LD_PRELOAD = KSM_PRELOAD_PATH;
   }
-  const launchOpts = { headless: 'shell', args, env };
+  const launchOpts = { headless: useNewHeadless ? true : 'shell', args, env };
+  if (process.env.SPLIT_CHROME_DUMPIO === '1') launchOpts.dumpio = true;
   if (CHROME_EXECUTABLE_PATH) launchOpts.executablePath = CHROME_EXECUTABLE_PATH;
   const b = await puppeteer.launch(launchOpts);
   const shards = [];

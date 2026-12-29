@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,7 @@ const (
 )
 
 type Config struct {
+	RuntimeMode   string `json:"runtimeMode"` // "auto" | "native" | "docker"
 	TargetURL     string `json:"targetUrl"`
 	Port          int    `json:"port"`
 	IsolationMode string `json:"isolationMode"`
@@ -91,24 +93,54 @@ func (b *LogBroker) Unsubscribe(ch chan string) {
 }
 
 var (
-	logs   = newLogBroker()
-	opMu   sync.Mutex
-	opBusy bool
-	opName string
+	logs       = newLogBroker()
+	opMu       sync.Mutex
+	opBusy     bool
+	opName     string
+	nativeMu   sync.Mutex
+	nativeProc *exec.Cmd
+	cfgMu      sync.Mutex
+	memCfg     *Config
 )
 
-func dataDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		home = "."
+func isDirWritable(dir string) bool {
+	if os.MkdirAll(dir, 0o755) != nil {
+		return false
 	}
-	dir := filepath.Join(home, ".arche-v3")
-	_ = os.MkdirAll(dir, 0o755)
-	return dir
+	probe := filepath.Join(dir, ".write-probe")
+	if os.WriteFile(probe, []byte("ok"), 0o600) != nil {
+		return false
+	}
+	_ = os.Remove(probe)
+	return true
+}
+
+func dataDir() string {
+	var cands []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cands = append(cands, filepath.Join(home, ".arche-v3"))
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		cands = append(cands, filepath.Join(filepath.Dir(exe), ".arche-v3"))
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		cands = append(cands, filepath.Join(wd, ".arche-v3"))
+	}
+	cands = append(cands, filepath.Join(os.TempDir(), "arche-v3"))
+	for _, d := range cands {
+		if isDirWritable(d) {
+			return d
+		}
+	}
+	return cands[len(cands)-1]
 }
 
 func configPath() string {
 	return filepath.Join(dataDir(), "config.json")
+}
+
+func nativePidPath() string {
+	return filepath.Join(dataDir(), "native.pid")
 }
 
 func randomSecret() string {
@@ -119,6 +151,7 @@ func randomSecret() string {
 
 func defaultConfig() Config {
 	return Config{
+		RuntimeMode:   "auto",
 		TargetURL:     "https://cn.bing.com",
 		Port:          18210,
 		IsolationMode: "iframe-mux",
@@ -133,10 +166,18 @@ func defaultConfig() Config {
 }
 
 func loadConfig() Config {
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	if memCfg != nil {
+		return *memCfg
+	}
 	cfg := defaultConfig()
 	raw, err := os.ReadFile(configPath())
 	if err == nil {
 		_ = json.Unmarshal(raw, &cfg)
+	}
+	if cfg.RuntimeMode != "native" && cfg.RuntimeMode != "docker" && cfg.RuntimeMode != "auto" {
+		cfg.RuntimeMode = "auto"
 	}
 	if cfg.Port <= 0 || cfg.Port > 65535 {
 		cfg.Port = 18210
@@ -159,10 +200,16 @@ func loadConfig() Config {
 	if cfg.RepoDir == "" || !isArcheRepo(cfg.RepoDir) {
 		cfg.RepoDir = findExistingRepoDir()
 	}
+	copyCfg := cfg
+	memCfg = &copyCfg
 	return cfg
 }
 
 func saveConfig(cfg Config) error {
+	cfgMu.Lock()
+	copyCfg := cfg
+	memCfg = &copyCfg
+	cfgMu.Unlock()
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -182,7 +229,7 @@ func isArcheRepo(dir string) bool {
 func findExistingRepoDir() string {
 	candidates := []string{}
 	if wd, err := os.Getwd(); err == nil {
-		candidates = append(candidates, wd, filepath.Dir(wd), filepath.Dir(filepath.Dir(wd)))
+		candidates = append(candidates, wd, filepath.Dir(wd), filepath.Dir(filepath.Dir(wd)), filepath.Join(wd, "arche-pr176-sync"))
 	}
 	if exe, err := os.Executable(); err == nil {
 		ed := filepath.Dir(exe)
@@ -191,6 +238,32 @@ func findExistingRepoDir() string {
 	candidates = append(candidates, filepath.Join(dataDir(), "repo"))
 	for _, c := range candidates {
 		if isArcheRepo(c) {
+			return c
+		}
+	}
+	return ""
+}
+
+func findLocalChrome() string {
+	if runtime.GOOS == "windows" {
+		cands := []string{
+			filepath.Join(os.Getenv("ProgramFiles"), "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(os.Getenv("LocalAppData"), "Google", "Chrome", "Application", "chrome.exe"),
+			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
+			filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe"),
+		}
+		for _, c := range cands {
+			if c != "" {
+				if _, err := os.Stat(c); err == nil {
+					return c
+				}
+			}
+		}
+		return ""
+	}
+	for _, c := range []string{"/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"} {
+		if _, err := os.Stat(c); err == nil {
 			return c
 		}
 	}
@@ -253,6 +326,11 @@ func hasDockerImage(ctx context.Context, tag string) bool {
 	return err == nil
 }
 
+func dockerRunning(ctx context.Context) (bool, string) {
+	v, err := runCmdCapture(ctx, "", "docker", "version", "--format", "{{.Server.Version}}")
+	return err == nil && v != "", v
+}
+
 func getContainerStatus(ctx context.Context) (running bool, statusText string, imageTag string) {
 	out, err := runCmdCapture(ctx, "", "docker", "ps", "-a", "--filter", "name=^/"+containerName+"$", "--format", "{{.State}}|{{.Status}}|{{.Image}}")
 	if err != nil || out == "" {
@@ -263,6 +341,17 @@ func getContainerStatus(ctx context.Context) (running bool, statusText string, i
 		return false, out, ""
 	}
 	return parts[0] == "running", parts[1], parts[2]
+}
+
+func isHealthzOK(port int) bool {
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/rbi/healthz", port))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode == 200 && bytes.Contains(body, []byte(`"ok":true`))
 }
 
 func fetchArcheStats(port int, secret string) map[string]any {
@@ -291,7 +380,7 @@ func fetchArcheStats(port int, secret string) map[string]any {
 
 func ensureRepo(ctx context.Context, cfg *Config) (string, error) {
 	if isArcheRepo(cfg.RepoDir) {
-		logs.Publish("INFO", "检测到本地 Arche 仓库："+cfg.RepoDir)
+		logs.Publish("INFO", "检测到本地 Arche 源码仓库："+cfg.RepoDir)
 		return cfg.RepoDir, nil
 	}
 	dest := filepath.Join(dataDir(), "repo")
@@ -300,16 +389,165 @@ func ensureRepo(ctx context.Context, cfg *Config) (string, error) {
 		logs.Publish("INFO", "复用已拉取的本地仓库："+dest)
 		return dest, nil
 	}
-	logs.Publish("INFO", "未检测到本地仓库，正在从 GitHub 拉取 Arche 3.3 源码...")
+	logs.Publish("INFO", "正在从 GitHub 拉取 Arche 3.3 源码...")
 	_ = os.RemoveAll(dest)
 	if err := runCmdStream(ctx, "", "git", "clone", "--depth", "1", "-b", defaultBranch, defaultRepoURL, dest); err != nil {
-		return "", fmt.Errorf("拉取仓库失败（请检查网络或手动指定本地仓库）: %w", err)
+		return "", fmt.Errorf("拉取仓库失败: %w", err)
 	}
 	cfg.RepoDir = dest
 	return dest, nil
 }
 
-func startArcheContainer(ctx context.Context, cfg Config, repoDir string) error {
+func stopNativeProcess() {
+	nativeMu.Lock()
+	if nativeProc != nil && nativeProc.Process != nil {
+		pid := nativeProc.Process.Pid
+		if runtime.GOOS == "windows" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = runCmdCapture(ctx, "", "taskkill", "/F", "/T", "/PID", strconv.Itoa(pid))
+			cancel()
+		} else {
+			_ = nativeProc.Process.Kill()
+		}
+		nativeProc = nil
+	}
+	nativeMu.Unlock()
+
+	if b, err := os.ReadFile(nativePidPath()); err == nil {
+		pidStr := strings.TrimSpace(string(b))
+		if pidStr != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if runtime.GOOS == "windows" {
+				_, _ = runCmdCapture(ctx, "", "taskkill", "/F", "/T", "/PID", pidStr)
+			} else {
+				_, _ = runCmdCapture(ctx, "", "kill", "-9", pidStr)
+			}
+			cancel()
+		}
+		_ = os.Remove(nativePidPath())
+	}
+}
+
+func waitHealthy(port int, targetURL string, modeLabel string) error {
+	logs.Publish("INFO", fmt.Sprintf("等待 Arche 3.3 (%s) 健康探活 (http://127.0.0.1:%d/rbi/healthz)...", modeLabel, port))
+	for i := 0; i < 35; i++ {
+		if isHealthzOK(port) {
+			logs.Publish("OK", fmt.Sprintf("Arche 3.3 已就绪！目标站 %s 隔离地址：http://127.0.0.1:%d/", targetURL, port))
+			return nil
+		}
+		time.Sleep(1 * time.Second)
+	}
+	return fmt.Errorf("服务启动超时，请检查日志")
+}
+
+func startNativeArche(ctx context.Context, cfg Config, repoDir string) error {
+	stopNativeProcess()
+
+	chromePath := findLocalChrome()
+	if chromePath == "" {
+		return fmt.Errorf("本机未找到 Chrome / Edge 浏览器，请先安装 Chrome 或切换到 Docker 模式")
+	}
+
+	blinkDir := filepath.Join(repoDir, "blink-vm")
+	wsMod := filepath.Join(blinkDir, "node_modules", "ws")
+	ppCore := filepath.Join(blinkDir, "node_modules", "puppeteer-core")
+	ppFull := filepath.Join(blinkDir, "node_modules", "puppeteer")
+	_, errWs := os.Stat(wsMod)
+	_, errCore := os.Stat(ppCore)
+	_, errFull := os.Stat(ppFull)
+	if errWs != nil || (errCore != nil && errFull != nil) {
+		logs.Publish("INFO", "正在安装本机轻量依赖（ws + puppeteer-core，复用本机 Chrome 无需下载浏览器）...")
+		npmExe := "npm"
+		if runtime.GOOS == "windows" {
+			npmExe = "npm.cmd"
+		}
+		npmCacheDir := filepath.Join(blinkDir, ".npm-cache")
+		_ = os.MkdirAll(npmCacheDir, 0o755)
+		args := []string{"install", "--no-save", "--no-audit", "--no-fund", "--cache", npmCacheDir, "ws", "puppeteer-core"}
+		if cfg.UseCNMirror {
+			args = append(args, "--registry=https://registry.npmmirror.com")
+		}
+		if err := runCmdStream(ctx, blinkDir, npmExe, args...); err != nil {
+			return fmt.Errorf("安装依赖失败: %w", err)
+		}
+		_ = os.RemoveAll(npmCacheDir)
+		logs.Publish("OK", "本机运行时依赖安装完成")
+	} else {
+		logs.Publish("OK", "本机运行时依赖已就绪，跳过安装")
+	}
+
+	l0Flag := "0"
+	if cfg.L0LazyPublic {
+		l0Flag = "1"
+	}
+
+	tmpDir := filepath.Join(blinkDir, ".tmp")
+	_ = os.MkdirAll(tmpDir, 0o755)
+
+	// Filter out inherited TEMP/TMP/TMPDIR so puppeteer-core uses our writable local temp dir
+	var env []string
+	for _, kv := range os.Environ() {
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "TEMP=") || strings.HasPrefix(upper, "TMP=") || strings.HasPrefix(upper, "TMPDIR=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+
+	cmd := exec.Command("node", "server.js")
+	cmd.Dir = blinkDir
+	hideWindow(cmd)
+	cmd.Env = append(env,
+		"TEMP="+tmpDir,
+		"TMP="+tmpDir,
+		"TMPDIR="+tmpDir,
+		fmt.Sprintf("SPLIT_PORT=%d", cfg.Port),
+		"SPLIT_BIND=127.0.0.1",
+		"SPLIT_ORIGIN="+cfg.TargetURL,
+		"SPLIT_ISOLATION_MODE="+cfg.IsolationMode,
+		"SPLIT_BROWSER_POOL=1",
+		"SPLIT_SHARDS_PER_BROWSER=2",
+		"SPLIT_MUX_MAX_SLOTS=100",
+		"SPLIT_MUX_HOSTS_PER_BROWSER=2",
+		fmt.Sprintf("SPLIT_MAX_HOT_PER_USER=%d", cfg.MaxHotPerUser),
+		"SPLIT_L0_LAZY_PUBLIC="+l0Flag,
+		"SPLIT_ADMIN_SECRET="+cfg.AdminSecret,
+		"SPLIT_COOKIE_SECRET="+cfg.AdminSecret,
+		"SPLIT_CHROME_EXECUTABLE_PATH="+chromePath,
+		"SPLIT_CHROME_HEADLESS=new",
+		"SPLIT_CHROME_NO_SANDBOX=1",
+	)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动本机 Node 引擎失败: %w", err)
+	}
+	nativeMu.Lock()
+	nativeProc = cmd
+	nativeMu.Unlock()
+	_ = os.WriteFile(nativePidPath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	logs.Publish("INFO", fmt.Sprintf("已启动本机 Arche 3.3 引擎 (PID=%d, Chrome=%s)", cmd.Process.Pid, filepath.Base(chromePath)))
+
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			t := strings.TrimSpace(sc.Text())
+			if t != "" {
+				logs.Publish("LOG", t)
+			}
+		}
+		_ = cmd.Wait()
+	}()
+
+	return waitHealthy(cfg.Port, cfg.TargetURL, "本机直跑")
+}
+
+func startDockerArche(ctx context.Context, cfg Config, repoDir string) error {
+	stopNativeProcess()
 	_, _ = runCmdCapture(ctx, "", "docker", "rm", "-f", containerName)
 
 	args := []string{
@@ -347,7 +585,7 @@ func startArcheContainer(ctx context.Context, cfg Config, repoDir string) error 
 		"-e", "SPLIT_SHARDS_PER_BROWSER=2",
 		"-e", "SPLIT_MUX_MAX_SLOTS=100",
 		"-e", "SPLIT_MUX_HOSTS_PER_BROWSER=4",
-		"-e", fmt.Sprintf("SPLIT_MAX_HOT_PER_USER=%d", cfg.MaxHotPerUser),
+		fmt.Sprintf("-e"), fmt.Sprintf("SPLIT_MAX_HOT_PER_USER=%d", cfg.MaxHotPerUser),
 		"-e", "SPLIT_L0_LAZY_PUBLIC="+l0Flag,
 		"-e", "SPLIT_ADMIN_SECRET="+cfg.AdminSecret,
 		"-e", "SPLIT_COOKIE_SECRET="+cfg.AdminSecret,
@@ -357,23 +595,17 @@ func startArcheContainer(ctx context.Context, cfg Config, repoDir string) error 
 	if err := runCmdStream(ctx, "", "docker", args...); err != nil {
 		return fmt.Errorf("启动容器失败: %w", err)
 	}
+	return waitHealthy(cfg.Port, cfg.TargetURL, "Docker 沙箱")
+}
 
-	logs.Publish("INFO", fmt.Sprintf("等待 Arche 3.3 健康探活 (http://127.0.0.1:%d/rbi/healthz)...", cfg.Port))
-	client := &http.Client{Timeout: 2 * time.Second}
-	for i := 0; i < 35; i++ {
-		resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/rbi/healthz", cfg.Port))
-		if err == nil {
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == 200 && bytes.Contains(body, []byte(`"ok":true`)) {
-				logs.Publish("OK", fmt.Sprintf("Arche 3.3 已就绪！目标站 %s 隔离预览地址：http://127.0.0.1:%d/", cfg.TargetURL, cfg.Port))
-				return nil
-			}
-		}
-		time.Sleep(1 * time.Second)
+func resolveRuntimeMode(ctx context.Context, requested string) string {
+	if requested == "docker" || requested == "native" {
+		return requested
 	}
-	tail, _ := runCmdCapture(ctx, "", "docker", "logs", "--tail", "25", containerName)
-	return fmt.Errorf("容器启动超时，最近日志:\n%s", tail)
+	if ok, _ := dockerRunning(ctx); ok {
+		return "docker"
+	}
+	return "native"
 }
 
 func doInstall(cfg Config) error {
@@ -389,11 +621,9 @@ func doInstall(cfg Config) error {
 		cfg.AdminSecret = randomSecret()
 	}
 
-	logs.Publish("INFO", "========== 开始一键安装部署 Arche 3.3 ==========")
-	if _, err := runCmdCapture(ctx, "", "docker", "info"); err != nil {
-		return fmt.Errorf("Docker 未启动或未安装，请先启动 Docker Desktop / Docker 服务")
-	}
-	logs.Publish("OK", "Docker 引擎检测正常")
+	mode := resolveRuntimeMode(ctx, cfg.RuntimeMode)
+	cfg.RuntimeMode = mode
+	logs.Publish("INFO", fmt.Sprintf("========== 开始一键安装部署 Arche 3.3（运行模式：%s）==========", mode))
 
 	repoDir, err := ensureRepo(ctx, &cfg)
 	if err != nil {
@@ -401,14 +631,30 @@ func doInstall(cfg Config) error {
 	}
 	_ = saveConfig(cfg)
 
+	if mode == "native" {
+		if _, err := runCmdCapture(ctx, "", "node", "-v"); err != nil {
+			return fmt.Errorf("未检测到 Node.js，请先安装 Node.js 20+ 或启动 Docker Desktop")
+		}
+		if err := startNativeArche(ctx, cfg, repoDir); err != nil {
+			return err
+		}
+		_ = saveConfig(cfg)
+		return nil
+	}
+
+	if ok, _ := dockerRunning(ctx); !ok {
+		return fmt.Errorf("Docker 未启动，请先启动 Docker Desktop，或将运行模式切换为「本机免 Docker 极速直跑」")
+	}
+	logs.Publish("OK", "Docker 引擎检测正常")
+
 	if !hasDockerImage(ctx, baseImageName) {
-		logs.Publish("INFO", "首次构建基础浏览器底座镜像 "+baseImageName+"（约需 2–4 分钟，后续复用缓存秒级完成）...")
+		logs.Publish("INFO", "首次构建浏览器底座镜像 "+baseImageName+"（约需 2–4 分钟，后续复用缓存）...")
 		if err := runCmdStream(ctx, repoDir, "docker", "build", "-t", baseImageName, "."); err != nil {
 			return fmt.Errorf("构建基础镜像失败: %w", err)
 		}
-		logs.Publish("OK", "基础镜像 "+baseImageName+" 构建完成")
+		logs.Publish("OK", "基础镜像构建完成")
 	} else {
-		logs.Publish("OK", "已检测到本地基础镜像 "+baseImageName+"，跳过底座构建")
+		logs.Publish("OK", "复用本地基础镜像 "+baseImageName)
 	}
 
 	logs.Publish("INFO", "正在构建 Arche 3.3 引擎镜像 "+prodImageName+"...")
@@ -422,7 +668,7 @@ func doInstall(cfg Config) error {
 	}
 	logs.Publish("OK", "镜像 "+prodImageName+" 构建成功")
 
-	if err := startArcheContainer(ctx, cfg, repoDir); err != nil {
+	if err := startDockerArche(ctx, cfg, repoDir); err != nil {
 		return err
 	}
 	_ = saveConfig(cfg)
@@ -438,13 +684,21 @@ func doSwitchSite(targetURL string) error {
 		return err
 	}
 	cfg := loadConfig()
-	if !hasDockerImage(ctx, prodImageName) {
-		return fmt.Errorf("尚未安装 %s，请先点击“一键安装部署”", prodImageName)
-	}
 	cfg.TargetURL = cleanURL
+	repoDir, err := ensureRepo(ctx, &cfg)
+	if err != nil {
+		return err
+	}
 	_ = saveConfig(cfg)
-	logs.Publish("INFO", "正在切换隔离目标网站 -> "+cleanURL)
-	return startArcheContainer(ctx, cfg, cfg.RepoDir)
+	mode := resolveRuntimeMode(ctx, cfg.RuntimeMode)
+	logs.Publish("INFO", fmt.Sprintf("正在一键切换全球测试网站 -> %s（%s）", cleanURL, mode))
+	if mode == "native" {
+		return startNativeArche(ctx, cfg, repoDir)
+	}
+	if !hasDockerImage(ctx, prodImageName) {
+		return fmt.Errorf("尚未构建 %s，请先点击「一键安装并启动」", prodImageName)
+	}
+	return startDockerArche(ctx, cfg, repoDir)
 }
 
 func doUninstall(removeImages bool, removeData bool) error {
@@ -452,17 +706,19 @@ func doUninstall(removeImages bool, removeData bool) error {
 	defer cancel()
 
 	logs.Publish("INFO", "========== 开始一键彻底卸载 Arche 3.3 ==========")
-	if out, err := runCmdCapture(ctx, "", "docker", "rm", "-f", containerName); err == nil {
-		logs.Publish("OK", "已停止并移除容器："+out)
-	} else {
-		logs.Publish("INFO", "容器 "+containerName+" 不存在或已移除")
-	}
+	stopNativeProcess()
+	logs.Publish("OK", "已停止本机 Arche 3.3 运行进程")
 
-	if removeImages {
-		for _, img := range []string{prodImageName, baseImageName} {
-			if hasDockerImage(ctx, img) {
-				if err := runCmdStream(ctx, "", "docker", "rmi", "-f", img); err == nil {
-					logs.Publish("OK", "已删除镜像："+img)
+	if ok, _ := dockerRunning(ctx); ok {
+		if out, err := runCmdCapture(ctx, "", "docker", "rm", "-f", containerName); err == nil {
+			logs.Publish("OK", "已停止并移除容器："+out)
+		}
+		if removeImages {
+			for _, img := range []string{prodImageName, baseImageName} {
+				if hasDockerImage(ctx, img) {
+					if err := runCmdStream(ctx, "", "docker", "rmi", "-f", img); err == nil {
+						logs.Publish("OK", "已删除 Docker 镜像："+img)
+					}
 				}
 			}
 		}
@@ -491,7 +747,6 @@ func runSiteAudit(cfg Config) map[string]any {
 		checks = append(checks, map[string]any{"name": name, "pass": pass, "detail": detail})
 	}
 
-	// 1. Shell HTML check
 	t0 := time.Now()
 	resp, err := client.Get(base + "/")
 	if err != nil {
@@ -510,7 +765,6 @@ func runSiteAudit(cfg Config) map[string]any {
 	add("隔离首屏外壳响应", resp.StatusCode == 200 && hasSplitClient, fmt.Sprintf("HTTP %d · %dms · 档位 %s · 签名 Cookie=%v", resp.StatusCode, shellMs, tier, hasSignedSid))
 	add("CSP 零源站脚本策略", strings.Contains(csp, "script-src 'self'"), csp)
 
-	// 2. Origin .js block check
 	rJs, err := client.Get(base + "/rbi/m/app-bundle.js")
 	if err == nil {
 		rJs.Body.Close()
@@ -519,7 +773,6 @@ func runSiteAudit(cfg Config) map[string]any {
 		add("源站 JS 脚本拦截 (/rbi/m/*.js)", false, err.Error())
 	}
 
-	// 3. Public telemetry lock check (simulate proxy-forwarded visitor without secret)
 	reqPub, _ := http.NewRequest("GET", base+"/rbi/stats", nil)
 	reqPub.Header.Set("X-Forwarded-For", "203.0.113.10")
 	reqPub.Header.Set("X-RBI-Client-IP", "203.0.113.10")
@@ -529,17 +782,15 @@ func runSiteAudit(cfg Config) map[string]any {
 		add("公网运维接口鉴权封堵 (/rbi/stats)", rPub.StatusCode == 401, fmt.Sprintf("模拟外部访客返回 HTTP %d（预期 401）", rPub.StatusCode))
 	}
 
-	// 4. SSRF block check
 	rSsrf, err := client.Get(base + "/rbi/x/aHR0cDovLzE2OS4yNTQuMTY5LjI1NC9sYXRlc3QvbWV0YS1kYXRhLw")
 	if err == nil {
 		rSsrf.Body.Close()
 		add("跨站 SSRF 内网探测拦截 (/rbi/x/)", rSsrf.StatusCode == 403, fmt.Sprintf("探测元数据地址返回 HTTP %d（预期 403）", rSsrf.StatusCode))
 	}
 
-	// 5. Internal telemetry stats check
 	stats := fetchArcheStats(cfg.Port, cfg.AdminSecret)
 	if stats != nil {
-		add("引擎状态与内存预算", true, fmt.Sprintf("模式=%v · 浏览器池=%v · Blink PSS=%v MB / 预算 %v MB", stats["isolationMode"], stats["browserPool"], stats["blinkPssMB"], stats["memBudgetMB"]))
+		add("引擎状态与隔离配置", true, fmt.Sprintf("模式=%v · 浏览器池=%v · Node RSS=%v MB · 源站JS已拦=%v", stats["isolationMode"], stats["browserPool"], stats["nodeRssMB"], stats["jsBlocked"]))
 		res["stats"] = stats
 	}
 	res["checks"] = checks
@@ -549,7 +800,6 @@ func runSiteAudit(cfg Config) map[string]any {
 func openBrowserApp(targetURL string) {
 	switch runtime.GOOS {
 	case "windows":
-		// Prefer Edge or Chrome --app mode for a sleek native desktop window!
 		browserCandidates := []string{
 			filepath.Join(os.Getenv("ProgramFiles(x86)"), "Microsoft", "Edge", "Application", "msedge.exe"),
 			filepath.Join(os.Getenv("ProgramFiles"), "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -560,7 +810,7 @@ func openBrowserApp(targetURL string) {
 		for _, b := range browserCandidates {
 			if b != "" {
 				if _, err := os.Stat(b); err == nil {
-					cmd := exec.Command(b, "--app="+targetURL, "--window-size=1180,820")
+					cmd := exec.Command(b, "--app="+targetURL, "--window-size=1220,840")
 					hideWindow(cmd)
 					if err := cmd.Start(); err == nil {
 						return
@@ -655,9 +905,15 @@ func main() {
 		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 		defer cancel()
 		cfg := loadConfig()
-		dockerVer, dockerErr := runCmdCapture(ctx, "", "docker", "version", "--format", "{{.Server.Version}}")
-		gitVer, gitErr := runCmdCapture(ctx, "", "git", "--version")
-		running, statusText, img := getContainerStatus(ctx)
+		dockerOk, dockerVer := dockerRunning(ctx)
+		nodeVer, nodeErr := runCmdCapture(ctx, "", "node", "-v")
+		chromePath := findLocalChrome()
+		dockerActive, statusText, img := getContainerStatus(ctx)
+		liveHealthy := isHealthzOK(cfg.Port)
+		running := dockerActive || liveHealthy
+		if !dockerActive && liveHealthy {
+			statusText = "本机直跑运行中"
+		}
 		var stats map[string]any
 		if running {
 			stats = fetchArcheStats(cfg.Port, cfg.AdminSecret)
@@ -667,12 +923,14 @@ func main() {
 		opMu.Unlock()
 		writeJSON(w, 200, map[string]any{
 			"os":              runtime.GOOS + "/" + runtime.GOARCH,
-			"dockerOk":        dockerErr == nil && dockerVer != "",
+			"dockerOk":        dockerOk,
 			"dockerVersion":   dockerVer,
-			"gitOk":           gitErr == nil,
-			"gitVersion":      gitVer,
-			"hasBaseImage":    hasDockerImage(ctx, baseImageName),
-			"hasProdImage":    hasDockerImage(ctx, prodImageName),
+			"nodeOk":          nodeErr == nil && nodeVer != "",
+			"nodeVersion":     nodeVer,
+			"chromeOk":        chromePath != "",
+			"chromeName":      filepath.Base(chromePath),
+			"hasBaseImage":    dockerOk && hasDockerImage(ctx, baseImageName),
+			"hasProdImage":    dockerOk && hasDockerImage(ctx, prodImageName),
 			"running":         running,
 			"containerStatus": statusText,
 			"containerImage":  img,
