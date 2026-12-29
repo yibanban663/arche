@@ -9,3 +9,4 @@ artifacts/
 .tmp/
 .npm-cache/
 .arche-v3/
+installer/setup/payload/*.gz

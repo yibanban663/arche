@@ -363,37 +363,36 @@
     font-size: 13px;
   }
 
-  /* Ceramic Light Log Console */
-  .terminal {
-    height: 176px;
-    background: var(--surface);
+  /* Minimalist Floating Toast Notification */
+  .toast-wrap {
+    position: fixed;
+    right: 26px;
+    bottom: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 999;
+    pointer-events: none;
+  }
+  .toast {
+    background: #ffffff;
     border: 1px solid var(--border);
-    border-radius: 14px;
-    display: flex; flex-direction: column;
-    overflow: hidden;
-    box-shadow: var(--shadow-sm);
+    box-shadow: 0 12px 32px -8px rgba(15, 23, 42, 0.14);
+    border-radius: 12px;
+    padding: 11px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    max-width: 420px;
+    animation: toastIn 0.2s ease;
   }
-  .term-head {
-    padding: 8px 14px;
-    background: var(--surface-subtle);
-    border-bottom: 1px solid var(--border);
-    font-size: 12px; font-weight: 600; color: var(--ink-2);
-    display: flex; align-items: center; justify-content: space-between;
-  }
-  .term-body {
-    flex: 1;
-    overflow-y: auto;
-    padding: 10px 14px;
-    font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
-    font-size: 12px;
-    line-height: 1.6;
-    color: #334155;
-    background: #fcfdff;
-  }
-  .log-ok { color: #047857; font-weight: 500; }
-  .log-err { color: #dc2626; font-weight: 500; }
-  .log-cmd { color: #1d4ed8; }
-  .log-info { color: #0f172a; }
+  .toast-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--cobalt); }
+  .toast.ok .toast-dot { background: var(--ok); }
+  .toast.err .toast-dot { background: var(--danger); }
+  @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
   code {
     background: #f1f5f9; border: 1px solid #e2e8f0;
     padding: 1px 6px; border-radius: 6px; font-size: 12px; color: #0f172a;
@@ -645,17 +644,9 @@
         </div>
       </section>
     </div>
-
-    <!-- CERAMIC LIGHT LOG CONSOLE -->
-    <div class="terminal">
-      <div class="term-head">
-        <span>实时部署与运行日志</span>
-        <button style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:12px;font-weight:500" onclick="document.getElementById('log-body').innerHTML=''">清空视图</button>
-      </div>
-      <div id="log-body" class="term-body"></div>
-    </div>
   </main>
 </div>
+<div id="toast-wrap" class="toast-wrap"></div>
 
 <script>
 const titles = {
@@ -684,16 +675,30 @@ document.querySelectorAll('.nav-btn').forEach(btn => {
   };
 });
 
+function showToast(msg, type) {
+  const wrap = document.getElementById('toast-wrap');
+  if (!wrap) return;
+  const el = document.createElement('div');
+  el.className = 'toast ' + (type || 'info');
+  el.innerHTML = `<span class="toast-dot"></span><span></span>`;
+  el.querySelector('span:last-child').textContent = msg;
+  wrap.appendChild(el);
+  while (wrap.children.length > 3) wrap.removeChild(wrap.firstChild);
+  setTimeout(() => {
+    el.style.transition = 'opacity 0.25s ease';
+    el.style.opacity = '0';
+    setTimeout(() => el.remove(), 260);
+  }, 3600);
+}
+
+let esReadyAt = Date.now() + 900;
 function appendLog(line) {
-  const el = document.getElementById('log-body');
-  const div = document.createElement('div');
-  if (line.includes('[OK]')) div.className = 'log-ok';
-  else if (line.includes('[ERR]')) div.className = 'log-err';
-  else if (line.includes('[CMD]')) div.className = 'log-cmd';
-  else if (line.includes('[INFO]')) div.className = 'log-info';
-  div.textContent = line;
-  el.appendChild(div);
-  el.scrollTop = el.scrollHeight;
+  if (Date.now() < esReadyAt) return;
+  if (line.includes('[OK]')) {
+    showToast(line.replace(/^.*\[OK\]\s*/, ''), 'ok');
+  } else if (line.includes('[ERR]')) {
+    showToast(line.replace(/^.*\[ERR\]\s*/, ''), 'err');
+  }
 }
 
 const es = new EventSource('/api/logs');

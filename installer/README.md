@@ -2,9 +2,10 @@
 
 提供 **Windows 单文件图形化 `.exe`** 与 **Linux / macOS 图形化 `.sh`**，支持一键安装部署、全球任意网站一键切换隔离测试、0-JS 实时安全体检与一键彻底卸载。
 
-## 1. Windows（原生商业级桌面客户端 `.exe`）
+## 1. Windows（官方标准安装包 + 原生商业级桌面客户端）
 
-- **直接下载**：从本仓库 GitHub Releases 下载 `Arche-3.3-Installer-win64.exe`（仅 ~7.5 MB 单文件，基于原生 Win32 + WebView2 封装，内置多分辨率 Arche 盾牌图标、Windows 文件版本元数据、`asInvoker` + `PerMonitorV2` 高分屏清单，双击免 UAC 弹窗秒开，**不弹任何浏览器窗口**）。
+- **官方安装与卸载包（推荐）**：从 GitHub Releases 下载 **`Arche-3.3-Setup-win64.exe`**（~10 MB，纯白无边框安装/卸载向导，免管理员权限安装到 `%LOCALAPPDATA%\Programs\Arche 3.3`，自动创建桌面与开始菜单快捷方式、注册 Windows「设置 → 已安装的应用 / 控制面板卸载程序」，并附带独立 `Uninstall.exe` 支持一键零残留卸载）。
+- **绿色免安装单文件版**：从 GitHub Releases 下载 **`Arche-3.3-Installer-win64.exe`**（~7.5 MB 单文件，基于原生 Win32 + WebView2 封装，内置多分辨率 Arche 盾牌图标、Windows 文件版本元数据、`asInvoker` + `PerMonitorV2` 高分屏清单，双击免 UAC 弹窗秒开，**不弹任何浏览器窗口**）。
 - **无边框纯白商业桌面体验**：
   - 集成一体化极简纯白可拖拽标题栏 + Windows 11 原生圆角与阴影 + 原生最小化/最大化/关闭按钮，彻底禁用网页右键审查、DevTools、地址栏与浏览器快捷键。
   - 点击右上角「**打开隔离视窗**」直接拉起 Arche 原生隔离视窗承载隔离目标站，全链路与商业客户端一致。

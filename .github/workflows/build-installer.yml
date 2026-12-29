@@ -23,14 +23,16 @@ jobs:
           go-version: '1.22'
       - name: 校验 Linux 安装脚本语法
         run: bash -n installer/install-arche.sh
-      - name: 编译 Windows 单文件图形化安装器 (.exe) 与 Linux 二进制
-        working-directory: installer/gui
+      - name: 编译 Windows 商业桌面客户端、官方安装包 (.exe) 与 Linux 二进制
         run: |
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui -s -w" -o ../../dist/Arche-3.3-Installer-win64.exe .
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o ../../dist/arche-installer-linux-amd64 .
-          cp ../install-arche.sh ../../dist/install-arche.sh
-          chmod +x ../../dist/install-arche.sh
-          ls -lh ../../dist/
+          mkdir -p dist installer/setup/payload
+          (cd installer/gui && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui -s -w" -o ../../dist/Arche-3.3-Installer-win64.exe .)
+          (cd installer/gui && CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -ldflags="-s -w" -o ../../dist/arche-installer-linux-amd64 .)
+          gzip -9 -c dist/Arche-3.3-Installer-win64.exe > installer/setup/payload/arche-desktop.exe.gz
+          (cd installer/setup && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui -s -w" -o ../../dist/Arche-3.3-Setup-win64.exe .)
+          cp installer/install-arche.sh dist/install-arche.sh
+          chmod +x dist/install-arche.sh
+          ls -lh dist/
       - name: 冒烟测试 Linux 二进制 HTTP 图形界面与 /api/env
         run: |
           ./dist/arche-installer-linux-amd64 --bind 127.0.0.1 --port 18298 --no-open > /tmp/ui.log 2>&1 &

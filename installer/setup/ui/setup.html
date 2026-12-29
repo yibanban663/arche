@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arche 3.3 原刻 安装程序</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --subtle: #f8fafc;
+    --border: #e5e9f0;
+    --ink: #0f172a;
+    --ink-2: #475569;
+    --muted: #64748b;
+    --primary: #111827;
+    --cobalt: #2563eb;
+    --ok: #059669;
+    --ok-soft: #ecfdf5;
+    --ok-border: #a7f3d0;
+    --danger: #dc2626;
+    --danger-soft: #fef2f2;
+    --danger-border: #fecaca;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+  input { user-select: text; }
+
+  .frame {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg);
+  }
+  .titlebar {
+    height: 40px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 16px;
+    border-bottom: 1px solid #f1f5f9;
+  }
+  .tb-brand {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12.5px; font-weight: 600; color: var(--ink-2);
+    pointer-events: none;
+  }
+  .tb-dot {
+    width: 18px; height: 18px; border-radius: 5px;
+    background: linear-gradient(145deg, #0f172a, #1e293b);
+    color: #fff; display: grid; place-items: center;
+  }
+  .tb-btns { display: flex; height: 100%; }
+  .tb-btn {
+    width: 44px; height: 100%; border: none; background: transparent;
+    color: #64748b; display: grid; place-items: center; cursor: pointer;
+    transition: background 0.12s, color 0.12s;
+  }
+  .tb-btn:hover { background: #f1f5f9; color: var(--ink); }
+  .tb-btn:focus { outline: none; }
+  .tb-btn.close:hover { background: #ef4444; color: #fff; }
+  .tb-btn svg { width: 11px; height: 11px; stroke: currentColor; fill: none; stroke-width: 1.5; }
+
+  .body {
+    flex: 1;
+    padding: 18px 26px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 0;
+  }
+
+  .hero {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+  .hero-icon {
+    width: 48px; height: 48px; border-radius: 13px;
+    background: linear-gradient(145deg, #0f172a 0%, #1e293b 100%);
+    color: #fff; display: grid; place-items: center;
+    box-shadow: 0 10px 24px -6px rgba(15, 23, 42, 0.32);
+    flex-shrink: 0;
+  }
+  .hero-icon.danger {
+    background: linear-gradient(145deg, #991b1b 0%, #dc2626 100%);
+    box-shadow: 0 10px 24px -6px rgba(220, 38, 38, 0.28);
+  }
+  .hero-title {
+    margin: 0; font-size: 18.5px; font-weight: 700; letter-spacing: -0.3px;
+  }
+  .hero-sub {
+    margin-top: 3px; font-size: 12px; color: var(--muted);
+  }
+
+  .panel {
+    background: var(--subtle);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 13px 16px;
+  }
+  .field-label {
+    font-size: 12px; font-weight: 600; color: var(--ink-2);
+    margin-bottom: 8px; display: block;
+  }
+  .dir-row {
+    display: flex; gap: 8px; align-items: center;
+  }
+  .dir-input {
+    flex: 1; height: 36px; padding: 0 12px;
+    border-radius: 9px; border: 1px solid #d5dce6;
+    background: #fff; color: var(--ink); font-size: 12.5px;
+    font-family: "Cascadia Mono", "Consolas", "Microsoft YaHei", sans-serif;
+    outline: none;
+  }
+  .dir-input:focus { border-color: var(--cobalt); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
+  .browse-btn {
+    height: 36px; padding: 0 14px; border-radius: 9px;
+    border: 1px solid #d5dce6; background: #fff; color: var(--ink);
+    font-size: 12.5px; font-weight: 500; cursor: pointer;
+    transition: background 0.15s;
+  }
+  .browse-btn:hover { background: #f1f5f9; }
+
+  .checks {
+    margin-top: 10px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .chk {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12.5px; color: var(--ink-2); cursor: pointer;
+  }
+  .chk input {
+    width: 15px; height: 15px; accent-color: var(--cobalt); cursor: pointer; margin: 0;
+  }
+
+  .meta-line {
+    font-size: 12px; color: var(--muted);
+    display: flex; justify-content: space-between; margin-top: 10px;
+  }
+
+  .progress-wrap {
+    margin-top: 16px;
+  }
+  .progress-bar-bg {
+    height: 7px; border-radius: 999px; background: #e2e8f0; overflow: hidden;
+  }
+  .progress-bar-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, #111827, #2563eb);
+    transition: width 0.25s ease;
+  }
+  .progress-bar-fill.danger {
+    background: linear-gradient(90deg, #dc2626, #ef4444);
+  }
+  .step-list {
+    margin-top: 14px; display: flex; flex-direction: column; gap: 7px;
+  }
+  .step-item {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12.5px; color: var(--ink-2);
+  }
+  .step-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #cbd5e1; flex-shrink: 0;
+  }
+  .step-item.done .step-dot { background: var(--ok); }
+  .step-item.done { color: var(--ink); }
+  .step-item.err .step-dot { background: var(--danger); }
+  .step-item.err { color: var(--danger); }
+
+  .banner-ok {
+    background: var(--ok-soft); border: 1px solid var(--ok-border);
+    color: #065f46; border-radius: 11px; padding: 14px 16px;
+    font-size: 13px; line-height: 1.6;
+  }
+  .banner-err {
+    background: var(--danger-soft); border: 1px solid var(--danger-border);
+    color: #991b1b; border-radius: 11px; padding: 12px 14px;
+    font-size: 12.5px; margin-top: 12px; display: none;
+  }
+
+  .footer {
+    display: flex; align-items: center; justify-content: space-between;
+    padding-top: 16px; border-top: 1px solid #f1f5f9;
+  }
+  .link-btn {
+    background: transparent; border: none; color: var(--muted);
+    font-size: 12.5px; cursor: pointer; padding: 6px 4px;
+    text-decoration: underline; text-underline-offset: 3px;
+  }
+  .link-btn:hover { color: var(--danger); }
+  .actions { display: flex; gap: 10px; }
+  .btn {
+    height: 38px; padding: 0 20px; border-radius: 10px;
+    font-size: 13.5px; font-weight: 600; cursor: pointer;
+    border: 1px solid transparent; transition: all 0.15s;
+  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--primary); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: #1e293b; }
+  .btn-cobalt { background: var(--cobalt); color: #fff; }
+  .btn-cobalt:hover:not(:disabled) { background: #1d4ed8; }
+  .btn-danger { background: var(--danger); color: #fff; }
+  .btn-danger:hover:not(:disabled) { background: #b91c1c; }
+  .btn-outline { background: #fff; color: var(--ink); border-color: #d5dce6; }
+  .btn-outline:hover:not(:disabled) { background: #f8fafc; }
+
+  .view { display: none; }
+  .view.active { display: block; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <header class="titlebar" id="titlebar">
+    <div class="tb-brand">
+      <div class="tb-dot">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+      </div>
+      <span id="tb-title">Arche 3.3 原刻 · 安装向导</span>
+    </div>
+    <div class="tb-btns">
+      <button type="button" class="tb-btn" tabindex="-1" title="最小化" onclick="winMin()">
+        <svg viewBox="0 0 12 12"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>
+      </button>
+      <button type="button" class="tb-btn close" tabindex="-1" title="关闭" onclick="winClose()">
+        <svg viewBox="0 0 12 12"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="body">
+    <!-- VIEW 1: INSTALL READY -->
+    <div class="view active" id="view-install">
+      <div class="hero">
+        <div class="hero-icon">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+            <path d="M9 12l2 2 4-4" stroke="#60a5fa" stroke-width="2.4"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="hero-title">安装 Arche 3.3 原刻</h1>
+          <div class="hero-sub">版本 3.3.1 · 原生无光栅浏览器隔离桌面客户端 · 免管理员权限安装</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <label class="field-label">安装目录</label>
+        <div class="dir-row">
+          <input id="install-dir" class="dir-input" type="text" value="">
+          <button type="button" class="browse-btn" onclick="browseDir()">更改目录...</button>
+        </div>
+        <div class="checks">
+          <label class="chk"><input id="chk-desktop" type="checkbox" checked> 在桌面创建「Arche 3.3 原刻」快捷方式</label>
+          <label class="chk"><input id="chk-startmenu" type="checkbox" checked> 添加到开始菜单，并注册到 Windows「已安装的应用」</label>
+          <label class="chk"><input id="chk-launch" type="checkbox" checked> 安装完成后立即启动 Arche 3.3 原刻</label>
+        </div>
+        <div class="meta-line">
+          <span>发行商：Arche Security</span>
+          <span>预计占用空间：约 18 MB</span>
+        </div>
+      </div>
+      <div id="err-install" class="banner-err"></div>
+    </div>
+
+    <!-- VIEW 2: UNINSTALL READY -->
+    <div class="view" id="view-uninstall">
+      <div class="hero">
+        <div class="hero-icon danger">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6"/>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+            <path d="M10 11v6"/><path d="M14 11v6"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="hero-title">卸载 Arche 3.3 原刻</h1>
+          <div class="hero-sub" id="un-sub">将从本机彻底移除应用程序、快捷方式与系统注册项</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <label class="field-label">当前已安装路径</label>
+        <div class="dir-row">
+          <input id="un-dir" class="dir-input" type="text" readonly>
+        </div>
+        <div class="checks">
+          <label class="chk"><input id="un-stop" type="checkbox" checked disabled> 停止正在运行的 Arche 3.3 桌面端与隔离引擎</label>
+          <label class="chk"><input id="un-shortcuts" type="checkbox" checked disabled> 移除桌面快捷方式、开始菜单及 Windows 卸载注册表</label>
+          <label class="chk"><input id="un-data" type="checkbox" checked> 同时清理本地用户配置与 WebView2 缓存（真正零残留）</label>
+        </div>
+      </div>
+      <div id="err-uninstall" class="banner-err"></div>
+    </div>
+
+    <!-- VIEW 3: RUNNING PROGRESS -->
+    <div class="view" id="view-progress">
+      <div class="hero">
+        <div class="hero-icon" id="prog-icon">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+            <path d="M9 12l2 2 4-4" stroke="#60a5fa" stroke-width="2.4"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="hero-title" id="prog-title">正在安装 Arche 3.3 原刻...</h1>
+          <div class="hero-sub" id="prog-sub">请稍候，通常只需 2 秒即可完成</div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="progress-wrap" style="margin-top:0">
+          <div class="progress-bar-bg"><div id="prog-bar" class="progress-bar-fill"></div></div>
+        </div>
+        <div class="step-list" id="step-list"></div>
+      </div>
+    </div>
+
+    <!-- VIEW 4: DONE -->
+    <div class="view" id="view-done">
+      <div class="hero">
+        <div class="hero-icon" style="background:linear-gradient(145deg,#047857,#059669)">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="hero-title" id="done-title">安装完成</h1>
+          <div class="hero-sub" id="done-sub">Arche 3.3 原刻 已成功部署到你的电脑</div>
+        </div>
+      </div>
+      <div class="banner-ok" id="done-detail"></div>
+    </div>
+
+    <footer class="footer">
+      <div id="footer-left">
+        <button type="button" id="btn-switch-un" class="link-btn" style="display:none" onclick="showView('uninstall')">已安装？切换到卸载</button>
+        <button type="button" id="btn-switch-in" class="link-btn" style="display:none" onclick="showView('install')">改为重新安装</button>
+      </div>
+      <div class="actions" id="footer-actions">
+        <button type="button" class="btn btn-outline" id="btn-cancel" onclick="winClose()">取消</button>
+        <button type="button" class="btn btn-primary" id="btn-go-install" onclick="startInstall()">一键安装</button>
+        <button type="button" class="btn btn-danger" id="btn-go-uninstall" style="display:none" onclick="startUninstall()">确认彻底卸载</button>
+        <button type="button" class="btn btn-cobalt" id="btn-launch-now" style="display:none" onclick="launchInstalled()">立即启动 Arche 3.3 原刻</button>
+        <button type="button" class="btn btn-primary" id="btn-finish" style="display:none" onclick="winClose()">完成</button>
+      </div>
+    </footer>
+  </main>
+</div>
+
+<script>
+let appInfo = null;
+
+function winMin() { if (window.__setupMin) window.__setupMin(); }
+function winClose() { if (window.__setupClose) window.__setupClose(); else window.close(); }
+
+document.getElementById('titlebar').addEventListener('mousedown', (e) => {
+  if (e.button !== 0 || e.target.closest('button')) return;
+  if (window.__setupDrag) window.__setupDrag();
+});
+
+function showView(name) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.getElementById('view-' + name).classList.add('active');
+
+  document.getElementById('btn-cancel').style.display = (name === 'install' || name === 'uninstall') ? '' : 'none';
+  document.getElementById('btn-go-install').style.display = (name === 'install') ? '' : 'none';
+  document.getElementById('btn-go-uninstall').style.display = (name === 'uninstall') ? '' : 'none';
+  document.getElementById('btn-launch-now').style.display = 'none';
+  document.getElementById('btn-finish').style.display = (name === 'done') ? '' : 'none';
+
+  const installed = appInfo && appInfo.installed;
+  document.getElementById('btn-switch-un').style.display = (name === 'install' && installed) ? '' : 'none';
+  document.getElementById('btn-switch-in').style.display = (name === 'uninstall' && appInfo && appInfo.hasPayload) ? '' : 'none';
+
+  if (name === 'uninstall') {
+    document.getElementById('tb-title').textContent = 'Arche 3.3 原刻 · 卸载向导';
+  } else {
+    document.getElementById('tb-title').textContent = 'Arche 3.3 原刻 · 安装向导';
+  }
+}
+
+async function init() {
+  appInfo = await window.__setupInfo();
+  document.getElementById('install-dir').value = appInfo.defaultDir;
+  document.getElementById('un-dir').value = appInfo.installedDir || appInfo.defaultDir;
+  if (appInfo.mode === 'uninstall') {
+    showView('uninstall');
+  } else {
+    showView('install');
+  }
+}
+
+async function browseDir() {
+  if (!window.__setupBrowse) return;
+  const cur = document.getElementById('install-dir').value.trim();
+  const picked = await window.__setupBrowse(cur);
+  if (picked) document.getElementById('install-dir').value = picked;
+}
+
+function renderSteps(steps) {
+  const list = document.getElementById('step-list');
+  list.innerHTML = '';
+  for (const s of steps) {
+    const row = document.createElement('div');
+    row.className = 'step-item ' + (s.state || '');
+    row.innerHTML = `<span class="step-dot"></span><span>${s.text}</span>`;
+    list.appendChild(row);
+  }
+}
+
+async function startInstall() {
+  const dir = document.getElementById('install-dir').value.trim();
+  const createDesktop = document.getElementById('chk-desktop').checked;
+  const createStartMenu = document.getElementById('chk-startmenu').checked;
+  const autoLaunch = document.getElementById('chk-launch').checked;
+  const errBox = document.getElementById('err-install');
+  errBox.style.display = 'none';
+
+  showView('progress');
+  document.getElementById('prog-title').textContent = '正在安装 Arche 3.3 原刻...';
+  document.getElementById('prog-bar').className = 'progress-bar-fill';
+  document.getElementById('prog-bar').style.width = '30%';
+  renderSteps([
+    { text: '准备目标安装目录并解压主程序', state: 'done' },
+    { text: '写入独立卸载程序与系统版本信息', state: '' },
+    { text: '创建桌面、开始菜单快捷方式及系统卸载注册表', state: '' },
+  ]);
+
+  const res = await window.__setupRunInstall({ dir, createDesktop, createStartMenu, autoLaunch });
+  if (!res || !res.ok) {
+    showView('install');
+    errBox.textContent = '安装失败：' + ((res && res.error) || '未知错误');
+    errBox.style.display = 'block';
+    return;
+  }
+
+  document.getElementById('prog-bar').style.width = '100%';
+  renderSteps((res.steps || []).map(t => ({ text: t, state: 'done' })));
+  setTimeout(() => {
+    document.getElementById('done-title').textContent = '安装完成';
+    document.getElementById('done-sub').textContent = 'Arche 3.3 原刻 3.3.1 已成功安装到你的电脑';
+    document.getElementById('done-detail').innerHTML =
+      `<div><strong>安装目录：</strong>${res.installDir}</div>` +
+      `<div><strong>卸载方式：</strong>可在 Windows「设置 → 应用 → 已安装的应用」或开始菜单一键彻底卸载。</div>`;
+    showView('done');
+    document.getElementById('btn-launch-now').style.display = autoLaunch ? 'none' : '';
+  }, 450);
+}
+
+async function startUninstall() {
+  const removeData = document.getElementById('un-data').checked;
+  const errBox = document.getElementById('err-uninstall');
+  errBox.style.display = 'none';
+
+  showView('progress');
+  document.getElementById('prog-icon').className = 'hero-icon danger';
+  document.getElementById('prog-title').textContent = '正在彻底卸载 Arche 3.3 原刻...';
+  document.getElementById('prog-sub').textContent = '正在清理程序文件、快捷方式与系统注册项';
+  document.getElementById('prog-bar').className = 'progress-bar-fill danger';
+  document.getElementById('prog-bar').style.width = '35%';
+  renderSteps([
+    { text: '停止正在运行的客户端与隔离引擎', state: 'done' },
+    { text: '清理桌面、开始菜单快捷方式与 Windows 注册表项', state: '' },
+    { text: '删除安装目录及本地缓存', state: '' },
+  ]);
+
+  const res = await window.__setupRunUninstall({ removeData });
+  if (!res || !res.ok) {
+    showView('uninstall');
+    errBox.textContent = '卸载失败：' + ((res && res.error) || '未知错误');
+    errBox.style.display = 'block';
+    return;
+  }
+
+  document.getElementById('prog-bar').style.width = '100%';
+  renderSteps((res.steps || []).map(t => ({ text: t, state: 'done' })));
+  setTimeout(() => {
+    document.getElementById('done-title').textContent = '卸载完成';
+    document.getElementById('done-sub').textContent = 'Arche 3.3 原刻 已从本机彻底移除，系统零残留';
+    document.getElementById('done-detail').innerHTML =
+      (res.steps || []).map(s => `<div>✓ ${s}</div>`).join('');
+    showView('done');
+  }, 450);
+}
+
+async function launchInstalled() {
+  if (window.__setupLaunchApp) await window.__setupLaunchApp();
+  winClose();
+}
+
+init();
+</script>
+</body>
+</html>
