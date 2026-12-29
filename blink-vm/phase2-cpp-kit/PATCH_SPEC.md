@@ -51,7 +51,7 @@
 #            the Arche Edge gateway (zero JSON, zero V8 GC pressure, <50us end-to-end!).
 
 ## Patch 4 (Phase 3): `content/app/content_main_runner_impl.cc` + `content/zygote/zygote_linux.cc`
-# Goal: Per-Origin App-Warm Zygote CoW Fork (<10ms cold boot, 4-6 MB USS per OS-isolated user!)
+# Research Note (Paused): Per-Origin App-Warm Zygote CoW Fork (archived; Chromium C++ fork maintenance rejected)
 #
 # Lifecycle:
 #   1. Start origin template renderer with `--arche-app-zygote=<origin_shell_url> --single-threaded-v8`

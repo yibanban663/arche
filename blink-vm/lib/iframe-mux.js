@@ -1,5 +1,5 @@
 'use strict';
-// Arche 3.3 Production Iframe-Mux Engine (3.25 MB/hot app, 2,000 pure-hot in 8 GB, 2.42 ms eval!)
+// Arche 3.3 Production Iframe-Mux Engine (per-frameId credStore isolation + 6 virtualized surfaces + auto-fallback)
 //   Multiplexes up to ~100 isolated user sessions inside 1 Host WebContents + 1 SINGLE CDP Session!
 //   Security & Generality Guarantees:
 //     1. Per-Frame CDP Fetch Routing (ev.frameId -> slot.credStore): 100% isolated HttpOnly cookies & JWTs!

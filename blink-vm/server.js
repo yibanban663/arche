@@ -2,7 +2,7 @@
 // Arche 3.3 — Production True-Blink Rasterless Split-Browser Server
 //   - Multi-Site Dynamic Routing (100% Xuying DynamicDefend contract: POST /rbi/admin/sites + X-RBI-* headers + 421 re-sync)
 //   - 3 Isolation Modes:
-//       * iframe-mux    : ~3.25 MB/hot app, 2,000 pure-hot in 8 GB, 1 single CDP session/host, per-frameId credStore isolation + auto-fallback
+//       * iframe-mux    : multi-tenant host reuse, 1 CDP session/host, per-frameId credStore isolation + auto-fallback
 //       * shared-shard  : ~4.35 MB/hot app, 1,200 pure-hot in 8 GB, virtualized storage + empty-shard BrowserContext recycle
 //       * strict-process: 1 OS-isolated BrowserContext per user
 //   - Stateless Redis RESP2 Cold-Dehydration Bus (SPLIT_REDIS_URL) for horizontal multi-node WAF clustering
@@ -764,7 +764,7 @@ function getStats() {
     for (const list of slot.muxHosts.values()) muxHostsTotal += list.length;
   }
   const modeLabel = ISOLATION_MODE === 'iframe-mux'
-    ? 'Iframe-Mux 3.3 (3.25MB/hot + Auto-Fallback)'
+    ? 'Iframe-Mux 3.3 (Host Reuse + Auto-Fallback)'
     : (ISOLATION_MODE === 'shared-shard' ? 'Shared-Shard Reuse + Virtual Storage' : 'Strict OS-Process');
   return {
     ok: pool.some((s) => s && s.browser && s.browser.connected),

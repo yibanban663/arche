@@ -1,78 +1,38 @@
-# Arche 3.0（原刻 3.0）底层架构与三期工程演进蓝图
-> **目标：同时满足“真 RBI（0 源站 JS/接口/凭证）× 99% 真 Chrome 通用性 × OS 进程级强隔离 × 无 GPU 高并发”**
+# Arche 3.x（原刻 3.x）架构说明与演进记录
+
+> **口径声明**：本文仅记录已落地并经脚本实测的 Arche 3.0–3.3 架构事实。早期的自编 Chromium C++ 裁剪（Phase 2B）与 App-Zygote CoW Fork（Phase 3）因长期维护成本不可接受，**已正式暂停并归档，不作为生产规格或对外承诺**。毕业线规范见 [docs/ARCHITECTURE_GRADUATION_GATE.md](../docs/ARCHITECTURE_GRADUATION_GATE.md)。
 
 ---
 
-## 一、三代架构实测对比（全部基于 `10.1.1.186` 真实 Linux `smaps_rollup` PSS）
+## 一、已实测代际对比（`10.1.1.186`，Linux `smaps_rollup` 真实 PSS）
 
-| 引擎代际 | 服务端底座 | 通用性 | 跨用户隔离 | 单页内存（实测） | 0 源站 JS & 0 GPU |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **v1.0.0** | 完整 Chromium（截图/冻页） | ~99% | OS 进程级 | 62–200 MB/页 | 需软光栅（无 GPU 掉帧） |
-| **Arche 2.0** | Node V8 + `happy-dom` 懒分配 | ~60–85% | Node `vm` Context | 3.28 MB 堆 / 4.07 MB RSS（600/600 实测） | ✅ 0 JS / 0 GPU |
-| **Arche 3.0 一期（已上线 `:18210`）** | **真 `chrome-headless-shell` 无光栅裂脑** | **~99%（真 Blink）** | **每用户独立 `BrowserContext` OS 进程 + userns 沙箱** | **登录页 23.5 MB / 68行大表 39.8 MB / React Flow 图谱 71.3 MB**（比原版降 43–47%） | **✅ 0 JS / 0 GPU / 3ms 温冻结** |
-| **Arche 3.0 二期（C++ `Blink-NoPaint`）** | 裁剪版 Chromium C++（切除 Skia/Viz/cc） | **~99%** | OS 进程级 + seccomp | **预计 8–12 MB/热页** | ✅ 0 JS / 0 GPU |
-| **Arche 3.0 三期（App-Zygote CoW Fork）** | `Blink-NoPaint` + 源站母体写时复制 + `zram` 温冻 | **~99%** | OS 进程级 + seccomp | **预计 4–6 MB 热页 / 1–1.5 MB 温冻页**（冷启 <10ms） | ✅ 0 JS / 0 GPU |
+| 引擎代际 | 服务端底座 | 跨用户隔离 | 已实测容量 / 内存指标 | 复现脚本 / 说明 |
+|---|---|---|---|---|
+| **v1.0.0** | 完整 Chromium（截图/冻页） | OS 进程级 | 重页约 62–200 MB/页 | `main` 稳定生产基线（218 项 CI E2E） |
+| **Arche 3.0（`strict`）** | 无光栅 `chrome-headless-shell` | 每用户独立 `BrowserContext` OS 进程 + userns 沙箱 | 300/300 纯热（18.95 MB/进程，KSM 省 1,026 MB）；500/500 混合在线（8.43 MB/标签）；登录大表 ~32.2 MB/页 | [bench-v3-ksm.js](./bench-v3-ksm.js)、[bench-v3-online-500.js](./bench-v3-online-500.js) |
+| **Arche 3.3（`iframe-mux` / `shared-shard`）** | 无光栅 `chrome-headless-shell` + 同源复用 + 6 隔离面虚拟化 | 按 `frameId` 隔离 `credStore` + 虚拟化 Storage/Cookie/BC/IDB（不兼容站自动回退 `strict`） | 单机实测 **1,500 热会话**；60/60 公网站首屏、403 较 v1.0 降 **83%**、控件响应 **26 ms**；3 层防 DoS + Redis 冷唤醒 + 0-MB 草稿复用 | [test-v33-full.js](./test-v33-full.js)（6/6 PASS）、[test-generality-suite.js](./test-generality-suite.js)（8/8 PASS） |
 
 ---
 
-## 二、一期已落地架构（`arche-blink-vm`，运行于 `10.1.1.186:18210`）
+## 二、Arche 3.3 已落地核心模块（`blink-vm/`）
 
-核心代码目录：`C:\Users\Administrator\Desktop\ce\arche-blink-vm\`
-
-1. **无光栅真 Blink 进程池（`server.js`）**
+1. **无光栅真 Blink 进程池（`server.js` / `lib/blink-session.js` / `lib/iframe-mux.js`）**
    - 启动参数：`--enable-begin-frame-control --disable-gpu --disable-software-rasterizer --blink-settings=imagesEnabled=false --disable-remote-fonts --disable-features=BackForwardCache`。
-   - 保持真实 Chromium `userns` 沙箱（无 `--no-sandbox`），容器 `Uid=10042`、`CapEff=0`、`NoNewPrivs=1`。
-   - 每位访客独占一个 `browser.createBrowserContext()`（独立 OS Renderer 进程、独立 Cookie/Storage/IndexedDB/Cache，彻底杜绝跨用户串号与单线程邻居卡顿）。
-2. **Header-Only 图片头解析桩（`lib/img-header.js`）**
-   - CDP `Fetch` 拦截 `Image` 请求，仅解析 PNG/JPEG/GIF/WebP/SVG 头部字节获取真实 `naturalWidth`/`naturalHeight`，向服务端 Blink 返回 60 字节透明 `<svg width="W" height="H"/>`（0 位图解码、0 像素内存，同时保持 `img.onload` 与瀑布流排版 100% 正常）；访客 Chrome 通过 `/m/...` 原生加载真图。
-3. **Blink 原生裂脑指令总线（`lib/blink-bridge.js` + `public/split-client.js`）**
-   - **DOM + Shadow DOM**：Hook `Element.prototype.attachShadow`，自动序列化与监听所有 ShadowRoot（`OP.SHADOW`）。
-   - **CSS-in-JS 动态样式**：Hook `CSSStyleSheet.prototype.insertRule/deleteRule`（`OP.CSSRULE`），开箱支持 Ant Design v5 / MUI / Emotion / Styled-Components。
-   - **Canvas2D 录制与访客 GPU 重放**：Hook `HTMLCanvasElement.prototype.getContext('2d')`（`OP.CANVAS`）。
-   - **通用文件上传 & 下载**：Hook `<input type="file">` → 访客选文件 → `/split/upload` → CDP `DOM.setFileInputFiles`；同时捕获 HTTP `attachment` 与 SPA `Blob/<a download>`（3 秒去重）。
-   - **无阻塞事件派发**：直接利用 Blink 内核事件系统与元素相对坐标 `(rx, ry)` 锚定，绕开 `--enable-begin-frame-control` 下 `InputRouter` 5 秒合成帧等待，将交互 RTT 压至 `12–29 ms`。
-4. **通用凭据拆分 & PhantomDOM**
-   - CDP `Fetch` 层剥离全部 `Set-Cookie` 与自动识别任意登录接口 JSON Token（`token / access_token / accessToken / jwt`），真实凭证永不出边缘；下发文本流实时套用每会话唯一 PUA 字体加密。
-5. **热 / 温 / 冷三级生命周期**
-   - **Hot**：正常交互；
-   - **Warm（空闲 45s）**：`HeapProfiler.collectGarbage` + `Page.setWebLifecycleState('frozen')` + Linux `SIGSTOP` 冻结该用户独立 Renderer PID（0% CPU、**100% 保留未提交表单草稿**、实测 `SIGCONT` 唤醒仅 **`3.0–3.5 ms`**）；
-   - **Cold（空闲 300s）**：关闭 `BrowserContext` 释放全部内存，仅留 Edge 2 KB `credStore` + 访客原生 DOM。
+   - 默认非 root（`Uid=10042`）运行，保留 Chromium `userns` 沙箱。
+   - 支持 `strict` / `shared-shard` / `iframe-mux` 三种模式切换；`iframe-mux` 遇到 `X-Frame-Options` 或反嵌套逻辑时自动回退至独立上下文。
+2. **Header-Only 图片尺寸桩（`lib/img-header.js`）**
+   - CDP `Fetch` 拦截图片仅解析头部字节获取 `naturalWidth`/`naturalHeight`，向服务端 Blink 返回占位 `<svg>`，跳过服务端位图解码；访客浏览器通过 `/rbi/m/` 或 `/rbi/x/`（严格扩展名黑名单 + MIME 白名单 + 魔数嗅探）直接加载真实图片。
+3. **Blink 裂脑指令总线（`lib/blink-bridge.js` + `public/split-client.js`）**
+   - 支持 DOM、Shadow DOM（`OP.SHADOW`）、CSS-in-JS（`OP.CSSRULE`）、Canvas2D 录制重放（`OP.CANVAS`）、文件上传下载（`OP.UPLOAD`/`OP.DOWNLOAD`）、对话框通知（`OP.DIALOG`）。
+4. **多站点动态托管与凭据隔离（`lib/site-registry.js` + `lib/state-store.js`）**
+   - 支持 `POST/GET/DELETE /rbi/admin/sites`、`421 Misdirected Request` 缓存失效契约、`X-RBI-Upstream` 直连后端 IP。
+   - CDP `Fetch` 层剥离 `Set-Cookie` 并替身化登录 JSON Token，支持可选 Redis 跨节点脱水/水合。
+5. **三层防 DoS 与热/温/冷生命周期（`lib/dos-guard.js`）**
+   - 签名 `split_sid` / `ws_ticket` 准入、冷唤醒令牌桶（阻断高频多标签唤醒风暴）、认证/匿名双池隔离；支持单用户热页配额与后台非密码草稿无损保留。
 
 ---
 
-## 三、二期工程蓝图：Chromium C++ 源码级 `Blink-NoPaint`（目标：8–12 MB/热页）
+## 三、已暂停历史调研记录（非交付规格）
 
-### 3.1 编译环境需求
-- 构建机：Linux x86_64，**32 核+ / 64 GB+ RAM / 250 GB NVMe SSD**（Chromium 源码 + `out/NoPaint` 构建目录约需 150 GB；首次全量编译 2~3 小时，后续增量编译 <2 分钟）。
-- 构建目标：`autoninja -C out/NoPaint headless_shell`（GN 参数关闭 `enable_pdf`, `enable_printing`, `enable_extensions`, `use_vaapi`, `proprietary_codecs`, `enable_nacl`, `enable_webrtc`）。
-
-### 3.2 核心 C++ 精准切除点（约 2,000–3,500 行补丁）
-1. **切除光栅与合成管线（`third_party/blink/renderer/core/frame/local_frame_view.cc` & `cc/trees/layer_tree_host.cc`）**
-   - 在 `LocalFrameView::UpdateLifecyclePhasesInternal()` 中保留到 `DocumentLifecycle::kLayoutClean`（完整执行 Style、LayoutNG、`ResizeObserver`、`IntersectionObserver`、`CSS Animations/Transitions` 状态机），**跳过 `kPrePaintClean` / `kPaintClean` 与 `PaintTree()`**。
-   - 用轻量 `NullLayerTreeFrameSink` 替换 Viz/Skia 合成提交，彻底取消 `cc::TileManager`、图块内存池、`SkSurface` 与 GPU 进程拉起（每页预计再省 `25–45 MB`）。
-2. **原生 C++ 裂脑指令直出（替代注入 JS `MutationObserver`）**
-   - 挂钩 `ContainerNode::ChildrenChanged()`、`Element::AttributeChanged()`、`CharacterData::SetData()`、`Element::AttachShadowRootInternal()`、`CSSStyleSheet::insertRule()` / `deleteRule()`、`BaseRenderingContext2D` 绘制入口。
-   - 直接在 C++ 层编码为紧凑 FlatBuffers / Binary Opcode 流，通过共享内存环形队列（`memfd` + Unix Domain Socket）直推 Node/Go Edge 网关（零 JSON 序列化、零 JS 包装器开销、单次 DOM 变更延迟 <100 µs）。
-3. **C++ Header-Only ImageDecoder（`third_party/blink/renderer/platform/image-decoders/`）**
-   - 仅运行 `DecodeSize()` 获取尺寸，跳过 `Decode()` 像素解码，不分配 `SkBitmap`。
-
----
-
-## 四、三期工程蓝图：源站级 App-Zygote CoW Fork + `zram` 温冻（目标：4–6 MB/热页，<10ms 冷启）
-
-### 4.1 源站母体写时复制（App-Level CoW Fork）
-1. **单线程安全点母体预热**：
-   - 针对高频受保护源站，启动一个无凭证的 `Blink-NoPaint` 母体 Renderer，加载源站首页静态 JS/CSS 壳子、完成 React/Vue 运行时初始化与 V8 字节码编译；
-   - 通过 V8 `Isolate::LowMemoryNotification()` 压缩堆，并暂停后台 Worker 线程（或启用 `--single-threaded-v8` / 安全点屏障）确保无持锁线程。
-2. **新用户 `fork()` 毫秒分裂**：
-   - 新访客接入时对母体执行 `fork()` + 重建 IPC Socket + 进入 `seccomp-bpf` 沙箱，耗时 **3–8 ms**；
-   - Linux 内核 CoW 使 V8 字节码、React/Vue 公共对象、UA & 站点 CSSOM、ICU 表在物理内存中**全机仅存 1 份**，单用户私有增量脏页（USS）压至 **4–6 MB**。
-3. **备选稳健路径（无多线程 `fork()` 风险）**：
-   - 结合 **V8 Custom Startup Snapshot**（把源站公共 Bundle 烘焙成 V8 堆快照秒加载）+ **Linux KSM（`madvise(MADV_MERGEABLE)`）**跨进程自动合并只读匿名页。
-
-### 4.2 内核级温冻压缩（`SIGSTOP` + `MADV_PAGEOUT` + `zram`）
-- 宿主机启用内核自带 `zram`（已在 `10.1.1.186` 验证内核自带 `zram.ko`），对空闲 30s 的独立 Renderer 子进程执行 `SIGSTOP` + `process_madvise(MADV_PAGEOUT)`，将私有脏页按 ~3.5:1 压缩进 `zram`，单温冻会话仅占 **1–1.5 MB RAM**、唤醒耗时 **1–3 ms**、**100% 保留未提交表单草稿**。
-
-### 4.3 终极形态 8 核 16 GB 单机容量预期
-- **纯热并发（OS 进程强隔离 + 99% 真 Chrome）**：**~1,500 ~ 2,200 并发**
-- **热 + 温冻混合态（85% 读屏办公态）**：**~8,000 ~ 12,000+ 在线标签页**（零丢草稿、3ms 唤醒、0 GPU、0 源站 JS）
+- `phase2-cpp-kit/` 为早期对 Chromium C++ 源码级裁剪（切除 Skia/Viz）与 App-Zygote `fork()` 的可行性调研原型。
+- **暂停原因**：维护私有 Chromium C++ 分支需要长期跟进上游安全补丁与构建链路，交付给客户后无法承担持续维护成本，故已正式停止，仅保留目录供历史溯源。

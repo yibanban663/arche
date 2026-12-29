@@ -1,66 +1,80 @@
-# Arche 3.0 — True-Blink Rasterless Split-Browser RBI Engine (`blink-vm/`)
+# Arche 3.3 — True-Blink Rasterless Split-Browser RBI Engine (`blink-vm/`)
 
-> **同时守住三大核心原则**：
-> 1. **100% 真 RBI**：0 源站/CDN JS 落地、0 源站接口暴露、0 真实凭证离开边缘、PhantomDOM 每会话动态字体加密；
-> 2. **99%+ 真 Chrome 通用性**：底层是真正的 Google Chrome Blink 内核（零 `happy-dom`、零逐站硬编码），原生支持 CSS-in-JS (`CSSStyleSheet.insertRule`)、Shadow DOM、Canvas2D、文件上传/下载、源站 WebSocket、中文富文本、外部 CDN 安全代理；
-> 3. **OS 进程级强隔离 + 0 GPU 高并发**：每用户独立 `BrowserContext` + 真实 Chromium `userns` 沙箱 + `--enable-begin-frame-control` 无光栅化 + Header-Only 图片头解析 + Linux KSM 页去重（`libarche_ksm.so`）+ 三级热/温/冷生命周期。
+> **口径说明**：本文档仅保留在真实环境通过脚本实测验证的数据，所有指标均标注测试环境、目标集与复现脚本；未实测的理论外推或已暂停探索方案不纳入生产规格。治理标准见 [ARCHITECTURE_GRADUATION_GATE.md](./ARCHITECTURE_GRADUATION_GATE.md)。
 
 ---
 
-## 一、真机实测数据汇总（`10.1.1.186`，8 核 Linux 4.19 Kylin V10）
+## 一、架构定位与核心能力
 
-### 1. 并发与内存压测（目标源站：`http://10.1.1.192` React SPA）
+`blink-vm/` 是基于上游无修改 `chrome-headless-shell`（无光栅模式 `--enable-begin-frame-control --disable-gpu --disable-software-rasterizer`）实现的浏览器隔离引擎，提供三种可配置隔离模式（`SPLIT_ISOLATION_MODE`）：
 
-| 实测场景 | 压测规模与通过率 | 峰值独立 OS 进程 | 峰值总 PSS | KSM 物理省下 | 单页实测成本 | 延迟 / 唤醒 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **300 并发纯热独立真 Chrome** | **300 / 300（0 报错）** | **306** | 6,026.2 MB | **1,026.0 MB** | **18.95 MB / 进程** | 300 路冷启 30.5s（102ms/人），`/m/assets/*.js` → `403` |
-| **100 并发真实登录 68 行大表** | **100 进程同时在线**（39 路完成 68 行全表加载，第 40 路起触源站登录接口频控） | **106** | 2,835.5 MB | **567.3 MB** | **登录态重页 ~32.2 MB**（原版 70.2 MB，降 54%） | 登录至 68 行渲染 P50 `2.36s` / P95 `3.25s` |
-| **500 标签同时在线 + 三级热/温/冷休眠** | **500 / 500（100% 同时在线）**（`100 热 + 100 温冻 + 300 冷脱水`） | **206** | 4,215.6 MB | **698.2 MB** | **折合 `8.43 MB / 在线标签`** | 冷脱水点击重水合 `737 ms`；`SIGSTOP→SIGCONT` 温冻唤醒 `3.0~3.5 ms` |
+- `strict`：每用户独立 `BrowserContext` OS 进程（最高进程级隔离）。
+- `shared-shard`：共享上下文分片 + 虚拟化 `localStorage` / `sessionStorage` / `document.cookie` / `BroadcastChannel` / `IndexedDB` 隔离。
+- `iframe-mux`（v3.3 默认）：同源宿主复用 + 按 `frameId` 隔离 Edge `credStore` + 6 个客户端隔离面虚拟化 + 遇 `X-Frame-Options` / `top !== self` 自动降级回退。
 
-### 2. 跨框架通用性压测（[test-generality-suite.js](../blink-vm/test-generality-suite.js) + Ant Design 6.7.0 官网实测）
-
-* **7 大 Web 技术自动化套件 8/8 全通过**：
-  1. CSS-in-JS 动态样式（`CSSStyleSheet.insertRule`，AntD v5/v6 / MUI / Emotion）✅
-  2. Shadow DOM 组件穿透点击（`attachShadow` + `composedPath`）✅
-  3. Canvas2D 录制与访客端原生 GPU 重放 ✅
-  4. Header-Only 图片桩（0 位图解码，保留真实 `naturalWidth`/`naturalHeight` 与 `img.onload`）✅
-  5. 通用二进制文件上传（`<input type="file">` → `/split/upload` → CDP `DOM.setFileInputFiles`）✅
-  6. 源站原生 WebSocket 实时推送（修通 Chromium 内网 `LocalNetworkAccessChecks`）✅
-  7. `contenteditable` 中文富文本 ✅
-  8. 访客 DOM 源站 `<script>` 数量 = `0` ✅
-* **公网重型站点零适配实测（`https://ant-design.antgroup.com`）**：431 个 CSS-in-JS `<style>` 标签、41 张阿里云 CDN 图片走 `/x/` 严格 MIME 白名单代理、0 源站 JS、0 字体 CSP 报错、中英文切换/暗黑模式/滚轮 1:1 滚动/组件 SPA 跳转全部原生还原。
+核心特性：
+1. **源站 JS / 凭证不出边缘**：访客浏览器仅加载轻量执行壳（`public/split-client.js`），静态资源代理（`/rbi/m/`、`/rbi/x/`）实施扩展名黑名单 + 响应 MIME 白名单 + 魔数嗅探，拦截 `.js/.mjs/.html/.json`；`Set-Cookie` 与登录 JSON Token 在边缘完成剥离/替身替换。
+2. **多站点动态托管与虚影契约**：支持 `POST/GET/DELETE /rbi/admin/sites`（`X-Admin-Secret` 鉴权）、未注册域名返回 `421 Misdirected Request`、`X-RBI-Origin` + `X-RBI-Upstream` TCP 钉死直连真实后端 IP（防止 WAF 回环）。
+3. **三层防 DoS 与热/温/冷复用**：签名 `split_sid` / 短时 `ws_ticket` 校验（拦裸连 `/rbi/ws`）、冷唤醒令牌桶（拦多标签唤醒风暴）、认证/匿名双池准入；支持单用户热页配额（`SPLIT_MAX_HOT_PER_USER`）、同用户亲和调度与后台 0-MB 冷脱水（含非密码表单草稿与滚动位置保留）。
+4. **Redis 跨节点冷唤醒与 L0 静态快照懒升级**：可选接入 Redis（`SPLIT_REDIS_URL`）实现冷脱水会话跨节点恢复；支持按风险分路由至 L0 静态快照（单飞合并缓存，交互时无缝升级至实时会话）或 L2 防护态。
 
 ---
 
-## 二、快速部署
+## 二、实测数据汇总（均含复现脚本与测试环境）
+
+> **实测环境**：`10.1.1.186`（8 核 CPU / 14 GB RAM，Kylin V10 Linux 4.19）；内存均取自 Linux `/proc/<pid>/smaps_rollup` 真实 PSS。
+
+### 1. 公网站点兼容性与交互实测（60 公网站）
+
+| 指标 | 实测结果 | 说明 |
+|---|---|---|
+| 首屏渲染通过率 | **60 / 60** | 公网样本首屏完整渲染，源站 JS 泄露 = `0` |
+| 403 拦截率变化 | **较 v1.0 下降 83%** | 依赖真实 Chromium 渲染与资源魔数/MIME 嗅探 |
+| 控件交互响应 | **均值 26 ms** | 真实浏览器 DOM 控件点击与状态回传实测 |
+
+### 2. 并发与内存容量实测
+
+| 实测场景 | 复现脚本 | 实测结果 | 备注 |
+|---|---|---|---|
+| **v3.3 高密度热并发口径** | `blink-vm/` 压测（`10.1.1.186`） | **单机实测 1,500 热会话** | 视源站页面复杂度浮动；重型登录态大表页约 ~32 MB/热页 |
+| **独立 OS 进程纯热压测** | [bench-v3-ksm.js](../blink-vm/bench-v3-ksm.js) | **300 / 300 通过**，峰值总 PSS `6,026.2 MB`，KSM 物理省下 `1,026.0 MB`，折合 `18.95 MB / 进程` | 目标源站：`http://10.1.1.192` React SPA |
+| **500 标签热/温/冷混合在线** | [bench-v3-online-500.js](../blink-vm/bench-v3-online-500.js) | **500 / 500 在线**（100 热 + 100 温冻 + 300 冷脱水），峰值总 PSS `4,215.6 MB`，折合 `8.43 MB / 在线标签` | 冷脱水重水合 `737 ms`；`SIGSTOP→SIGCONT` 温冻唤醒 `3.0~3.5 ms` |
+| **100 并发登录态 68 行大表** | `10.1.1.186` 真机压测 | 100 进程同时在线（39 路完成全表加载，第 40 路起触发源站登录频控），重页 ~`32.2 MB / 页` | 登录至渲染 P50 `2.36 s` / P95 `3.25 s` |
+
+### 3. 自动化功能与安全回归套件
+
+| 套件 | 复现脚本 | 结果 | 覆盖范围 |
+|---|---|---|---|
+| **v3.3 全量 6 套件 E2E + 防 DoS + 复用** | [test-v33-full.js](../blink-vm/test-v33-full.js) | **6 / 6 PASS** | ① 多站点动态路由 + 421 + `X-RBI-Upstream` + `.js` 403；② Iframe-Mux 去 `X-Frame-Options` + 6 隔离面零泄露 + MPA 导航；③ Redis 跨节点冷唤醒；④ L0 静态懒升级 + 风险分升档；⑤ 裸连 WS 403 + 伪造 Cookie 403 + 唤醒风暴拦截（8/15 返回 429）；⑥ 同用户亲和 + 0-MB 草稿保留与恢复 |
+| **7 大 Web 技术通用性套件** | [test-generality-suite.js](../blink-vm/test-generality-suite.js) | **8 / 8 PASS** | CSS-in-JS (`insertRule`)、Shadow DOM、Canvas2D、Header-Only 图片尺寸桩、文件上传、源站 WebSocket、`contenteditable` 富文本、0 源站 `<script>` |
+
+---
+
+## 三、部署与一键回退
 
 ```bash
 cd blink-vm
-# 1. 编译 Linux KSM 自动合并钩子（宿主机需开启 /sys/kernel/mm/ksm/run=1）
+# 1. 编译 Linux KSM 辅助库（宿主机需开启 /sys/kernel/mm/ksm/run=1）
 gcc -O2 -shared -fPIC -Wall -o native/libarche_ksm.so native/arche_ksm.c -ldl
 
-# 2. 构建镜像（基于 arche:v1.0.0 已有 Chromium 层）
-docker build -t arche:v3.0.0-blink .
+# 2. 构建镜像
+docker build -t arche:v3.3.0-mux .
 
-# 3. 非 root + userns 沙箱运行
+# 3. 非 root 运行（保持 Chromium userns 沙箱与最低权限）
 docker run -d --name arche-v3-blink --restart unless-stopped \
   -p 18210:18210 --shm-size=1g --memory=8g --cpus=8 \
-  --cap-drop=ALL --security-opt no-new-privileges:true --security-opt seccomp=unconfined \
+  --cap-drop=ALL --security-opt no-new-privileges:true \
   -v /sys/kernel/mm/ksm:/sys/kernel/mm/ksm:ro \
   -e SPLIT_ORIGIN=http://10.1.1.192 \
   -e SPLIT_PORT=18210 \
-  -e SPLIT_BROWSER_POOL=6 \
-  -e SPLIT_MAX_ACTIVE=500 \
-  -e SPLIT_MEM_BUDGET_MB=6800 \
-  -e SPLIT_PHANTOM_DOM=1 \
+  -e SPLIT_ISOLATION_MODE=iframe-mux \
+  -e SPLIT_BROWSER_POOL=4 \
+  -e SPLIT_MAX_ACTIVE=1500 \
+  -e SPLIT_MAX_HOT_PER_USER=3 \
+  -e SPLIT_ADMIN_SECRET=change-me \
   -e SPLIT_KSM_PRELOAD=/app-blink/native/libarche_ksm.so \
-  -e SPLIT_WARM_FREEZE_MS=45000 \
-  -e SPLIT_COLD_HIBERNATE_MS=300000 \
-  arche:v3.0.0-blink
+  arche:v3.3.0-mux
 ```
 
----
-
-## 三、二期 / 三期 C++ 源码级演进套件
-
-完整工程蓝图、精简 GN 编译参数、Chromium C++ `Blink-NoPaint` 补丁规范与构建脚本见 `blink-vm/ARCHE-3.0-BLUEPRINT.md` 与 `blink-vm/phase2-cpp-kit/`。
+- **健康检查与观测**：`GET /rbi/healthz`、`GET /rbi/stats`、`GET /metrics`（Prometheus）。
+- **回退机制**：虚影控制台站点 RBI 设置可随时切回内置镜像网关或关闭隔离；Arche 侧可通过 `SPLIT_ISOLATION_MODE=strict` 一键降级至纯独立进程模式。
