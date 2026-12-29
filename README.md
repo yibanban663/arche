@@ -71,13 +71,39 @@ lib/       the engine: createEngine(options) opens one page and returns a docume
 service/   the collector service: hosts the engine for the edge, on an internal network only                  docs/PROTOCOL.md
 edge/      what people connect to: sign-in, sessions, the real credential, shapes per role, cleaning,
            the fixed visitor script, and the site configuration                                           docs/EDGE.md
-docs/      standing.md is the route and the checks
-           ux-two-days.md is the two-day experience plan (#94) and how it went
-           universal-mode.md is the universal-mode checklist (#113) and how far each part got
-           roadmap.md is the upgrade plan: how far each stage got, what is left, how to verify, how to roll back
+blink-vm/  Arche 3.3 rasterless True-Blink split-browser RBI engine (iframe-mux / strict / Redis / L0)    blink-vm/README.md
+installer/ one-click graphical installer & uninstaller (Windows .exe + Linux/macOS .sh + global site lab) installer/README.md
+docs/      standing.md, roadmap.md, arche-3.0-true-blink.md, ARCHITECTURE_GRADUATION_GATE.md
 test/      unit tests, and end-to-end tests with a real browser against a synthetic origin                  test/README.md
 tools/     the check script, and the six experience numbers from a walk's step log (numbers only out)      tools/ux-metrics.js
 ```
+
+## Arche 3.3 (`blink-vm/`) — One-Click Graphical Installer & Global Website Testing
+
+`blink-vm/` adds the rasterless True-Blink split-browser RBI engine built on upstream unmodified `chrome-headless-shell` (measured on 8C/14.7G host: **1,500 hot sessions** in 8 GiB at `4.58 MB/hot` in `iframe-mux` mode, **60/60** public site first-paint, **26 ms** control latency, **-83%** 403 rate, **0** origin JS leaked; details in [docs/arche-3.0-true-blink.md](docs/arche-3.0-true-blink.md)).
+
+### Windows (Graphical Single-File `.exe`)
+
+1. Download **`Arche-3.3-Installer-win64.exe`** from [GitHub Releases (`v3.3.1-installer`)](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer).
+2. Ensure Docker Desktop is running, then double-click the `.exe` to open the dark-glass desktop console:
+   - **One-Click Install & Start**: auto-builds & starts hardened non-root (`uid=10042`, `seccomp-chromium.json`) `arche:v3.3.1-prod`.
+   - **Global Website Test Workbench**: enter any URL worldwide (or pick from 12 built-in presets) to switch & preview with live 0-JS / CSP / SSRF / telemetry-lock audit.
+   - **One-Click Clean Uninstall**: stops/removes container, optional image & `~/.arche-v3` cleanup with zero residue.
+
+### Linux / macOS (Graphical `.sh`)
+
+```bash
+# Download or run directly from repo (whiptail dialog / full-color TUI / Web UI)
+bash installer/install-arche.sh
+
+# Or one-liner CLI
+bash installer/install-arche.sh --install --url https://cn.bing.com --port 18210
+bash installer/install-arche.sh --switch-url https://github.com
+bash installer/install-arche.sh --status
+bash installer/install-arche.sh --uninstall --purge
+```
+
+See [installer/README.md](installer/README.md) for local build commands and Web UI (`--ui`) usage.
 
 **Node.js ≥ 22.12 · Apache-2.0**
 

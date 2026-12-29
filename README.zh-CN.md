@@ -67,17 +67,47 @@ DOM 是现在这条。发出去的是文档，访客的浏览器自己排版、�
 引擎是一个库。边缘只在要新收一页时调用它。引入包不会监听端口，也不会自己启动浏览器。宿主创建引擎实例，用完关闭。这个实例是边缘后面的引擎，不是按每个访客留着的浏览器。宿主可以让刚收完的一页冻着留几秒钟，留给同一个人的下一次收页（`keepAliveMs`，见 [API.md](docs/API.md)）：有时间上限和数量上限，不挡新来的收页。
 
 ```
-lib/       引擎：createEngine(options) 开一页，拿回一份没有源站脚本的文档          docs/API.md
-service/   收 DOM 的服务：替边缘开着引擎，只挂在内部网络上                            docs/PROTOCOL.md
+lib/       引擎：createEngine(options) 开一页，拿回一份没有源站脚本的文档            docs/API.md
+service/   收 DOM 的服务：替边缘开着引擎，只挂在内部网络上                              docs/PROTOCOL.md
 edge/      对人的那一层：登录、会话、真凭证、按角色留样子、发出前的净化、
-           访客固定脚本、站点配置                                                      docs/EDGE.md
-docs/      standing.md 是完工路线和检查
-           ux-two-days.md 是两天的体验计划（#94）和做出来的结果
-           universal-mode.md 是通用模式的清单（#113）和每一组做到哪儿
-           roadmap.md 是改造计划：每一项做到哪儿、还要做什么、怎么验收、怎么退
-test/      不启动浏览器的单测，和对着合成源站的真浏览器用例                          test/README.md
-tools/     检查脚本；走查每一步的读数 → 六个体验数（只出数）                          tools/ux-metrics.js
+           访客固定脚本、站点配置                                                        docs/EDGE.md
+blink-vm/  Arche 3.3 无光栅真 Blink 裂脑隔离引擎（iframe-mux / strict / 加密 Redis / L0） blink-vm/README.md
+installer/ 图形化一键安装/卸载工具与全球网站测试台（Windows .exe + Linux/macOS .sh）     installer/README.md
+docs/      standing.md、roadmap.md、arche-3.0-true-blink.md、ARCHITECTURE_GRADUATION_GATE.md
+test/      不启动浏览器的单测，和对着合成源站的真浏览器用例                              test/README.md
+tools/     检查脚本；走查每一步的读数 → 六个体验数（只出数）                            tools/ux-metrics.js
 ```
+
+## Arche 3.3（`blink-vm/`）图形化一键安装部署与全球网站测试
+
+`blink-vm/` 基于上游无修改 `chrome-headless-shell`（无光栅模式）实现生产级浏览器隔离（186 8C/14.7G 实测：8 GiB 容器 `iframe-mux` 模式 **1,500 热会话 / 4.58 MB 每活页**、60 站公网首屏 **60/60**、控件答复 **26 ms**、403 降 **83%**、**0** 源站 JS 泄露；详细数据见 [docs/arche-3.0-true-blink.md](docs/arche-3.0-true-blink.md)）。
+
+### Windows：单文件图形化 `.exe`（零依赖，双击即用）
+
+1. 前往 [GitHub Releases（`v3.3.1-installer`）](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer) 直接下载 **`Arche-3.3-Installer-win64.exe`**。
+2. 确保 Docker Desktop 已启动，**双击运行**即可打开暗夜玻璃态图形控制台：
+   - **🚀 一键安装部署**：自动构建并启动非 root 沙箱容器（`uid=10042` + `seccomp-chromium.json` + `no-new-privileges`），实时流式展示部署日志。
+   - **🌐 全球网站测试台**：输入全球任意 HTTP/HTTPS 网址（或点选内置 12 个热门站点快捷标签）一键切换并打开隔离预览，支持 5 项安全与 0-JS 实时体检。
+   - **📊 实时运行监控**：实时查看热/温/冷会话、Blink 真实 PSS 内存、源站 JS 与非法 WS 拦截计数。
+   - **🗑️ 一键彻底卸载**：一键停止删除容器、可选清理镜像与 `~/.arche-v3` 本地配置，零残留。
+
+### Linux / macOS：图形化 `.sh`
+
+```bash
+# 图形化交互菜单（自动启用 whiptail 弹窗或全彩终端菜单）
+bash installer/install-arche.sh
+
+# 启动浏览器暗夜图形化 Web 控制台 (:18299)
+bash installer/install-arche.sh --ui
+
+# 非交互一键命令
+bash installer/install-arche.sh --install --url https://cn.bing.com --port 18210
+bash installer/install-arche.sh --switch-url https://github.com
+bash installer/install-arche.sh --status
+bash installer/install-arche.sh --uninstall --purge
+```
+
+更多说明与本地源码编译方式见 [installer/README.md](installer/README.md)。
 
 **Node.js ≥ 22.12 · Apache-2.0**
 
