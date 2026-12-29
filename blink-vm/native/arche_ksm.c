@@ -12,6 +12,7 @@
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -37,8 +38,10 @@ static int (*real_madvise)(void *, size_t, int) = NULL;
 
 static inline void mark_ksm(void *ptr, size_t len) {
     if (ptr == MAP_FAILED || ptr == NULL || len < 8192) return;
+    int saved_errno = errno;
     syscall(SYS_madvise, ptr, len, MADV_NOHUGEPAGE);
     syscall(SYS_madvise, ptr, len, MADV_MERGEABLE);
+    errno = saved_errno;
 }
 
 static uintptr_t parse_hex(const char *s, const char **endp) {

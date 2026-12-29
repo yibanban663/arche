@@ -16,6 +16,7 @@ const os = require('node:os');
 const { OP, encodePacket } = require('./protocol');
 const { parseImageDimensions, makeStubSvg } = require('./img-header');
 const { buildBlinkBridgeScript } = require('./blink-bridge');
+const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet, isCacheableStaticResponse } = require('./net-guard');
 
 // Shared cross-session static asset & image dimension caches (zero redundant origin traffic!)
 const sharedImageStubCache = new Map(); // url -> { w, h, svgBuf }
@@ -241,8 +242,8 @@ class TrueBlinkSession {
       let u;
       try { u = new URL(urlStr, this.origin); } catch (e) { return reject(e); }
       const sameOrigin = u.origin === this.originObj.origin;
-      // Basic SSRF guard: if target origin is public, never let third-party cross-origin fetches hit loopback/link-local
-      if (!sameOrigin && /^(?:127\.|169\.254\.|0\.0\.0\.0|localhost|\[::1\])/i.test(u.hostname)) {
+      // SSRF guard: never let third-party cross-origin fetches hit loopback/RFC1918/link-local
+      if (!sameOrigin && isBlockedExternalHost(u.hostname)) {
         return resolve({ status: 403, headers: { 'content-type': 'text/plain' }, body: Buffer.from('blocked private host') });
       }
       const cacheKey = u.href;
@@ -286,6 +287,7 @@ class TrueBlinkSession {
         method,
         path: u.pathname + u.search,
         headers: h,
+        agent: u.protocol === 'https:' ? (sameOrigin && this.insecure ? undefined : sharedHttpsAgent) : sharedHttpAgent,
       };
       if (u.protocol === 'https:') {
         if (sameOrigin && (this.serverName || pinUpstream)) reqOpts.servername = this.serverName || u.hostname;
@@ -299,8 +301,19 @@ class TrueBlinkSession {
           return resolve(this.upstreamFetch(nextUrl, res.statusCode === 303 ? 'GET' : method, headersObj, res.statusCode === 303 ? null : bodyBuf, redirectsLeft - 1));
         }
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let totalBytes = 0;
+        let overflow = false;
+        res.on('data', (c) => {
+          totalBytes += c.length;
+          if (totalBytes > MAX_UPSTREAM_BODY_BYTES) {
+            overflow = true;
+            res.destroy();
+            return resolve({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream body too large') });
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
+          if (overflow) return;
           const rawBody = Buffer.concat(chunks);
           if (sameOrigin) {
             const sc = res.headers['set-cookie'];
@@ -347,7 +360,9 @@ class TrueBlinkSession {
           }
 
           const result = { status: res.statusCode || 200, headers: outHeaders, body: finalBody };
-          if (isStatic && res.statusCode === 200 && sharedStaticCache.size < 400) sharedStaticCache.set(cacheKey, result);
+          if (isStatic && res.statusCode === 200 && isCacheableStaticResponse(res.headers, finalBody.length)) {
+            lruSet(sharedStaticCache, cacheKey, result, 600);
+          }
           resolve(result);
         });
       });
@@ -365,7 +380,7 @@ class TrueBlinkSession {
       const up = await this.upstreamFetch(urlStr, 'GET', { accept: 'image/*' }, null);
       const dims = parseImageDimensions(up.body, up.headers['content-type']) || { w: 1, h: 1 };
       const stub = { w: dims.w, h: dims.h, svgBuf: makeStubSvg(dims.w, dims.h) };
-      if (sharedImageStubCache.size < 500) sharedImageStubCache.set(urlStr, stub);
+      lruSet(sharedImageStubCache, urlStr, stub, 600);
       return stub;
     } catch (e) {
       return { w: 1, h: 1, svgBuf: makeStubSvg(1, 1) };
@@ -376,13 +391,6 @@ class TrueBlinkSession {
   async discoverRendererPid() {
     if (process.platform !== 'linux' || !this.cdp) return 0;
     try {
-      const browserCdp = await this.browser.target().createCDPSession();
-      const info = await browserCdp.send('SystemInfo.getProcessInfo').catch(() => null);
-      await browserCdp.detach().catch(() => {});
-      // Also inspect /proc renderer PIDs via Target pid if exposed
-      if (info && Array.isArray(info.processInfo)) {
-        // Fallback: check Target.getTargetInfo
-      }
       const ti = await this.cdp.send('Target.getTargetInfo').catch(() => null);
       if (ti && ti.targetInfo && ti.targetInfo.pid) return Number(ti.targetInfo.pid) || 0;
     } catch (e) {}

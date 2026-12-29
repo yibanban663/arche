@@ -32,6 +32,7 @@ const { createStateStore } = require('./lib/state-store');
 const { createDosGuard } = require('./lib/dos-guard');
 const { SAFE_ASSET_EXT } = require('./lib/protocol');
 const { createPhantomEngine } = require('./lib/phantom');
+const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet } = require('./lib/net-guard');
 
 const STRICT_MULTI_SITE = process.env.SPLIT_MULTI_SITE_STRICT === '1';
 const TRUST_PROXY_HEADERS = process.env.SPLIT_TRUST_PROXY_HEADERS !== '0';
@@ -99,8 +100,6 @@ const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
 const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
 const CHROME_NO_SANDBOX = process.env.SPLIT_CHROME_NO_SANDBOX === '1';
 const KSM_PRELOAD_PATH = process.env.SPLIT_KSM_PRELOAD || '';
-const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 });
-const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 });
 const CHROME_EXECUTABLE_PATH = (() => {
   if (process.env.SPLIT_CHROME_EXECUTABLE_PATH) return process.env.SPLIT_CHROME_EXECUTABLE_PATH;
   if (!usingPuppeteerCore) return '';
@@ -160,6 +159,22 @@ function checkAdminSecret(req) {
   return crypto.timingSafeEqual(a, b);
 }
 
+// Protect internal telemetry/stats/alerts/policy/metrics from public exposure via reverse proxy:
+// Allow if valid X-Admin-Secret is presented, OR direct loopback access with zero proxy-forwarded headers.
+function checkInternalAccess(req) {
+  const provided = String((req && req.headers && req.headers['x-admin-secret']) || '').trim();
+  if (ADMIN_SECRET && provided) {
+    const a = Buffer.from(ADMIN_SECRET, 'utf8');
+    const b = Buffer.from(provided, 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+    return false;
+  }
+  const hasProxyFwd = Boolean(req && req.headers && (req.headers['x-forwarded-for'] || req.headers['x-rbi-client-ip'] || req.headers['x-rbi-host'] || req.headers['x-rbi-site']));
+  if (hasProxyFwd) return false;
+  const remote = String((req && req.socket && req.socket.remoteAddress) || '');
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
 function readJsonBody(req, maxBytes = 256 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -204,6 +219,7 @@ function recordSecurityAlert(alert) {
       const body = Buffer.from(JSON.stringify(entry), 'utf8');
       const mod = wu.protocol === 'https:' ? https : http;
       const r = mod.request({ hostname: wu.hostname, port: wu.port || (wu.protocol === 'https:' ? 443 : 80), method: 'POST', path: wu.pathname + wu.search, headers: { 'content-type': 'application/json', 'content-length': body.length } });
+      r.setTimeout(5000, () => r.destroy());
       r.on('error', () => {});
       r.end(body);
     } catch (e) {}
@@ -626,7 +642,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
   }
   let targetUrl;
   try { targetUrl = isExternal ? new URL(targetUrlStr) : new URL(targetUrlStr, effSite.origin); } catch (e) { res.writeHead(400); return res.end('bad asset url'); }
-  if (isExternal && /^(?:127\.|169\.254\.|0\.0\.0\.0|localhost|\[::1\])/i.test(targetUrl.hostname)) {
+  if (isExternal && isBlockedExternalHost(targetUrl.hostname)) {
     res.writeHead(403); return res.end('blocked');
   }
   const cleanPath = targetUrl.pathname;
@@ -673,7 +689,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     method: 'GET',
     path: targetUrl.pathname + targetUrl.search,
     headers: reqHeaders,
-    agent: targetUrl.protocol === 'https:' ? (effSite.insecure ? undefined : httpsAgent) : httpAgent,
+    agent: targetUrl.protocol === 'https:' ? (effSite.insecure ? undefined : sharedHttpsAgent) : sharedHttpAgent,
   };
   if (targetUrl.protocol === 'https:' && !isExternal) {
     if (effSite.serverName || pinUpstream) reqOpts.servername = effSite.serverName || targetUrl.hostname;
@@ -712,8 +728,20 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
       return res.end('Blocked non-asset MIME: ' + rawMime);
     }
     const chunks = [];
-    upRes.on('data', (c) => chunks.push(c));
+    let totalBytes = 0;
+    let tooLarge = false;
+    upRes.on('data', (c) => {
+      totalBytes += c.length;
+      if (totalBytes > MAX_UPSTREAM_BODY_BYTES) {
+        tooLarge = true;
+        upRes.destroy();
+        if (!res.headersSent) { res.writeHead(502, { 'content-type': 'text/plain' }); res.end('Upstream asset too large'); }
+        return;
+      }
+      chunks.push(c);
+    });
     upRes.on('end', () => {
+      if (tooLarge) return;
       let out = Buffer.concat(chunks);
       let ct = rawCt;
       let mime = rawMime;
@@ -757,8 +785,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
         out = Buffer.from(css, 'utf8');
       }
       if (status === 200 && out.length <= 2 * 1024 * 1024) {
-        if (assetCache.size >= 400) assetCache.delete(assetCache.keys().next().value);
-        assetCache.set(cacheKey, { status, contentType: ct, body: out, at: Date.now() });
+        lruSet(assetCache, cacheKey, { status, contentType: ct, body: out, at: Date.now() }, 400);
       }
       res.writeHead(status, {
         'content-type': ct,
@@ -872,7 +899,11 @@ const server = http.createServer((req, res) => {
   }
   if (p === '/healthz' || p === '/rbi/healthz') {
     const st = getStats();
+    const isInternal = checkInternalAccess(req);
     res.writeHead(st.ok ? 200 : 503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    if (!isInternal) {
+      return res.end(JSON.stringify({ ok: st.ok }));
+    }
     return res.end(JSON.stringify({
       ok: st.ok, engine: 'arche-3.3-true-blink', mode: st.isolationMode, pool: st.browserPool,
       sites: st.sitesRegistered, rasterless: st.rasterless, activeSessions: st.activeSessions,
@@ -881,14 +912,26 @@ const server = http.createServer((req, res) => {
     }));
   }
   if (p === '/split/stats' || p === '/rbi/stats') {
+    if (!checkInternalAccess(req)) {
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+    }
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify(getStats(), null, 2));
   }
   if (p === '/split/alerts' || p === '/rbi/alerts') {
+    if (!checkInternalAccess(req)) {
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+    }
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({ total: securityAlerts.length, aiTrapsTriggered: serverStats.aiTrapsTriggered, jsBlocked: serverStats.jsBlocked, alerts: securityAlerts.slice(-50) }, null, 2));
   }
   if (p === '/split/policy' || p === '/rbi/policy') {
+    if (!checkInternalAccess(req)) {
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+    }
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({
       engine: 'arche-3.3-true-blink + xuying-phantomdom-2.0',
@@ -941,6 +984,10 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/metrics') {
+    if (!checkInternalAccess(req)) {
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end('unauthorized');
+    }
     const st = getStats();
     res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' });
     return res.end([
@@ -1010,8 +1057,22 @@ const server = http.createServer((req, res) => {
     if (!sess) { res.writeHead(404); return res.end('no session'); }
     const chunks = [];
     let total = 0;
-    req.on('data', (c) => { total += c.length; if (total <= 20 * 1024 * 1024) chunks.push(c); });
+    let rejected = false;
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > 20 * 1024 * 1024) {
+        if (!rejected) {
+          rejected = true;
+          res.writeHead(413, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'payload too large' }));
+          req.destroy();
+        }
+        return;
+      }
+      chunks.push(c);
+    });
     req.on('end', async () => {
+      if (rejected) return;
       try {
         const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         const files = (j.files || []).map((f) => ({ name: f.name, body: Buffer.from(f.b64 || '', 'base64') }));

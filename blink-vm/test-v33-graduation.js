@@ -138,7 +138,8 @@ function startOrigin() {
       <button id="btn-whoami">WhoAmI</button>
       <script>
         document.getElementById('btn-login').onclick = async function () {
-          var r = await (await fetch('/api/login?u=alice_prod')).json();
+          var who = new URLSearchParams(location.search).get('u') || 'alice_prod';
+          var r = await (await fetch('/api/login?u=' + encodeURIComponent(who))).json();
           localStorage.setItem('grad_k', 'LS_VAL_' + r.user);
           localStorage.setItem('grad_tok', r.access_token || '');
           document.getElementById('status').textContent = 'LOGGED:' + r.user;
@@ -355,6 +356,52 @@ async function connectWs(port, opts = {}) {
       wavePss.push(stW.blinkPssMB);
       assert(stW.activeSessions === 0, `Wave ${w}/3 drained cleanly -> activeSessions=0, blinkPssMB=${stW.blinkPssMB}, nodeRssMB=${stW.nodeRssMB}`);
     }
+
+    console.log('\n=== [Gate 4] Security & Concurrency Regression (8-User Concurrent Mount + Internal Endpoint Lock + SSRF Guard) ===');
+    // 4.1 Proxy-forwarded internal telemetry endpoints MUST return 401 without X-Admin-Secret!
+    for (const privPath of ['/rbi/stats', '/rbi/alerts', '/rbi/policy', '/metrics']) {
+      const rPub = await httpReq(nodeB.port, privPath, { headers: { 'X-RBI-Client-IP': '203.0.113.9', 'X-Forwarded-For': '203.0.113.9' } });
+      assert(rPub.status === 401, `Proxy-forwarded ${privPath} blocked with 401 (0 internal telemetry leak)`);
+      const rAdm = await httpReq(nodeB.port, privPath, { headers: { 'X-RBI-Client-IP': '203.0.113.9', 'X-Admin-Secret': SHARED_SECRET } });
+      assert(rAdm.status === 200, `Authenticated ${privPath} with X-Admin-Secret returns 200`);
+    }
+    const rHealthPub = await httpReq(nodeB.port, '/rbi/healthz', { headers: { 'X-RBI-Client-IP': '203.0.113.9' } });
+    assert(rHealthPub.status === 200 && !rHealthPub.body.includes('blinkPssMB'),
+      'Proxy-forwarded /rbi/healthz returns minimal {ok:true} with 0 internal host/PSS leak');
+
+    // 4.2 External SSRF via /rbi/x/ targeting RFC1918 / link-local / IPv6-mapped MUST return 403!
+    for (const ssrfUrl of ['http://172.18.0.7:6379/', 'http://10.1.1.186:8080/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/']) {
+      const enc = Buffer.from(ssrfUrl, 'utf8').toString('base64url');
+      const rSsrf = await httpReq(nodeB.port, '/rbi/x/' + enc);
+      assert(rSsrf.status === 403, `External SSRF blocked with 403: ${ssrfUrl}`);
+    }
+
+    // 4.3 8-User SIMULTANEOUS concurrent mountSlot on SAME IframeMuxHost -> 0 cross-tenant frameId swap!
+    const concUsers = await Promise.all(Array.from({ length: 8 }, (_, idx) => (async () => {
+      const ip = `198.51.102.${10 + idx}`;
+      const c = await connectWs(nodeB.port, { pagePath: `/?u=tenant_${idx}`, headers: { 'X-RBI-Client-IP': ip } });
+      return { idx, c };
+    })()));
+    await Promise.all(concUsers.map(async ({ idx, c }) => {
+      c.ws.send(JSON.stringify({ t: 'mouse', e: 'click', nid: c.nidById['btn-login'], seq: 10 + idx }));
+    }));
+    await new Promise((r) => setTimeout(r, 700));
+    await Promise.all(concUsers.map(async ({ idx, c }) => {
+      c.ws.send(JSON.stringify({ t: 'mouse', e: 'click', nid: c.nidById['btn-whoami'], seq: 30 + idx }));
+    }));
+    await new Promise((r) => setTimeout(r, 700));
+    let exactMatches = 0;
+    let leakedCross = 0;
+    for (const { idx, c } of concUsers) {
+      const txt = c.allText();
+      if (txt.includes(`WHO:tenant_${idx}|BEARER:true|LS:LS_VAL_tenant_${idx}`)) exactMatches++;
+      for (let j = 0; j < 8; j++) {
+        if (j !== idx && txt.includes(`tenant_${j}`)) leakedCross++;
+      }
+      await c.close();
+    }
+    assert(exactMatches === 8 && leakedCross === 0,
+      `8/8 simultaneous concurrent mountSlot users kept exact isolated identity (matched=${exactMatches}/8, crossLeaks=${leakedCross}, 0 frameId cross-wiring)`);
 
     // Verify SPLIT_ISOLATION_MODE=strict alias works cleanly and SIGTERM exits 0!
     nodeStrict = await spawnArche({

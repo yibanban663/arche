@@ -19,6 +19,7 @@ const { OP, encodePacket } = require('./protocol');
 const { parseImageDimensions, makeStubSvg } = require('./img-header');
 const { buildBlinkBridgeScript } = require('./blink-bridge');
 const { sharedImageStubCache, sharedStaticCache, HONEYPOT_NID } = require('./blink-session');
+const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet, isCacheableStaticResponse } = require('./net-guard');
 
 const muxIncompatibleOrigins = new Set(); // origins detected doing top.location frame-busting -> auto-fallback to shared-shard!
 
@@ -70,6 +71,7 @@ class IframeMuxHost {
     this.parentFrameMap = new Map(); // childFrameId -> parentFrameId
     this.lastActiveSlot = null;      // tracks latest interacting slot for dialog attribution
     this.peakSlots = 0;
+    this._mountLock = Promise.resolve(); // serializes ~2ms iframe create + frameAttached capture to prevent cross-tenant frameId races!
   }
 
   get activeCount() {
@@ -281,7 +283,7 @@ class IframeMuxHost {
       let u;
       try { u = new URL(urlStr, this.origin); } catch (e) { return reject(e); }
       const sameOrigin = u.origin === this.originObj.origin;
-      if (!sameOrigin && /^(?:127\.|169\.254\.|0\.0\.0\.0|localhost|\[::1\])/i.test(u.hostname)) {
+      if (!sameOrigin && isBlockedExternalHost(u.hostname)) {
         return resolve({ status: 403, headers: { 'content-type': 'text/plain' }, body: Buffer.from('blocked private host') });
       }
       const cacheKey = u.href;
@@ -328,6 +330,7 @@ class IframeMuxHost {
         method,
         path: u.pathname + u.search,
         headers: h,
+        agent: u.protocol === 'https:' ? (sameOrigin && this.insecure ? undefined : sharedHttpsAgent) : sharedHttpAgent,
       };
       if (u.protocol === 'https:') {
         if (sameOrigin && (this.serverName || pinUpstream)) reqOpts.servername = this.serverName || u.hostname;
@@ -341,8 +344,19 @@ class IframeMuxHost {
           return resolve(this._upstreamFetch(nextUrl, res.statusCode === 303 ? 'GET' : method, headersObj, res.statusCode === 303 ? null : bodyBuf, slot, redirectsLeft - 1));
         }
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let totalBytes = 0;
+        let overflow = false;
+        res.on('data', (c) => {
+          totalBytes += c.length;
+          if (totalBytes > MAX_UPSTREAM_BODY_BYTES) {
+            overflow = true;
+            res.destroy();
+            return resolve({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream body too large') });
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
+          if (overflow) return;
           const rawBody = Buffer.concat(chunks);
           if (sameOrigin && cred) {
             const sc = res.headers['set-cookie'];
@@ -391,7 +405,9 @@ class IframeMuxHost {
           }
 
           const result = { status: res.statusCode || 200, headers: outHeaders, body: finalBody };
-          if (isStatic && res.statusCode === 200 && sharedStaticCache.size < 600) sharedStaticCache.set(cacheKey, result);
+          if (isStatic && res.statusCode === 200 && isCacheableStaticResponse(res.headers, finalBody.length)) {
+            lruSet(sharedStaticCache, cacheKey, result, 600);
+          }
           resolve(result);
         });
       });
@@ -408,7 +424,7 @@ class IframeMuxHost {
       const up = await this._upstreamFetch(urlStr, 'GET', { accept: 'image/*' }, null, slot);
       const dims = parseImageDimensions(up.body, up.headers['content-type']) || { w: 1, h: 1 };
       const stub = { w: dims.w, h: dims.h, svgBuf: makeStubSvg(dims.w, dims.h) };
-      if (sharedImageStubCache.size < 600) sharedImageStubCache.set(urlStr, stub);
+      lruSet(sharedImageStubCache, urlStr, stub, 600);
       return stub;
     } catch (e) {
       return { w: 1, h: 1, svgBuf: makeStubSvg(1, 1) };
@@ -421,42 +437,58 @@ class IframeMuxHost {
     this.slots.set(slot.slotId, slot);
     if (this.slots.size > this.peakSlots) this.peakSlots = this.slots.size;
 
-    // Step 1: Create about:blank iframe first to capture its deterministic CDP frameId BEFORE any network fetch!
-    const attachedPromise = new Promise((resolve) => {
-      const handler = (ev) => {
-        if (ev.parentFrameId === this.mainFrameId) {
-          this.cdp.off('Page.frameAttached', handler);
-          clearTimeout(t);
-          resolve(ev.frameId);
-        }
-      };
-      const t = setTimeout(() => { this.cdp.off('Page.frameAttached', handler); resolve(''); }, 5000);
-      this.cdp.on('Page.frameAttached', handler);
-    });
-
+    // Step 1: Serialize iframe creation + Page.frameAttached capture per host (~2ms critical section)
+    // so concurrent mountSlot() calls NEVER cross-wire frameId -> wrong user's credStore!
     const bootPayload = '__arche_mux__:' + JSON.stringify({
       slotId: slot.slotId,
       sid: slot.sid,
       seedStorage: slot.credStore.storage || {},
     });
 
-    await this.page.evaluate((slotId, sid, bootName, seedObj, w, h) => {
-      if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
-      window.__archeMuxSeeds.set(slotId, seedObj || {});
-      const ifr = document.createElement('iframe');
-      ifr.id = 'arche_slot_' + slotId;
-      ifr.dataset.archeSlot = slotId;
-      ifr.dataset.archeSid = sid;
-      ifr.name = bootName;
-      ifr.style.cssText = `position:fixed;left:0;top:0;width:${w}px;height:${h}px;border:0;`;
-      document.body.appendChild(ifr);
-    }, slot.slotId, slot.sid, bootPayload, slot.credStore.storage || {}, slot.viewport.w, slot.viewport.h);
+    const attachOne = async () => {
+      if (slot.closed || !this.cdp || !this.page) return '';
+      const attachedPromise = new Promise((resolve) => {
+        const handler = (ev) => {
+          if (ev.parentFrameId === this.mainFrameId && !this.frameIdToSlot.has(ev.frameId)) {
+            this.cdp.off('Page.frameAttached', handler);
+            clearTimeout(t);
+            resolve(ev.frameId);
+          }
+        };
+        const t = setTimeout(() => { this.cdp.off('Page.frameAttached', handler); resolve(''); }, 5000);
+        this.cdp.on('Page.frameAttached', handler);
+      });
 
-    const frameId = await attachedPromise;
-    if (frameId) {
-      slot.frameId = frameId;
-      this.frameIdToSlot.set(frameId, slot);
+      await this.page.evaluate((slotId, sid, bootName, seedObj, w, h) => {
+        if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
+        window.__archeMuxSeeds.set(slotId, seedObj || {});
+        const ifr = document.createElement('iframe');
+        ifr.id = 'arche_slot_' + slotId;
+        ifr.dataset.archeSlot = slotId;
+        ifr.dataset.archeSid = sid;
+        ifr.name = bootName;
+        ifr.style.cssText = `position:fixed;left:0;top:0;width:${w}px;height:${h}px;border:0;`;
+        document.body.appendChild(ifr);
+      }, slot.slotId, slot.sid, bootPayload, slot.credStore.storage || {}, slot.viewport.w, slot.viewport.h);
+
+      const fid = await attachedPromise;
+      if (fid && !slot.closed) {
+        slot.frameId = fid;
+        this.frameIdToSlot.set(fid, slot);
+      }
+      return fid;
+    };
+
+    const prevLock = this._mountLock;
+    let releaseLock;
+    this._mountLock = new Promise((r) => { releaseLock = r; });
+    await prevLock;
+    try {
+      await attachOne();
+    } finally {
+      releaseLock();
     }
+    if (slot.closed) return;
 
     // Step 2: Navigate the bound iframe to origin + startPath -> every Fetch request now maps via ev.frameId!
     const targetUrl = this.origin + startPath;

@@ -31,6 +31,7 @@
   var reconnectTimer = null;
   var hasInited = false;
   var rateLimitedUntil = 0;
+  var consecutiveWsFailures = 0;
   var hudEl = null;
   var noticeEl = null;
   var showHud = false;
@@ -372,7 +373,15 @@
     if (!ws || ws.readyState !== 1) return;
     seq = (seq + 1) >>> 0;
     obj.seq = seq;
-    sentAt[seq] = performance.now();
+    if (obj.t !== 'scroll' && obj.t !== 'vis' && obj.t !== 'resize') {
+      var nowPerf = performance.now();
+      sentAt[seq] = nowPerf;
+      if ((seq & 63) === 0) {
+        for (var sk in sentAt) {
+          if (nowPerf - sentAt[sk] > 30000) delete sentAt[sk];
+        }
+      }
+    }
     ws.send(JSON.stringify(obj));
   }
 
@@ -561,6 +570,7 @@
     var decoder = new TextDecoder('utf-8');
     ws.onopen = function () {
       hibernatedDropped = false;
+      consecutiveWsFailures = 0;
       if (document.hidden) send({ t: 'vis', hidden: true });
     };
     ws.onmessage = function (ev) {
@@ -589,9 +599,24 @@
         updateHud();
         return; // Zero idle WS connections until user clicks or returns to this tab!
       }
+      consecutiveWsFailures++;
+      // If initial WS handshake fails repeatedly (e.g. Xuying 471 clearance_missing or expired ws_ticket),
+      // trigger a guarded full-page reload (max once per 10s) so the browser cleanly receives the HTML challenge or fresh ticket!
+      if (!hasInited && consecutiveWsFailures >= 2) {
+        var nowMs = Date.now();
+        var lastReload = 0;
+        try { lastReload = Number(sessionStorage.getItem('__arche_ws_reload_at') || 0); } catch (e) {}
+        if (nowMs - lastReload > 10000) {
+          try { sessionStorage.setItem('__arche_ws_reload_at', String(nowMs)); } catch (e) {}
+          location.reload();
+          return;
+        }
+        showNotice('安全会话连接中断，请刷新页面重新完成验证。', 0);
+        return;
+      }
       var h = ensureHud();
       if (h) h.textContent = '⚡ Arche 3.3 真Blink裂脑 · 重连中...';
-      reconnectTimer = setTimeout(connect, 1500);
+      reconnectTimer = setTimeout(connect, Math.min(8000, 1500 * consecutiveWsFailures));
     };
   }
 
