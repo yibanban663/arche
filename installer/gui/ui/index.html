@@ -40,11 +40,83 @@
     color: var(--ink);
     -webkit-font-smoothing: antialiased;
     overflow: hidden;
+    user-select: none;
   }
+  input, textarea, pre, .log-box, code { user-select: text; }
+
+  .app-frame {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg);
+  }
+
+  /* Integrated Commercial Frameless Native Titlebar */
+  .win-titlebar {
+    display: none;
+    height: 40px;
+    flex-shrink: 0;
+    background: #ffffff;
+    border-bottom: 1px solid var(--border);
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 14px;
+    cursor: default;
+  }
+  body.is-native .win-titlebar { display: flex; }
+  body.is-native .exit-btn { display: none; }
+
+  .tb-left {
+    display: flex; align-items: center; gap: 9px;
+    pointer-events: none;
+  }
+  .tb-icon {
+    width: 20px; height: 20px; border-radius: 6px;
+    background: linear-gradient(145deg, #0f172a 0%, #1e293b 100%);
+    color: #fff; display: grid; place-items: center;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+  }
+  .tb-name { font-size: 12.5px; font-weight: 600; color: var(--ink); letter-spacing: -0.1px; }
+  .tb-ver {
+    font-size: 10.5px; font-weight: 600; color: var(--muted);
+    background: #f1f5f9; border: 1px solid #e2e8f0;
+    padding: 1px 6px; border-radius: 999px;
+  }
+  .tb-center {
+    display: flex; align-items: center; justify-content: center;
+  }
+  .tb-live-pill {
+    display: none; align-items: center; gap: 7px;
+    font-size: 12px; font-weight: 500; color: #065f46;
+    background: #ecfdf5; border: 1px solid #a7f3d0;
+    padding: 3px 11px; border-radius: 999px;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .tb-live-pill:hover { background: #d1fae5; border-color: #6ee7b7; }
+  .tb-live-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #10b981;
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+  }
+  .tb-controls {
+    display: flex; height: 100%; align-items: stretch;
+  }
+  .tb-btn {
+    width: 46px; height: 100%; border: none; background: transparent;
+    color: #475569; display: grid; place-items: center;
+    cursor: pointer; transition: background 0.12s, color 0.12s;
+    padding: 0;
+  }
+  .tb-btn:hover { background: #f1f5f9; color: var(--ink); }
+  .tb-btn:focus { outline: none; }
+  .tb-btn.tb-close:hover { background: #ef4444; color: #ffffff; }
+  .tb-btn svg { width: 11px; height: 11px; stroke: currentColor; fill: none; stroke-width: 1.5; }
+
   .shell {
     display: grid;
     grid-template-columns: 248px 1fr;
-    height: 100vh;
+    flex: 1;
+    min-height: 0;
   }
 
   /* Sidebar — Crisp Pure Ceramic White */
@@ -330,6 +402,37 @@
 </style>
 </head>
 <body>
+<div class="app-frame">
+  <header class="win-titlebar" id="win-titlebar">
+    <div class="tb-left">
+      <div class="tb-icon">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+          <path d="M9 12l2 2 4-4"/>
+        </svg>
+      </div>
+      <span class="tb-name">Arche 3.3 原刻</span>
+      <span class="tb-ver">Desktop 3.3.1</span>
+    </div>
+    <div class="tb-center">
+      <button type="button" class="tb-live-pill" id="tb-live-pill" tabindex="-1" onclick="openPreview()" title="点击打开独立原生隔离视窗">
+        <span class="tb-live-dot"></span>
+        <span id="tb-live-text">安全隔离中</span>
+      </button>
+    </div>
+    <div class="tb-controls">
+      <button type="button" class="tb-btn" tabindex="-1" title="最小化" onclick="winMinimize()">
+        <svg viewBox="0 0 12 12"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>
+      </button>
+      <button type="button" class="tb-btn" id="btn-win-max" tabindex="-1" title="最大化" onclick="winToggleMax()">
+        <svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
+      </button>
+      <button type="button" class="tb-btn tb-close" tabindex="-1" title="关闭" onclick="winClose()">
+        <svg viewBox="0 0 12 12"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
+      </button>
+    </div>
+  </header>
+
 <div class="shell">
   <aside class="sidebar">
     <div class="brand">
@@ -386,8 +489,8 @@
       <div class="top-actions">
         <span id="busy-badge" class="badge info" style="display:none">执行中</span>
         <button id="btn-open-preview" class="btn btn-cobalt" onclick="openPreview()" disabled>
-          <svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-          打开隔离预览
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>
+          打开隔离视窗
         </button>
       </div>
     </div>
@@ -462,7 +565,7 @@
               <svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
               一键安装并启动 Arche 3.3
             </button>
-            <span style="font-size:12.5px;color:var(--muted)">完成后点击右上角「打开隔离预览」即可访问。</span>
+            <span style="font-size:12.5px;color:var(--muted)">完成后点击右上角「打开隔离视窗」即可在独立安全视窗访问。</span>
           </div>
         </div>
       </section>
@@ -622,6 +725,17 @@ async function refreshEnv() {
     document.getElementById('btn-switch').disabled = busy || (!nativeReady && !d.dockerOk);
     document.getElementById('btn-uninstall').disabled = busy;
     document.getElementById('btn-open-preview').disabled = !d.running;
+    const tbPill = document.getElementById('tb-live-pill');
+    const tbText = document.getElementById('tb-live-text');
+    if (tbPill && tbText) {
+      if (d.running) {
+        let host = (d.config && d.config.targetUrl) ? d.config.targetUrl.replace(/^https?:\/\//i, '') : '已就绪';
+        tbText.textContent = '安全隔离中 · ' + host;
+        tbPill.style.display = 'inline-flex';
+      } else {
+        tbPill.style.display = 'none';
+      }
+    }
 
     if (d.config) {
       document.getElementById('cur-target-badge').textContent = '当前目标：' + (d.config.targetUrl || '-');
@@ -724,12 +838,53 @@ async function openPreview() {
 }
 
 async function exitApp() {
+  if (window.__archeWinClose) {
+    window.__archeWinClose();
+    return;
+  }
   await fetch('/api/shutdown', { method: 'POST' }).catch(() => {});
   window.close();
 }
 
+function winMinimize() {
+  if (window.__archeWinMinimize) window.__archeWinMinimize();
+}
+async function winToggleMax() {
+  if (!window.__archeWinToggleMax) return;
+  const isMax = await window.__archeWinToggleMax();
+  const btn = document.getElementById('btn-win-max');
+  if (btn) {
+    btn.title = isMax ? '还原窗口' : '最大化';
+    btn.innerHTML = isMax
+      ? '<svg viewBox="0 0 12 12"><rect x="3.5" y="1.5" width="7" height="7" rx="1"/><rect x="1.5" y="3.5" width="7" height="7" rx="1" fill="#ffffff"/></svg>'
+      : '<svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>';
+  }
+}
+function winClose() {
+  if (window.__archeWinClose) window.__archeWinClose();
+  else exitApp();
+}
+
+(function initNativeFrame() {
+  if (window.__ARCHE_NATIVE_APP__ || typeof window.__archeWinStartDrag === 'function') {
+    document.body.classList.add('is-native');
+  }
+  const tb = document.getElementById('win-titlebar');
+  if (tb) {
+    tb.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      if (e.detail === 2) {
+        winToggleMax();
+      } else if (window.__archeWinStartDrag) {
+        window.__archeWinStartDrag();
+      }
+    });
+  }
+})();
+
 refreshEnv();
 setInterval(refreshEnv, 2500);
 </script>
+</div>
 </body>
 </html>

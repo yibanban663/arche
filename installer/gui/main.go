@@ -876,8 +876,15 @@ func startAsyncOp(name string, fn func() error) (bool, string) {
 func main() {
 	bind := flag.String("bind", "127.0.0.1", "HTTP UI bind address")
 	port := flag.Int("port", 0, "HTTP UI port (0 = auto)")
-	noOpen := flag.Bool("no-open", false, "Do not auto-open browser window")
+	noOpen := flag.Bool("no-open", false, "Do not auto-open desktop window")
+	viewerURL := flag.String("viewer", "", "Open native isolated viewport window for URL")
+	viewerTitle := flag.String("title", "Arche 3.3 隔离视窗", "Native isolated viewport window title")
 	flag.Parse()
+
+	if *viewerURL != "" {
+		runViewerApp(*viewerURL, *viewerTitle)
+		return
+	}
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", *bind, *port))
 	if err != nil {
@@ -1033,6 +1040,12 @@ func main() {
 
 	mux.HandleFunc("/api/open-preview", func(w http.ResponseWriter, r *http.Request) {
 		cfg := loadConfig()
+		openIsolatedViewport(fmt.Sprintf("http://127.0.0.1:%d/", cfg.Port), cfg.TargetURL)
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/open-browser", func(w http.ResponseWriter, r *http.Request) {
+		cfg := loadConfig()
 		openNormalBrowser(fmt.Sprintf("http://127.0.0.1:%d/", cfg.Port))
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
@@ -1045,19 +1058,29 @@ func main() {
 		}()
 	})
 
-	logs.Publish("INFO", "Arche 3.3 图形化部署与全球网站测试台已启动 -> "+uiURL)
-	if !*noOpen {
-		go func() {
-			time.Sleep(250 * time.Millisecond)
-			openBrowserApp(uiURL)
-		}()
-	} else {
+	logs.Publish("INFO", "Arche 3.3 原刻桌面控制台已就绪")
+	srv := &http.Server{Handler: mux}
+
+	if *noOpen {
 		fmt.Println("ARCHE_INSTALLER_READY " + uiURL)
+		if err := srv.Serve(ln); err != nil {
+			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 
-	srv := &http.Server{Handler: mux}
-	if err := srv.Serve(ln); err != nil {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
-		os.Exit(1)
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	// On Windows, host the UI inside a true frameless native WebView2 desktop window (zero browser chrome!).
+	// On Linux/macOS (or if WebView2 runtime is unavailable), gracefully fall back to browser mode.
+	if runDesktopApp(uiURL) {
+		_ = srv.Close()
+		return
 	}
+
+	openBrowserApp(uiURL)
+	select {}
 }

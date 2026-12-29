@@ -2,9 +2,12 @@
 
 提供 **Windows 单文件图形化 `.exe`** 与 **Linux / macOS 图形化 `.sh`**，支持一键安装部署、全球任意网站一键切换隔离测试、0-JS 实时安全体检与一键彻底卸载。
 
-## 1. Windows（纯白极简图形化单文件 `.exe`）
+## 1. Windows（原生商业级桌面客户端 `.exe`）
 
-- **直接下载**：从本仓库 GitHub Releases 下载 `Arche-3.3-Installer-win64.exe`（零依赖单文件，内置 `asInvoker` + `PerMonitorV2` 高分屏清单，双击免 UAC 弹窗秒开）。
+- **直接下载**：从本仓库 GitHub Releases 下载 `Arche-3.3-Installer-win64.exe`（仅 ~7.5 MB 单文件，基于原生 Win32 + WebView2 封装，内置多分辨率 Arche 盾牌图标、Windows 文件版本元数据、`asInvoker` + `PerMonitorV2` 高分屏清单，双击免 UAC 弹窗秒开，**不弹任何浏览器窗口**）。
+- **无边框纯白商业桌面体验**：
+  - 集成一体化极简纯白可拖拽标题栏 + Windows 11 原生圆角与阴影 + 原生最小化/最大化/关闭按钮，彻底禁用网页右键审查、DevTools、地址栏与浏览器快捷键。
+  - 点击右上角「**打开隔离视窗**」直接拉起 Arche 原生隔离视窗承载隔离目标站，全链路与商业客户端一致。
 - **双运行模式自动适配**：
   - **本机免 Docker 极速模式（默认推荐体验）**：直接复用本机 Node.js 与 Chrome / Edge，无需启动 Docker Desktop，实测 **1.4 秒即可拉起并隔离访问全球任意网站**。
   - **Docker 生产沙箱模式**：启动 Docker Desktop 后自动构建并运行非 root（`uid=10042`）+ `seccomp-chromium` 生产隔离容器，与 186 生产交付环境完全一致。
