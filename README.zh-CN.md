@@ -72,32 +72,44 @@ service/   收 DOM 的服务：替边缘开着引擎，只挂在内部网络上 
 edge/      对人的那一层：登录、会话、真凭证、按角色留样子、发出前的净化、
            访客固定脚本、站点配置                                                        docs/EDGE.md
 blink-vm/  Arche 3.3 无光栅真 Blink 裂脑隔离引擎（iframe-mux / strict / 加密 Redis / L0） blink-vm/README.md
-installer/ 图形化一键安装/卸载工具与全球网站测试台（Windows .exe + Linux/macOS .sh）     installer/README.md
+installer/ 商业级原生桌面客户端、Windows 官方安装/卸载包 (.exe) 与 Linux/macOS (.sh)     installer/README.md
 docs/      standing.md、roadmap.md、arche-3.0-true-blink.md、ARCHITECTURE_GRADUATION_GATE.md
 test/      不启动浏览器的单测，和对着合成源站的真浏览器用例                              test/README.md
 tools/     检查脚本；走查每一步的读数 → 六个体验数（只出数）                            tools/ux-metrics.js
 ```
 
-## Arche 3.3（`blink-vm/`）图形化一键安装部署与全球网站测试
+## Arche 3.3（`blink-vm/`）原生桌面客户端、一键安装卸载与全球网站测试
 
 `blink-vm/` 基于上游无修改 `chrome-headless-shell`（无光栅模式）实现生产级浏览器隔离（186 8C/14.7G 实测：8 GiB 容器 `iframe-mux` 模式 **1,500 热会话 / 4.58 MB 每活页**、60 站公网首屏 **60/60**、控件答复 **26 ms**、403 降 **83%**、**0** 源站 JS 泄露；详细数据见 [docs/arche-3.0-true-blink.md](docs/arche-3.0-true-blink.md)）。
 
-### Windows：单文件图形化 `.exe`（零依赖，双击即用）
+### Windows：官方标准安装/卸载包 & 原生纯白桌面客户端
 
-1. 前往 [GitHub Releases（`v3.3.1-installer`）](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer) 直接下载 **`Arche-3.3-Installer-win64.exe`**。
-2. **双击运行**即可打开**原生无边框纯白桌面客户端**（Win32 + WebView2 原生封装，内置 Arche 盾牌应用图标、免 UAC 弹窗、不依赖浏览器打开，并内置独立原生隔离视窗；支持**本机 Node + Chrome 免 Docker 极速直跑**，也可开启 Docker Desktop 走非 root 生产沙箱）：
-   - **🚀 一键安装部署**：自动构建并启动非 root 沙箱容器（`uid=10042` + `seccomp-chromium.json` + `no-new-privileges`），实时流式展示部署日志。
-   - **🌐 全球网站测试台**：输入全球任意 HTTP/HTTPS 网址（或点选内置 12 个热门站点快捷标签）一键切换并打开隔离预览，支持 5 项安全与 0-JS 实时体检。
-   - **📊 实时运行监控**：实时查看热/温/冷会话、Blink 真实 PSS 内存、源站 JS 与非法 WS 拦截计数。
-   - **🗑️ 一键彻底卸载**：一键停止删除容器、可选清理镜像与 `~/.arche-v3` 本地配置，零残留。
+前往 [GitHub Releases（`v3.3.1-installer`）](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer) 下载：
 
-### Linux / macOS：图形化 `.sh`
+- **官方标准安装包（推荐）**：**`Arche-3.3-Setup-win64.exe`**（~10 MB）
+  - 纯白无边框原生安装/卸载向导，免管理员权限安装到 `%LOCALAPPDATA%\Programs\Arche 3.3`，自动创建桌面与开始菜单快捷方式，并正式注册到 **Windows「设置 → 应用 → 已安装的应用」/「控制面板 → 卸载程序」**。
+  - 内置独立卸载程序 `Uninstall.exe`，可从系统设置、开始菜单或再次双击安装包一键彻底卸载，自动停止引擎与进程并清空安装目录与缓存，系统零残留。
+- **绿色免安装单文件版**：**`Arche-3.3-Installer-win64.exe`**（~7.5 MB，下载即双击运行）。
+
+客户端基于 **Win32 + WebView2 原生无边框封装**（内置多分辨率 Arche 盾牌图标、`VS_VERSION_INFO` 版本属性与 `asInvoker` + `PerMonitorV2` 高分屏清单，免 UAC 弹窗、不依赖外部浏览器窗口）：
+
+- **双运行模式自动适配**：
+  - **本机免 Docker 极速模式**：直接复用本机 Node.js 与 Chrome / Edge，无需启动 Docker Desktop，秒级拉起并隔离测试全球任意 HTTP/HTTPS 站点。
+  - **Docker 生产沙箱模式**：开启 Docker Desktop 后一键构建并运行非 root（`uid=10042`）+ `seccomp-chromium.json` + `no-new-privileges` 生产隔离容器。
+- **独立原生隔离视窗**：点击「打开隔离视窗」直接拉起 Arche 原生视窗访问隔离目标站，不弹外部浏览器，完整保留 `X-Frame-Options: SAMEORIGIN` 与严格 CSP。
+- **四大工作台**：
+  - **一键安装部署**：选择运行模式、端口、隔离档位（`iframe-mux` / `strict`）与默认目标站，一键拉起服务（底部无冗余调试日志框，状态以右下角轻提示反馈）。
+  - **全球网站测试台**：输入全球任意网址（或点选内置 12 个热门站点快捷标签）秒级热切测试，并支持 5 项安全与 0-JS 实时体检（首屏外壳、CSP、`/rbi/m/*.js` 403、`/rbi/stats` 401、`/rbi/x/` SSRF 403）。
+  - **实时运行监控**：实时查看热/温/冷会话、引擎内存占用、源站 JS 拦截与非法 WS 拦截计数。
+  - **一键彻底卸载**：一键停止本机引擎与 Docker 容器，可选清理镜像与本地配置目录。
+
+### Linux / macOS：图形化 `.sh` 与独立二进制
 
 ```bash
 # 图形化交互菜单（自动启用 whiptail 弹窗或全彩终端菜单）
 bash installer/install-arche.sh
 
-# 启动浏览器纯白图形化 Web 控制台 (:18299)
+# 启动纯白图形化 Web 控制台 (:18299)
 bash installer/install-arche.sh --ui
 
 # 非交互一键命令
@@ -107,7 +119,7 @@ bash installer/install-arche.sh --status
 bash installer/install-arche.sh --uninstall --purge
 ```
 
-更多说明与本地源码编译方式见 [installer/README.md](installer/README.md)。
+也可直接从 [GitHub Releases（`v3.3.1-installer`）](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer) 下载独立 Linux 二进制 **`arche-installer-linux-amd64`**。更多说明与本地源码编译方式见 [installer/README.md](installer/README.md)。
 
 **Node.js ≥ 22.12 · Apache-2.0**
 

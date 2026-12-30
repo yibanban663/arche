@@ -72,38 +72,54 @@ service/   the collector service: hosts the engine for the edge, on an internal 
 edge/      what people connect to: sign-in, sessions, the real credential, shapes per role, cleaning,
            the fixed visitor script, and the site configuration                                           docs/EDGE.md
 blink-vm/  Arche 3.3 rasterless True-Blink split-browser RBI engine (iframe-mux / strict / Redis / L0)    blink-vm/README.md
-installer/ one-click graphical installer & uninstaller (Windows .exe + Linux/macOS .sh + global site lab) installer/README.md
+installer/ native desktop client, Windows Setup/Uninstall installer (.exe), and Linux/macOS (.sh)       installer/README.md
 docs/      standing.md, roadmap.md, arche-3.0-true-blink.md, ARCHITECTURE_GRADUATION_GATE.md
 test/      unit tests, and end-to-end tests with a real browser against a synthetic origin                  test/README.md
 tools/     the check script, and the six experience numbers from a walk's step log (numbers only out)      tools/ux-metrics.js
 ```
 
-## Arche 3.3 (`blink-vm/`) — One-Click Graphical Installer & Global Website Testing
+## Arche 3.3 (`blink-vm/`) — Native Desktop App, Official Installer & Global Website Testing
 
 `blink-vm/` adds the rasterless True-Blink split-browser RBI engine built on upstream unmodified `chrome-headless-shell` (measured on 8C/14.7G host: **1,500 hot sessions** in 8 GiB at `4.58 MB/hot` in `iframe-mux` mode, **60/60** public site first-paint, **26 ms** control latency, **-83%** 403 rate, **0** origin JS leaked; details in [docs/arche-3.0-true-blink.md](docs/arche-3.0-true-blink.md)).
 
-### Windows (Graphical Single-File `.exe`)
+### Windows: Official Setup/Uninstaller & Native Frameless Desktop App
 
-1. Download **`Arche-3.3-Installer-win64.exe`** from [GitHub Releases (`v3.3.1-installer`)](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer).
-2. Ensure Docker Desktop is running, then double-click the `.exe` to open the dark-glass desktop console:
-   - **One-Click Install & Start**: auto-builds & starts hardened non-root (`uid=10042`, `seccomp-chromium.json`) `arche:v3.3.1-prod`.
-   - **Global Website Test Workbench**: enter any URL worldwide (or pick from 12 built-in presets) to switch & preview with live 0-JS / CSP / SSRF / telemetry-lock audit.
-   - **One-Click Clean Uninstall**: stops/removes container, optional image & `~/.arche-v3` cleanup with zero residue.
+Download from [GitHub Releases (`v3.3.1-installer`)](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer):
 
-### Linux / macOS (Graphical `.sh`)
+- **Official Windows Installer (Recommended)**: **`Arche-3.3-Setup-win64.exe`** (~10 MB)
+  - Minimalist pure-white native Setup & Uninstall wizard with per-user installation (`%LOCALAPPDATA%\Programs\Arche 3.3`, no admin UAC prompt required).
+  - Creates Desktop & Start Menu shortcuts and registers in **Windows Settings -> Installed Apps / Control Panel -> Uninstall a program** with a dedicated `Uninstall.exe` for zero-residue cleanup.
+- **Portable Single-File App**: **`Arche-3.3-Installer-win64.exe`** (~7.5 MB, run directly without installing).
+
+The Windows client is packaged as a **native frameless Win32 + WebView2 desktop application** (embedded multi-DPI Arche Shield `.ico`, `VS_VERSION_INFO` metadata, `asInvoker` + `PerMonitorV2` manifest, zero external browser chrome):
+
+- **Dual Runtime Modes**:
+  - **Native Docker-Free Mode**: reuses local Node.js + Chrome / Edge to launch and isolate any website worldwide in seconds without starting Docker Desktop.
+  - **Docker Production Sandbox Mode**: builds and runs hardened non-root (`uid=10042`, `seccomp-chromium.json`, `no-new-privileges`) `arche:v3.3.1-prod`.
+- **Native Isolated Viewport**: opens isolated target sites inside a dedicated branded Arche native window (keeping `X-Frame-Options: SAMEORIGIN` and strict CSP intact without opening an external browser).
+- **Four Workspaces**:
+  - **One-Click Deploy**: configure runtime mode, port, isolation tier (`iframe-mux` / `strict`), and target origin with clean toast notifications.
+  - **Global Website Test Workbench**: enter any HTTP/HTTPS URL worldwide (or pick from 12 built-in presets) for hot-switching and live 5-item security & 0-JS audit (shell HTTP 200, CSP, `/rbi/m/*.js` 403, `/rbi/stats` 401, `/rbi/x/` SSRF 403).
+  - **Live Telemetry**: real-time hot/warm/cold sessions, engine memory, origin JS blocks, and unauthorized WS blocks.
+  - **One-Click Clean Uninstall**: stops local engine and Docker containers with optional image and config cleanup.
+
+### Linux / macOS: Graphical `.sh` & Standalone Binary
 
 ```bash
 # Download or run directly from repo (whiptail dialog / full-color TUI / Web UI)
 bash installer/install-arche.sh
 
-# Or one-liner CLI
+# Launch the pure-white Web Console (:18299)
+bash installer/install-arche.sh --ui
+
+# Non-interactive one-liner CLI
 bash installer/install-arche.sh --install --url https://cn.bing.com --port 18210
 bash installer/install-arche.sh --switch-url https://github.com
 bash installer/install-arche.sh --status
 bash installer/install-arche.sh --uninstall --purge
 ```
 
-See [installer/README.md](installer/README.md) for local build commands and Web UI (`--ui`) usage.
+A standalone Linux binary (**`arche-installer-linux-amd64`**) is also published on [GitHub Releases (`v3.3.1-installer`)](https://github.com/yibanban663/arche/releases/tag/v3.3.1-installer). See [installer/README.md](installer/README.md) for local build instructions and Web UI (`--ui`) usage.
 
 **Node.js ≥ 22.12 · Apache-2.0**
 
