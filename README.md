@@ -29,7 +29,8 @@ Measured on an 8C / 14.7 GiB host inside an `8 GiB` memory-limited container (`a
 | Metric | Measured Result | Notes |
 | :--- | :--- | :--- |
 | **8 GiB Hot Concurrency** | **1,500 hot sessions** | `iframe-mux` measured average **4.58 MB / hot tab** (`strict` process mode ~32 MB / tab) |
-| **Public Website First-Paint** | **60 / 60 (100%)** | Tested across 60 public sites; HTTP 403 rate reduced by **83%** vs v1.0 |
+| **Global Top-100 Automated Bench** | **85 / 94 (90.4%)** | 100 real sites across 8 categories (6 network-unreachable), 0 crashes, **0** origin JS leaked, P50 3.4s ([Report](docs/arche-3.4-global-100-report.md)) |
+| **Public Website First-Paint (186)** | **60 / 60 (100%)** | Tested across 60 public sites; HTTP 403 rate reduced by **83%** vs v1.0 |
 | **Interactive Control Latency** | **26 ms** | Binary DOM delta sync (not video streaming); native selectable text and inputs |
 | **L0 Public Read-Only Snapshot** | **728 RPS / 0 active sessions** | Public read-only pages served from static snapshots; seamlessly upgrades on interaction |
 | **Security Isolation Baseline** | **0 origin JS leaked** | CSP `script-src 'self'`, `/rbi/m/*.js` 403, external `/rbi/stats` 401, SSRF 403 |

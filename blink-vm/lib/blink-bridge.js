@@ -305,7 +305,7 @@ function buildBlinkBridgeScript(opts) {
       Object.defineProperty(window, 'localStorage', { get: function () { return vLocal; }, configurable: true });
       Object.defineProperty(window, 'sessionStorage', { get: function () { return vSession; }, configurable: true });
 
-      // Isolate document.cookie strictly per page (real HTTP cookies are already isolated in Edge credStore!)
+      // Isolate document.cookie strictly per page and sync JS-written cookies to this session's isolated credStore!
       var vCookies = Object.create(null);
       Object.defineProperty(Document.prototype, 'cookie', {
         get: function () {
@@ -319,8 +319,13 @@ function buildBlinkBridgeScript(opts) {
           if (eq <= 0) return;
           var ck = pair.slice(0, eq).trim();
           var cv = pair.slice(eq + 1).trim();
-          if (/max-age\s*=\s*0|expires\s*=\s*thu,\s*01\s*jan\s*1970/i.test(String(val || ''))) delete vCookies[ck];
-          else vCookies[ck] = cv;
+          if (/max-age\s*=\s*0|expires\s*=\s*thu,\s*01\s*jan\s*1970/i.test(String(val || ''))) {
+            delete vCookies[ck];
+            emitStorage({ op: 'cookie_del', k: ck });
+          } else {
+            vCookies[ck] = cv;
+            emitStorage({ op: 'cookie_set', k: ck, v: cv });
+          }
         },
         configurable: true,
       });
@@ -522,9 +527,13 @@ function buildBlinkBridgeScript(opts) {
   function safeAttrsOf(el) {
     var out = {};
     if (!el || !el.attributes) return out;
+    var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
     for (var i = 0; i < el.attributes.length; i++) {
       var a = el.attributes[i];
       if (!a || isForbiddenAttr(a.name, a.value, el)) continue;
+      if (tag === 'A' && String(a.name).toLowerCase() === 'target' && String(a.value).toLowerCase() === '_blank') {
+        continue;
+      }
       out[a.name] = rewriteUrl(a.name, a.value, el);
     }
     return out;
@@ -561,7 +570,7 @@ function buildBlinkBridgeScript(opts) {
     return s;
   }
 
-  // Keep same-origin window.open() inside the current RBI tab instead of spawning untracked popups
+  // Keep window.open() inside the current RBI tab (same-origin & same-site subdomains) instead of untracked popups
   try {
     var origOpen = window.open;
     window.open = function (url) {
@@ -572,6 +581,18 @@ function buildBlinkBridgeScript(opts) {
           if (u.origin === o.origin) {
             location.assign(u.href);
             return window;
+          }
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            var uHost = u.hostname.toLowerCase();
+            var oHost = o.hostname.toLowerCase();
+            var uParts = uHost.split('.');
+            var oParts = oHost.split('.');
+            var sameRoot = uParts.length >= 2 && oParts.length >= 2 &&
+              uParts.slice(-2).join('.') === oParts.slice(-2).join('.');
+            if (sameRoot) {
+              location.assign(u.href);
+              return window;
+            }
           }
         } catch (e) {}
       }
@@ -622,7 +643,35 @@ function buildBlinkBridgeScript(opts) {
     return sr;
   };
 
-  // 7. Canvas2D Recorder (streams draw ops to visitor native GPU!)
+  // 7. Canvas2D Recorder + Dirty-Bitmap Fallback (ECharts/Chart.js gradients, drawImage, CAPTCHAs, WebGL)
+  var BITMAP_TRIGGERS = {
+    drawImage: 1, putImageData: 1,
+    createLinearGradient: 1, createRadialGradient: 1, createConicGradient: 1, createPattern: 1
+  };
+  function scheduleCanvasBitmap(canvasEl) {
+    if (!canvasEl || canvasEl.__archeBitmapTimer) return;
+    var w = canvasEl.width || 0, h = canvasEl.height || 0;
+    if (w < 8 || h < 8 || w > 2400 || h > 2400) return;
+    canvasEl.__archeBitmapTimer = setTimeout(function () {
+      canvasEl.__archeBitmapTimer = 0;
+      try {
+        var cw = canvasEl.width || 300, ch = canvasEl.height || 150;
+        if (cw < 8 || ch < 8) return;
+        var dataUrl = '';
+        try { dataUrl = canvasEl.toDataURL('image/webp', 0.82); } catch (e) {}
+        if (!dataUrl || dataUrl.indexOf('data:image/') !== 0) {
+          try { dataUrl = canvasEl.toDataURL('image/png'); } catch (e) {}
+        }
+        if (!dataUrl || dataUrl.length > 524288) return;
+        var sig = cw + 'x' + ch + ':' + dataUrl.length + ':' + dataUrl.slice(40, 88) + ':' + dataUrl.slice(-48);
+        if (canvasEl.__archeLastBitmapSig === sig) return;
+        canvasEl.__archeLastBitmapSig = sig;
+        canvasEl.__archeLastBitmap = dataUrl;
+        var nid = nodeToId.get(canvasEl);
+        if (nid) queueOp([OP.CANVAS, nid, cw, ch, [['__bitmap', dataUrl]]]);
+      } catch (e) {}
+    }, 240);
+  }
   function wrapCanvas2D(canvasEl, realCtx) {
     if (!realCtx || realCtx.__archeWrapped) return realCtx;
     realCtx.__archeWrapped = true;
@@ -632,6 +681,11 @@ function buildBlinkBridgeScript(opts) {
     var sched = false;
     var flush = function () {
       sched = false;
+      if (canvasEl.__archeBitmapMode) {
+        pending = [];
+        scheduleCanvasBitmap(canvasEl);
+        return;
+      }
       if (!pending.length) return;
       var nid = nodeToId.get(canvasEl);
       if (!nid) return; // keep pending until OP.INIT serializes canvasEl!
@@ -640,13 +694,24 @@ function buildBlinkBridgeScript(opts) {
       queueOp([OP.CANVAS, nid, canvasEl.width || 300, canvasEl.height || 150, cmds]);
     };
     var push = function (cmd) {
+      if (canvasEl.__archeBitmapMode) {
+        scheduleCanvasBitmap(canvasEl);
+        return;
+      }
       if (cmd[0] === 'clearRect' && cmd[1] === 0 && cmd[2] === 0) {
         pending = [cmd];
         fullLog.length = 0;
         fullLog.push(cmd);
       } else {
-        if (pending.length < 2500) pending.push(cmd);
-        if (fullLog.length < 2500) fullLog.push(cmd);
+        if (pending.length >= 2500 || fullLog.length >= 2500) {
+          canvasEl.__archeBitmapMode = true;
+          pending = [];
+          fullLog.length = 0;
+          scheduleCanvasBitmap(canvasEl);
+          return;
+        }
+        pending.push(cmd);
+        fullLog.push(cmd);
       }
       if (!sched) { sched = true; Promise.resolve().then(flush); }
     };
@@ -655,14 +720,28 @@ function buildBlinkBridgeScript(opts) {
     var proxy = new Proxy(realCtx, {
       set: function (target, prop, val) {
         target[prop] = val;
-        if (PROPS.indexOf(prop) >= 0 && (typeof val === 'string' || typeof val === 'number')) {
-          push(['=', prop, val]);
+        if (PROPS.indexOf(prop) >= 0) {
+          if (typeof val === 'string' || typeof val === 'number') {
+            push(['=', prop, val]);
+          } else if (val && typeof val === 'object') {
+            // CanvasGradient / CanvasPattern -> upgrade to dirty-bitmap sync
+            canvasEl.__archeBitmapMode = true;
+            scheduleCanvasBitmap(canvasEl);
+          }
         }
         return true;
       },
       get: function (target, prop) {
         var v = target[prop];
         if (typeof v === 'function') {
+          if (BITMAP_TRIGGERS[prop]) {
+            return function () {
+              canvasEl.__archeBitmapMode = true;
+              var res = v.apply(target, arguments);
+              scheduleCanvasBitmap(canvasEl);
+              return res;
+            };
+          }
           if (METHODS.indexOf(prop) >= 0) {
             return function () {
               var args = [];
@@ -683,10 +762,15 @@ function buildBlinkBridgeScript(opts) {
   }
   var origGetCtx = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type) {
+    var tl = String(type || '').toLowerCase();
     var ctx = origGetCtx.apply(this, arguments);
-    if (String(type || '').toLowerCase() === '2d' && ctx) {
+    if (tl === '2d' && ctx) {
       if (!this.__archeCtx2d) this.__archeCtx2d = wrapCanvas2D(this, ctx);
       return this.__archeCtx2d;
+    }
+    if ((tl === 'webgl' || tl === 'webgl2' || tl === 'experimental-webgl') && ctx) {
+      this.__archeBitmapMode = true;
+      scheduleCanvasBitmap(this);
     }
     return ctx;
   };
@@ -770,8 +854,14 @@ function buildBlinkBridgeScript(opts) {
           for (var ri = 0; ri < rules.length; ri++) out.push([OP.CSSRULE, nid, 'ins', ri, rules[ri]]);
         }
       }
-      if (tag === 'CANVAS' && node.__archeCmdLog && node.__archeCmdLog.length) {
-        out.push([OP.CANVAS, nid, node.width || 300, node.height || 150, node.__archeCmdLog.slice()]);
+      if (tag === 'CANVAS') {
+        if (node.__archeBitmapMode && node.__archeLastBitmap) {
+          out.push([OP.CANVAS, nid, node.width || 300, node.height || 150, [['__bitmap', node.__archeLastBitmap]]]);
+        } else if (node.__archeBitmapMode) {
+          scheduleCanvasBitmap(node);
+        } else if (node.__archeCmdLog && node.__archeCmdLog.length) {
+          out.push([OP.CANVAS, nid, node.width || 300, node.height || 150, node.__archeCmdLog.slice()]);
+        }
       }
       var sr = shadowRoots.get(node) || node.shadowRoot;
       if (sr) {

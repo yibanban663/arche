@@ -9,6 +9,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -293,12 +294,15 @@ class TrueBlinkSession {
         if (sameOrigin && (this.serverName || pinUpstream)) reqOpts.servername = this.serverName || u.hostname;
         if (sameOrigin && this.insecure) reqOpts.rejectUnauthorized = false;
       }
+      let settled = false;
+      const finish = (val) => { if (!settled) { settled = true; resolve(val); } };
       const req = mod.request(reqOpts, (res) => {
+        res.on('error', () => finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream stream error') }));
         // Follow 301/302/307/308 redirects cleanly inside upstreamFetch
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, u.href).href;
-          return resolve(this.upstreamFetch(nextUrl, res.statusCode === 303 ? 'GET' : method, headersObj, res.statusCode === 303 ? null : bodyBuf, redirectsLeft - 1));
+          return finish(this.upstreamFetch(nextUrl, res.statusCode === 303 ? 'GET' : method, headersObj, res.statusCode === 303 ? null : bodyBuf, redirectsLeft - 1));
         }
         const chunks = [];
         let totalBytes = 0;
@@ -308,13 +312,21 @@ class TrueBlinkSession {
           if (totalBytes > MAX_UPSTREAM_BODY_BYTES) {
             overflow = true;
             res.destroy();
-            return resolve({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream body too large') });
+            return finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream body too large') });
           }
           chunks.push(c);
         });
         res.on('end', () => {
-          if (overflow) return;
-          const rawBody = Buffer.concat(chunks);
+          if (overflow || settled) return;
+          let rawBody = Buffer.concat(chunks);
+          const ce = String(res.headers['content-encoding'] || '').trim().toLowerCase();
+          if (ce && rawBody.length) {
+            try {
+              if (ce.includes('gzip')) rawBody = zlib.gunzipSync(rawBody);
+              else if (ce.includes('br')) rawBody = zlib.brotliDecompressSync(rawBody);
+              else if (ce.includes('deflate')) rawBody = zlib.inflateSync(rawBody);
+            } catch (e) {}
+          }
           if (sameOrigin) {
             const sc = res.headers['set-cookie'];
             if (sc) {
@@ -363,11 +375,11 @@ class TrueBlinkSession {
           if (isStatic && res.statusCode === 200 && isCacheableStaticResponse(res.headers, finalBody.length)) {
             lruSet(sharedStaticCache, cacheKey, result, 600);
           }
-          resolve(result);
+          finish(result);
         });
       });
-      req.setTimeout(15000, () => req.destroy(new Error('upstream timeout')));
-      req.on('error', () => resolve({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream error') }));
+      req.setTimeout(12000, () => req.destroy(new Error('upstream timeout')));
+      req.on('error', () => finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream error') }));
       if (bodyBuf && bodyBuf.length) req.write(bodyBuf);
       req.end();
     });
@@ -436,10 +448,19 @@ class TrueBlinkSession {
       } else if (ev.name === '__archeStorage') {
         try {
           const s = JSON.parse(ev.payload);
-          this.credStore.storage = this.credStore.storage || {};
-          if (s.op === 'set') this.credStore.storage[s.k] = s.v;
-          else if (s.op === 'del') delete this.credStore.storage[s.k];
-          this.persistStateDebounced();
+          if (s.op === 'cookie_set' && s.k) {
+            if (!this.credStore.cookies) this.credStore.cookies = new Map();
+            this.credStore.cookies.set(String(s.k), String(s.v || ''));
+            this.persistStateDebounced();
+          } else if (s.op === 'cookie_del' && s.k) {
+            if (this.credStore.cookies) this.credStore.cookies.delete(String(s.k));
+            this.persistStateDebounced();
+          } else {
+            this.credStore.storage = this.credStore.storage || {};
+            if (s.op === 'set') this.credStore.storage[s.k] = s.v;
+            else if (s.op === 'del') delete this.credStore.storage[s.k];
+            this.persistStateDebounced();
+          }
         } catch (e) {}
       }
     });

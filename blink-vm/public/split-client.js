@@ -91,13 +91,38 @@
     h.textContent = '⚡ Arche 3.3 真Blink裂脑 (0源站JS·0GPU) · 服务端 ' + lastServerUs + 'µs · RTT ' + lastRttMs + 'ms · ' + totalBatches + '帧/' + Math.round(totalOpsBytes / 1024) + 'KB';
   }
 
+  var hasPhantomFont = Boolean(document.querySelector('style[data-split-shell="1"]') && String(document.querySelector('style[data-split-shell="1"]').textContent || '').indexOf('XyPh') >= 0);
+  function injectPhantomCss(cssText) {
+    var s = String(cssText || '');
+    if (!hasPhantomFont || !s) return s;
+    if (s.indexOf('font') < 0 && s.indexOf('FONT') < 0) return s;
+    // Never rewrite font-family inside @font-face { ... } declarations (must remain a single family name!)
+    var ffBlocks = [];
+    s = s.replace(/@font-face\s*\{[^}]*\}/gi, function (m) {
+      ffBlocks.push(m);
+      return '__ARCHE_FF_' + (ffBlocks.length - 1) + '__';
+    });
+    s = s.replace(/(font-family\s*:\s*)([^;{}]+)/gi, function (m, pfx, val) {
+      return val.indexOf('XyPh') >= 0 ? m : (pfx + "'XyPh'," + val);
+    });
+    s = s.replace(/(\bfont\s*:\s*[^;{}]*?\b\d+(?:\.\d+)?(?:px|pt|em|rem|%|vw|vh|ex|ch)(?:\s*\/\s*[\d.a-z%]+)?\s+)([^;{}]+)/gi, function (m, pfx, val) {
+      return val.indexOf('XyPh') >= 0 ? m : (pfx + "'XyPh'," + val);
+    });
+    if (ffBlocks.length) {
+      s = s.replace(/__ARCHE_FF_(\d+)__/g, function (_, idx) { return ffBlocks[Number(idx)] || ''; });
+    }
+    return s;
+  }
+
   function safeSetAttr(el, k, v) {
     if (!el || el.nodeType !== 1) return;
     var kl = String(k || '').toLowerCase();
     if (kl.indexOf('on') === 0) return;
     if (v === null || v === undefined) { try { el.removeAttribute(k); } catch (e) {} return; }
-    if ((kl === 'href' || kl === 'src' || kl === 'action') && /^\s*(?:javascript|vbscript):/i.test(String(v))) return;
-    try { el.setAttribute(k, String(v)); } catch (e) {}
+    var sv = String(v);
+    if ((kl === 'href' || kl === 'src' || kl === 'action') && /^\s*(?:javascript|vbscript):/i.test(sv)) return;
+    if (kl === 'style') sv = injectPhantomCss(sv);
+    try { el.setAttribute(k, sv); } catch (e) {}
   }
 
   function createNode(nid, kind, tagOrText, attrs) {
@@ -154,6 +179,19 @@
     for (var i = 0; i < cmds.length; i++) {
       var cmd = cmds[i];
       if (!Array.isArray(cmd) || !cmd.length) continue;
+      if (cmd[0] === '__bitmap' && typeof cmd[1] === 'string' && cmd[1].indexOf('data:image/') === 0) {
+        (function (dataUrl, cw, ch) {
+          var img = new Image();
+          img.onload = function () {
+            try {
+              ctx.clearRect(0, 0, cw || c.width, ch || c.height);
+              ctx.drawImage(img, 0, 0, cw || c.width, ch || c.height);
+            } catch (e) {}
+          };
+          img.src = dataUrl;
+        })(cmd[1], w || c.width, h || c.height);
+        continue;
+      }
       if (cmd[0] === '=') { try { ctx[cmd[1]] = cmd[2]; } catch (e) {} }
       else if (typeof ctx[cmd[0]] === 'function') { try { ctx[cmd[0]].apply(ctx, cmd.slice(1)); } catch (e) {} }
     }
@@ -165,7 +203,7 @@
     try {
       if (action === 'ins') {
         var at = Math.max(0, Math.min(Number(idx) || 0, el.sheet.cssRules.length));
-        el.sheet.insertRule(String(cssText || ''), at);
+        el.sheet.insertRule(injectPhantomCss(String(cssText || '')), at);
       } else if (action === 'del') {
         var di = Number(idx);
         if (di >= 0 && di < el.sheet.cssRules.length) el.sheet.deleteRule(di);
@@ -268,6 +306,9 @@
     if (code === OP.INSERT) {
       var p = nodeMap.get(op[1]), c = nodeMap.get(op[2]), ref = op[3] ? nodeMap.get(op[3]) : null;
       if (p && c) {
+        if (hasPhantomFont && p.tagName === 'STYLE' && c.nodeType === 3) {
+          c.nodeValue = injectPhantomCss(c.nodeValue);
+        }
         try { if (ref && ref.parentNode === p) p.insertBefore(c, ref); else p.appendChild(c); } catch (e) {}
       }
       return;
@@ -287,14 +328,20 @@
     }
     if (code === OP.TEXT) {
       var te = nodeMap.get(op[1]);
-      if (te) te.nodeValue = String(op[2] || '');
+      if (te) {
+        var tv = String(op[2] || '');
+        if (hasPhantomFont && te.parentNode && te.parentNode.tagName === 'STYLE') tv = injectPhantomCss(tv);
+        te.nodeValue = tv;
+      }
       return;
     }
     if (code === OP.PROP) {
       var pe = nodeMap.get(op[1]);
       if (pe) {
         var prop = op[2], val = op[3];
-        if (prop === 'value' && document.activeElement === pe && pe.value === String(val)) return;
+        if (prop === 'value' && document.activeElement === pe) {
+          if (isComposing || (Date.now() - lastLocalInputAt) < 280 || pe.value === String(val)) return;
+        }
         try { pe[prop] = val; } catch (e) {}
       }
       return;
@@ -499,18 +546,31 @@
     send({ t: 'wheel', nid: nidOf(hit), x: Math.round(e.clientX), y: Math.round(e.clientY), dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
   }, { capture: true, passive: false });
 
-  document.addEventListener('input', function (e) {
-    var t = e.target;
+  var isComposing = false;
+  var lastLocalInputAt = 0;
+  function emitInputValue(t, isChange) {
     if (!t || !elemToNid.has(t)) return;
-    if (t.isContentEditable) send({ t: 'input', nid: nidOf(t), v: String(t.textContent || '') });
+    lastLocalInputAt = Date.now();
+    if (t.isContentEditable) send({ t: 'input', nid: nidOf(t), v: String(t.textContent || ''), change: !!isChange });
     else if (t.type === 'checkbox' || t.type === 'radio') return;
-    else send({ t: 'input', nid: nidOf(t), v: String(t.value || '') });
+    else send({ t: 'input', nid: nidOf(t), v: String(t.value || ''), change: !!isChange });
+  }
+  document.addEventListener('compositionstart', function () {
+    isComposing = true;
+  }, true);
+  document.addEventListener('compositionend', function (e) {
+    isComposing = false;
+    emitInputValue(e.target, false);
+  }, true);
+  document.addEventListener('input', function (e) {
+    if (isComposing || e.isComposing) return;
+    emitInputValue(e.target, false);
   }, true);
   document.addEventListener('change', function (e) {
     var t = e.target;
     if (!t || !elemToNid.has(t)) return;
     if (t.type === 'checkbox' || t.type === 'radio') send({ t: 'check', nid: nidOf(t), checked: !!t.checked });
-    else send({ t: 'input', nid: nidOf(t), v: String(t.value || ''), change: true });
+    else emitInputValue(t, true);
   }, true);
   document.addEventListener('keydown', function (e) {
     if (e.isComposing || e.keyCode === 229) return;

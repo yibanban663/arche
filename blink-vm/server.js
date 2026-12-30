@@ -100,6 +100,7 @@ const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
 const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
 const CHROME_NO_SANDBOX = process.env.SPLIT_CHROME_NO_SANDBOX === '1';
 const KSM_PRELOAD_PATH = process.env.SPLIT_KSM_PRELOAD || '';
+const DOWNLOAD_POLICY = String(process.env.SPLIT_DOWNLOAD_POLICY || 'allow').trim().toLowerCase(); // 'allow' | 'block'
 const CHROME_EXECUTABLE_PATH = (() => {
   if (process.env.SPLIT_CHROME_EXECUTABLE_PATH) return process.env.SPLIT_CHROME_EXECUTABLE_PATH;
   if (!usingPuppeteerCore) return '';
@@ -376,6 +377,7 @@ async function launchRasterlessBrowser(idx) {
     '--disable-default-apps',
     '--no-first-run',
     '--no-default-browser-check',
+    '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
     '--disable-features=BackForwardCache,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks,Translate,MediaRouter,OptimizationHints,PaintHolding',
     '--js-flags=' + jsFlags,
   ];
@@ -498,6 +500,33 @@ function pickMuxHost(site, sid) {
 
   const slot = pickBrowserSlot();
   if (!slot) return bestHost ? { slot: bestSlot, host: bestHost } : null;
+
+  // Multi-site idle IframeMuxHost LRU eviction: prevents unbounded BrowserContext growth
+  // when hosting 50~1000 distinct origins on one Arche instance!
+  const maxTotalHostsPerBrowser = Math.max(8, MUX_HOSTS_PER_BROWSER * 3);
+  let allIdle = [];
+  let totalOnSlot = 0;
+  for (const [k, arr] of slot.muxHosts.entries()) {
+    totalOnSlot += arr.length;
+    for (const h of arr) {
+      if (!h.recycling && h.activeCount === 0) allIdle.push({ key: k, host: h });
+    }
+  }
+  if (totalOnSlot >= maxTotalHostsPerBrowser && allIdle.length > 0) {
+    allIdle.sort((a, b) => (a.host.lastUsedAt || 0) - (b.host.lastUsedAt || 0));
+    const evictCount = Math.min(allIdle.length, (totalOnSlot - maxTotalHostsPerBrowser) + 2);
+    for (let ei = 0; ei < evictCount; ei++) {
+      const vic = allIdle[ei];
+      const arr = slot.muxHosts.get(vic.key);
+      if (arr) {
+        const idx = arr.indexOf(vic.host);
+        if (idx >= 0) arr.splice(idx, 1);
+        if (arr.length === 0) slot.muxHosts.delete(vic.key);
+      }
+      vic.host.destroy().catch(() => {});
+    }
+  }
+
   let list = slot.muxHosts.get(hostKey);
   if (!list) { list = []; slot.muxHosts.set(hostKey, list); }
   if (list.length >= MUX_HOSTS_PER_BROWSER && bestHost) {
@@ -621,11 +650,13 @@ function sniffSafeAssetMime(buf, ext) {
   if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
   if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
   if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp' && /^(?:avif|avis|mif1|heic|heix)$/i.test(buf.toString('ascii', 8, 12))) return 'image/avif';
   if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && (buf[2] === 0x01 || buf[2] === 0x02) && buf[3] === 0x00) return 'image/x-icon';
   if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4D) return 'image/bmp';
   if (buf.length >= 4 && buf.toString('ascii', 0, 4) === 'wOF2') return 'font/woff2';
   if (buf.length >= 4 && buf.toString('ascii', 0, 4) === 'wOFF') return 'font/woff';
   if (buf.length >= 4 && ((buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) || buf.toString('ascii', 0, 4) === 'OTTO')) return 'font/ttf';
+  if (ext === '.eot' && buf.length >= 36 && buf[34] === 0x4C && buf[35] === 0x50) return 'application/vnd.ms-fontobject';
   const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart();
   if ((head.startsWith('<svg') || (head.startsWith('<?xml') && /<svg[\s>]/i.test(head))) && !/<script\b/i.test(buf.toString('utf8'))) {
     return 'image/svg+xml';
@@ -699,6 +730,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     if (effSite.insecure) reqOpts.rejectUnauthorized = false;
   }
   const upReq = mod.request(reqOpts, (upRes) => {
+    upRes.on('error', () => { if (!res.headersSent) { res.writeHead(isFavicon ? 204 : 502); res.end(isFavicon ? '' : 'upstream stream error'); } });
     if ([301, 302, 303, 307, 308].includes(upRes.statusCode) && upRes.headers.location && redirectsLeft > 0) {
       upRes.resume();
       const nextUrl = new URL(upRes.headers.location, targetUrl.href);
@@ -783,7 +815,11 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
         css = css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (m, q, p) => `url(${q}${rewriteCssRef(p)}${q})`);
         css = css.replace(/@import\s+(['"])([^'"]+)\1/gi, (m, q, p) => `@import ${q}${rewriteCssRef(p)}${q}`);
         if (PHANTOM_ON) {
+          const ffBlocks = [];
+          css = css.replace(/@font-face\s*\{[^}]*\}/gi, (m) => { ffBlocks.push(m); return `__ARCHE_FF_${ffBlocks.length - 1}__`; });
           css = css.replace(/(font-family\s*:\s*)([^;{}]+)/gi, (m, pfx, val) => (val.includes('XyPh') ? m : `${pfx}'XyPh',${val}`));
+          css = css.replace(/(\bfont\s*:\s*[^;{}]*?\b\d+(?:\.\d+)?(?:px|pt|em|rem|%|vw|vh|ex|ch)(?:\s*\/\s*[\d.a-z%]+)?\s+)([^;{}]+)/gi, (m, pfx, val) => (val.includes('XyPh') ? m : `${pfx}'XyPh',${val}`));
+          if (ffBlocks.length) css = css.replace(/__ARCHE_FF_(\d+)__/g, (_, i) => ffBlocks[Number(i)]);
         }
         out = Buffer.from(css, 'utf8');
       }
@@ -1090,6 +1126,10 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (p === '/split/download' || p === '/rbi/download') {
+    if (DOWNLOAD_POLICY === 'block') {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('Blocked by Arche 3.4 download policy');
+    }
     const sid = parseSid(req.headers.cookie);
     const tok = String(u.searchParams.get('token') || '');
     const rec = pendingDownloads.get(tok);
@@ -1496,6 +1536,12 @@ async function gracefulShutdown(sig) {
 }
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('uncaughtException', (err) => {
+  console.error('[arche-3.4] uncaughtException (contained):', err && err.message || err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[arche-3.4] unhandledRejection (contained):', err && err.message || err);
+});
 
 (async () => {
   for (let i = 0; i < BROWSER_POOL_SIZE; i++) {
