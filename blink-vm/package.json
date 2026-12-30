@@ -1,0 +1,9 @@
+{
+  "name": "arche-blink-vm",
+  "version": "3.3.0",
+  "description": "Arche 3.3 — True-Blink Rasterless Split-Browser RBI Engine (Iframe-Mux + Multi-Site Xuying Contract + Redis Cold Bus + L0 Lazy Upgrade)",
+  "main": "server.js",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
