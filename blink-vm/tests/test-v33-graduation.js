@@ -369,6 +369,12 @@ async function connectWs(port, opts = {}) {
     assert(rHealthPub.status === 200 && !rHealthPub.body.includes('blinkPssMB'),
       'Proxy-forwarded /rbi/healthz returns minimal {ok:true} with 0 internal host/PSS leak');
 
+    // 4.1b External proxy-forwarded /rbi/admin/* MUST return 403 EVEN WITH valid X-Admin-Secret!
+    const rAdminFwd = await httpReq(nodeB.port, '/rbi/admin/sites', { headers: { 'X-Forwarded-For': '203.0.113.9', 'X-Admin-Secret': SHARED_SECRET } });
+    assert(rAdminFwd.status === 403, 'Proxy-forwarded /rbi/admin/sites denied with 403 even with X-Admin-Secret');
+    const rAdminAny = await httpReq(nodeB.port, '/rbi/admin/anything', { headers: { 'X-RBI-Site': 'site-1' } });
+    assert(rAdminAny.status === 403, 'Proxy-forwarded /rbi/admin/* catch-all denied with 403');
+
     // 4.2 External SSRF via /rbi/x/ targeting RFC1918 / link-local / IPv6-mapped MUST return 403!
     for (const ssrfUrl of ['http://172.18.0.7:6379/', 'http://10.1.1.186:8080/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/']) {
       const enc = Buffer.from(ssrfUrl, 'utf8').toString('base64url');

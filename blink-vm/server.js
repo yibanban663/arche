@@ -37,12 +37,20 @@ const { createAuthWsRelay } = require('./lib/ws-relay');
 const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet } = require('./lib/net-guard');
 const authWsRelay = createAuthWsRelay();
 
+function readSecretEnv(name) {
+  const filePath = String(process.env[name + '_FILE'] || '').trim();
+  if (filePath) {
+    try { return fs.readFileSync(filePath, 'utf8').trim(); } catch (e) {}
+  }
+  return String(process.env[name] || '').trim();
+}
+
 const STRICT_MULTI_SITE = process.env.SPLIT_MULTI_SITE_STRICT === '1';
 const TRUST_PROXY_HEADERS = process.env.SPLIT_TRUST_PROXY_HEADERS !== '0';
 const DEFAULT_ORIGIN = String(process.env.SPLIT_ORIGIN || (STRICT_MULTI_SITE ? '' : 'http://10.1.1.192')).replace(/\/+$/, '');
 const PORT = Number(process.env.SPLIT_PORT || 18210);
 const BIND = process.env.SPLIT_BIND || '0.0.0.0';
-const ADMIN_SECRET = String(process.env.SPLIT_ADMIN_SECRET || process.env.DD_RBI_ARCH_ADMIN_SECRET || '').trim();
+const ADMIN_SECRET = readSecretEnv('SPLIT_ADMIN_SECRET') || readSecretEnv('DD_RBI_ARCH_ADMIN_SECRET');
 const ASSET_PREFIX = String(process.env.SPLIT_ASSET_PREFIX || '/rbi').replace(/\/+$/, '');
 const REDIS_URL = String(process.env.SPLIT_REDIS_URL || '').trim();
 const REDIS_TTL_SEC = Number(process.env.SPLIT_REDIS_TTL_SEC || 7200);
@@ -52,7 +60,7 @@ const PHANTOM_AI_SHIELD = process.env.SPLIT_PHANTOM_AI_SHIELD !== '0';
 const WAF_RISK_SHIELD_THRESHOLD = Number(process.env.SPLIT_WAF_RISK_THRESHOLD || 50);
 const WAF_ALERT_WEBHOOK = String(process.env.SPLIT_WAF_ALERT_WEBHOOK || '');
 const STATIC_SNAPSHOT_TTL_MS = Number(process.env.SPLIT_STATIC_TTL_MS || 60000);
-const PHANTOM_SECRET = process.env.SPLIT_SECRET || crypto.randomBytes(24).toString('hex');
+const PHANTOM_SECRET = readSecretEnv('SPLIT_SECRET') || crypto.randomBytes(24).toString('hex');
 const WARM_FREEZE_MS = Number(process.env.SPLIT_WARM_FREEZE_MS || 45000);
 const COLD_HIBERNATE_MS = Number(process.env.SPLIT_COLD_HIBERNATE_MS || 300000);
 const BG_WARM_MS = Number(process.env.SPLIT_BG_WARM_MS || 3000);
@@ -96,8 +104,20 @@ const WAKE_BURST_IP = Number(process.env.SPLIT_WAKE_BURST_IP || 16);
 const WAKE_PER_MIN_IP = Number(process.env.SPLIT_WAKE_PER_MIN_IP || 30);
 const AUTH_POOL_RESERVE_RATIO = Number(process.env.SPLIT_AUTH_POOL_RESERVE || 0.80);
 const MAX_ANON_HOT_PER_IP = Number(process.env.SPLIT_MAX_ANON_HOT_PER_IP || 8);
-const COOKIE_SECRET = String(process.env.SPLIT_COOKIE_SECRET || ADMIN_SECRET || PHANTOM_SECRET);
-const STATE_ENC_SECRET = String(process.env.SPLIT_STATE_ENC_SECRET || process.env.SPLIT_COOKIE_SECRET || ADMIN_SECRET || '');
+const COOKIE_SECRET = readSecretEnv('SPLIT_COOKIE_SECRET') || ADMIN_SECRET || PHANTOM_SECRET;
+const STATE_ENC_SECRET = readSecretEnv('SPLIT_STATE_ENC_SECRET') || readSecretEnv('SPLIT_COOKIE_SECRET') || ADMIN_SECRET || '';
+const SECRETS_SEPARATED = Boolean(
+  ADMIN_SECRET && COOKIE_SECRET && STATE_ENC_SECRET &&
+  ADMIN_SECRET !== COOKIE_SECRET &&
+  ADMIN_SECRET !== STATE_ENC_SECRET &&
+  COOKIE_SECRET !== STATE_ENC_SECRET
+);
+const SECRETS_STRONG = Boolean(
+  SECRETS_SEPARATED &&
+  ADMIN_SECRET.length >= 32 &&
+  COOKIE_SECRET.length >= 32 &&
+  STATE_ENC_SECRET.length >= 32
+);
 const DROP_WS_ON_COLD = process.env.SPLIT_DROP_WS_ON_COLD !== '0';
 const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
 const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
@@ -154,9 +174,26 @@ const serverStats = {
   sameUserAffinityHits: 0, draftsPreserved: 0, draftsRestored: 0,
 };
 
+function isLoopbackReq(req) {
+  const remote = String((req && req.socket && req.socket.remoteAddress) || '');
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
+function hasProxyForwardHeaders(req) {
+  const h = req && req.headers;
+  if (!h) return false;
+  return Boolean(
+    h['x-forwarded-for'] || h['x-real-ip'] ||
+    h['x-rbi-client-ip'] || h['x-rbi-host'] || h['x-rbi-site'] ||
+    h['x-rbi-origin'] || h['x-rbi-upstream'] || h['x-rbi-server-name'] ||
+    h['x-rbi-risk-level'] || h['x-waf-action']
+  );
+}
+
 function checkAdminSecret(req) {
-  if (!ADMIN_SECRET) return true;
-  const provided = String(req.headers['x-admin-secret'] || '').trim();
+  if (hasProxyForwardHeaders(req)) return false;
+  if (!ADMIN_SECRET) return isLoopbackReq(req);
+  const provided = String((req && req.headers && req.headers['x-admin-secret']) || '').trim();
   const a = Buffer.from(ADMIN_SECRET, 'utf8');
   const b = Buffer.from(provided, 'utf8');
   if (a.length !== b.length) return false;
@@ -173,10 +210,8 @@ function checkInternalAccess(req) {
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
     return false;
   }
-  const hasProxyFwd = Boolean(req && req.headers && (req.headers['x-forwarded-for'] || req.headers['x-rbi-client-ip'] || req.headers['x-rbi-host'] || req.headers['x-rbi-site']));
-  if (hasProxyFwd) return false;
-  const remote = String((req && req.socket && req.socket.remoteAddress) || '');
-  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (hasProxyForwardHeaders(req)) return false;
+  return isLoopbackReq(req);
 }
 
 function readJsonBody(req, maxBytes = 256 * 1024) {
@@ -939,6 +974,8 @@ function getStats() {
     sameUserAffinityHits: serverStats.sameUserAffinityHits,
     draftsPreserved: serverStats.draftsPreserved,
     draftsRestored: serverStats.draftsRestored,
+    secretsSeparated: SECRETS_SEPARATED,
+    secretsStrong: SECRETS_STRONG,
     dosGuard: dosGuard.stats(),
   };
 }
@@ -1009,10 +1046,14 @@ const server = http.createServer((req, res) => {
     }, null, 2));
   }
 
-  // Xuying Native Multi-Site Dynamic Registration Admin API: GET / POST / DELETE /rbi/admin/sites
-  if (p === '/rbi/admin/sites' || p.startsWith('/rbi/admin/sites/')) {
+  // Xuying Native Multi-Site Dynamic Registration Admin API: /rbi/admin/* (INTERNAL ONLY — NEVER externally reachable!)
+  if (p === '/rbi/admin' || p.startsWith('/rbi/admin/')) {
+    if (hasProxyForwardHeaders(req)) {
+      res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ ok: false, error: 'forbidden' }));
+    }
     if (!checkAdminSecret(req)) {
-      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
     }
     if (req.method === 'GET' && p === '/rbi/admin/sites') {
@@ -1037,8 +1078,8 @@ const server = http.createServer((req, res) => {
       res.writeHead(removed ? 200 : 404, { 'content-type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: removed, id: targetId }));
     }
-    res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ ok: false, error: 'method not allowed' }));
+    res.writeHead(p === '/rbi/admin/sites' ? 405 : 404, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ ok: false, error: p === '/rbi/admin/sites' ? 'method not allowed' : 'not found' }));
   }
 
   if (p === '/metrics') {
@@ -1570,6 +1611,9 @@ process.on('unhandledRejection', (err) => {
     pool.push(await launchRasterlessBrowser(i));
   }
   server.listen(PORT, BIND, () => {
-    console.log(`[arche-3.3-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)})`);
+    console.log(`[arche-3.4.1-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)}, secretsSeparated=${SECRETS_SEPARATED}, secretsStrong=${SECRETS_STRONG})`);
+    if (ADMIN_SECRET && !SECRETS_STRONG) {
+      console.warn('[arche-security] WARNING: configure 3 distinct >=32-char random secrets via SPLIT_ADMIN_SECRET_FILE, SPLIT_COOKIE_SECRET_FILE, and SPLIT_STATE_ENC_SECRET_FILE');
+    }
   });
 })().catch((e) => { console.error(e); process.exit(1); });
