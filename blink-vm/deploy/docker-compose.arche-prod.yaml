@@ -17,6 +17,12 @@ services:
     pull_policy: never
     restart: unless-stopped
     user: "10042:10042"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+      - /home/pptruser/.config:rw,nosuid,nodev,size=64m
+      - /home/pptruser/.pki:rw,nosuid,nodev,size=16m
+      - /home/pptruser/.local:rw,nosuid,nodev,size=32m
     cap_drop:
       - ALL
     cap_add:
@@ -44,6 +50,8 @@ services:
       SPLIT_MAX_HOT_PER_USER: "${SPLIT_MAX_HOT_PER_USER:-3}"
       SPLIT_REDIS_URL: "${SPLIT_REDIS_URL:-redis://redis:6379/2}"
       SPLIT_KSM_PRELOAD: "/app-blink/native/libarche_ksm.so"
+      XDG_CONFIG_HOME: "/tmp/xdg-config"
+      XDG_CACHE_HOME: "/tmp/xdg-cache"
       SPLIT_ADMIN_SECRET_FILE: "/run/secrets/arche_admin_secret"
       SPLIT_COOKIE_SECRET_FILE: "/run/secrets/arche_cookie_secret"
       SPLIT_STATE_ENC_SECRET_FILE: "/run/secrets/arche_state_enc_secret"

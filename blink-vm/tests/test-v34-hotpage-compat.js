@@ -10,6 +10,7 @@
 const http = require('node:http');
 const zlib = require('node:zlib');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const WebSocket = require('ws');
@@ -140,7 +141,7 @@ const TINY_PNG = Buffer.from(
 
   // 3. Boot Arche 3.4.1 in iframe-mux mode (ALLOW_PRIVATE_EXTERNAL=1 ONLY for localhost mock CDN test!)
   const blinkDir = path.resolve(__dirname, '..');
-  const tmpDir = path.join(blinkDir, '.tmp');
+  const tmpDir = process.platform === 'win32' ? path.join(blinkDir, '.tmp') : os.tmpdir();
   fs.mkdirSync(tmpDir, { recursive: true });
   const chromeExe = findChrome();
   const archePort = 18388;

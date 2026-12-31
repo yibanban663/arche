@@ -593,8 +593,18 @@ function parseSid(cookieHdr) {
   return parsed.tampered ? '' : parsed.sid;
 }
 
-function makeSignedSidCookieHeader(cookieVal) {
-  return `split_sid=${cookieVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`;
+const COOKIE_SECURE_FORCE = process.env.SPLIT_COOKIE_SECURE === '1';
+
+function isHttpsReq(req) {
+  if (COOKIE_SECURE_FORCE) return true;
+  if (!req) return false;
+  if (req.socket && req.socket.encrypted) return true;
+  const xfp = String((req.headers && (req.headers['x-forwarded-proto'] || req.headers['x-rbi-proto'])) || '').toLowerCase();
+  return xfp.split(',')[0].trim() === 'https';
+}
+
+function makeSignedSidCookieHeader(cookieVal, req) {
+  return `split_sid=${cookieVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${isHttpsReq(req) ? '; Secure' : ''}`;
 }
 
 // 3-Tier Adaptive Thermal Sweeper + Background Tab Fast Dehydration (3s Warm / 15s Cold + Idle-WS-Drop!)
@@ -1140,7 +1150,7 @@ const server = http.createServer((req, res) => {
         'x-content-type-options': 'nosniff',
         'x-arche-tier': 'L0-static-clean',
       };
-      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
+      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
     }).catch((err) => {
@@ -1255,7 +1265,7 @@ const server = http.createServer((req, res) => {
         'x-content-type-options': 'nosniff',
         'x-arche-tier': 'L0-static-clean',
       };
-      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
+      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
     }).catch(() => {
@@ -1275,7 +1285,7 @@ const server = http.createServer((req, res) => {
     const minted = dosGuard.mintSignedSid();
     sid = minted.sid;
     setCookieVal = minted.cookieValue;
-    hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
+    hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
   }
   const wsTicket = dosGuard.mintWsTicket(sid, site.id, clientIp);
   res.writeHead(200, hdrs);
