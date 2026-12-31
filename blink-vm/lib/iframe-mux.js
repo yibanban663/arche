@@ -58,6 +58,7 @@ class IframeMuxHost {
     this.useBeginFrameControl = opts.useBeginFrameControl !== false;
     this.assetPrefix = opts.assetPrefix || '/rbi';
     this.maxSlots = Number(opts.maxSlots || 100);
+    this.authWsRelay = opts.authWsRelay || null;
 
     this.ctx = null;
     this.page = null;
@@ -189,12 +190,14 @@ class IframeMuxHost {
     });
 
     // Inject ONE bridge script for ALL frames (top host + all multiplexed subframes!)
+    const wsRelayPort = this.authWsRelay ? this.authWsRelay.getPort() : 0;
     const bridgeSrc = buildBlinkBridgeScript({
       origin: this.origin,
       useBeginFrameControl: this.useBeginFrameControl,
       virtualStorage: true,
       muxMode: true,
       assetPrefix: this.assetPrefix,
+      wsRelayPort,
     });
     await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: bridgeSrc });
 
@@ -218,6 +221,33 @@ class IframeMuxHost {
         }
         const upgHdr = request.headers && (request.headers.Upgrade || request.headers.upgrade || '');
         if (resourceType === 'WebSocket' || /websocket/i.test(String(upgHdr))) {
+          let wsUrlObj = null;
+          try { wsUrlObj = new URL(request.url); } catch (e) {}
+          const sameWsHost = Boolean(wsUrlObj && wsUrlObj.host === this.originObj.host);
+          if (wsUrlObj && !sameWsHost && isBlockedExternalHost(wsUrlObj.hostname)) {
+            await cdpRef.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+            return;
+          }
+          const wsSlot = this.resolveSlotForFrame(frameId);
+          const wsCred = wsSlot && wsSlot.credStore;
+          if (this.authWsRelay && sameWsHost && wsCred && ((wsCred.cookies && wsCred.cookies.size > 0) || wsCred.realToken)) {
+            const protoRaw = request.headers && (request.headers['Sec-WebSocket-Protocol'] || request.headers['sec-websocket-protocol'] || '');
+            const protocols = protoRaw ? String(protoRaw).split(',').map((x) => x.trim()).filter(Boolean) : [];
+            const relayUrl = this.authWsRelay.registerUpgrade({
+              targetUrl: request.url,
+              origin: this.origin,
+              sameOrigin: true,
+              cookies: wsCred.cookies,
+              realToken: wsCred.realToken,
+              fakeToken: wsCred.fakeToken,
+              protocols,
+              insecure: this.insecure,
+            });
+            if (relayUrl) {
+              await cdpRef.send('Fetch.continueRequest', { requestId, url: relayUrl }).catch(() => {});
+              return;
+            }
+          }
           await cdpRef.send('Fetch.continueRequest', { requestId }).catch(() => {});
           return;
         }
@@ -256,7 +286,10 @@ class IframeMuxHost {
           // Strip framing restrictions ONLY inside our private server-side Blink host!
           if (isDoc && kl === 'x-frame-options') continue;
           if (isDoc && kl === 'content-security-policy') {
-            const cleanedCsp = String(hv).replace(/frame-ancestors[^;]*(;|$)/gi, '').trim();
+            let cleanedCsp = String(hv).replace(/frame-ancestors[^;]*(;|$)/gi, '').trim();
+            if (wsRelayPort > 0 && /connect-src\s+/i.test(cleanedCsp)) {
+              cleanedCsp = cleanedCsp.replace(/connect-src\s+/i, `connect-src ws://127.0.0.1:${wsRelayPort} `);
+            }
             if (cleanedCsp) respHeaders.push({ name: hk, value: cleanedCsp });
             continue;
           }
@@ -463,10 +496,22 @@ class IframeMuxHost {
 
     // Step 1: Serialize iframe creation + Page.frameAttached capture per host (~2ms critical section)
     // so concurrent mountSlot() calls NEVER cross-wire frameId -> wrong user's credStore!
+    if (this.authWsRelay && !slot.wsRelayKey) {
+      slot.wsRelayKey = this.authWsRelay.registerSession({
+        origin: this.origin,
+        originHost: this.originObj.host,
+        credStore: slot.credStore,
+        insecure: this.insecure,
+        upstreamHost: this.upstreamHost,
+        upstreamPort: this.upstreamPort,
+        serverName: this.serverName,
+      });
+    }
     const bootPayload = '__arche_mux__:' + JSON.stringify({
       slotId: slot.slotId,
       sid: slot.sid,
       seedStorage: slot.credStore.storage || {},
+      wsRelayKey: slot.wsRelayKey || '',
     });
 
     const attachOne = async () => {
@@ -483,9 +528,11 @@ class IframeMuxHost {
         this.cdp.on('Page.frameAttached', handler);
       });
 
-      await this.page.evaluate((slotId, sid, bootName, seedObj, w, h) => {
+      await this.page.evaluate((slotId, sid, bootName, seedObj, wsKey, w, h) => {
         if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
         window.__archeMuxSeeds.set(slotId, seedObj || {});
+        if (!window.__archeMuxWsKeys) window.__archeMuxWsKeys = new Map();
+        if (wsKey) window.__archeMuxWsKeys.set(slotId, wsKey);
         const ifr = document.createElement('iframe');
         ifr.id = 'arche_slot_' + slotId;
         ifr.dataset.archeSlot = slotId;
@@ -493,7 +540,7 @@ class IframeMuxHost {
         ifr.name = bootName;
         ifr.style.cssText = `position:fixed;left:0;top:0;width:${w}px;height:${h}px;border:0;`;
         document.body.appendChild(ifr);
-      }, slot.slotId, slot.sid, bootPayload, slot.credStore.storage || {}, slot.viewport.w, slot.viewport.h);
+      }, slot.slotId, slot.sid, bootPayload, slot.credStore.storage || {}, slot.wsRelayKey || '', slot.viewport.w, slot.viewport.h);
 
       const fid = await attachedPromise;
       if (fid && !slot.closed) {
@@ -557,10 +604,15 @@ class IframeMuxHost {
   async unmountSlot(slot) {
     this.slots.delete(slot.slotId);
     if (slot.frameId) this.frameIdToSlot.delete(slot.frameId);
+    if (slot.wsRelayKey && this.authWsRelay) {
+      this.authWsRelay.unregisterSession(slot.wsRelayKey);
+      slot.wsRelayKey = '';
+    }
     if (this.page && this.ready) {
       await this.page.evaluate((slotId) => {
         if (window.__archeMuxFrames) window.__archeMuxFrames.delete(slotId);
         if (window.__archeMuxSeeds) window.__archeMuxSeeds.delete(slotId);
+        if (window.__archeMuxWsKeys) window.__archeMuxWsKeys.delete(slotId);
         const ifr = document.getElementById('arche_slot_' + slotId);
         if (ifr) {
           try { ifr.src = 'about:blank'; } catch (e) {}
@@ -966,7 +1018,7 @@ class IframeMuxSession {
           const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
           if (w && w.__archeSetInput) w.__archeSetInput(nid, chk, true, true);
         }, this.slotId, Number(msg.nid), Boolean(msg.checked));
-      } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key') {
+      } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key' || msg.t === 'paste' || msg.t === 'dnd') {
         await this.host.page.evaluate((slotId, m) => {
           const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
           if (w && w.__archeDispatch) w.__archeDispatch(m);

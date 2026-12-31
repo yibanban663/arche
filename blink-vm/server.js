@@ -12,6 +12,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const zlib = require('node:zlib');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -32,7 +33,9 @@ const { createStateStore } = require('./lib/state-store');
 const { createDosGuard } = require('./lib/dos-guard');
 const { SAFE_ASSET_EXT } = require('./lib/protocol');
 const { createPhantomEngine } = require('./lib/phantom');
+const { createAuthWsRelay } = require('./lib/ws-relay');
 const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet } = require('./lib/net-guard');
+const authWsRelay = createAuthWsRelay();
 
 const STRICT_MULTI_SITE = process.env.SPLIT_MULTI_SITE_STRICT === '1';
 const TRUST_PROXY_HEADERS = process.env.SPLIT_TRUST_PROXY_HEADERS !== '0';
@@ -543,6 +546,7 @@ function pickMuxHost(site, sid) {
     useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
     assetPrefix: ASSET_PREFIX,
     maxSlots: MUX_MAX_SLOTS,
+    authWsRelay,
   });
   list.push(host);
   return { slot, host };
@@ -667,7 +671,7 @@ function sniffSafeAssetMime(buf, ext) {
   return '';
 }
 
-function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, isFavicon = false, site = null) {
+function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, isFavicon = false, site = null, noRefererRetry = false) {
   const effSite = site || siteRegistry.resolveForRequest(req);
   if (!effSite) {
     serverStats.sitesMisdirected421++;
@@ -702,12 +706,15 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     });
     return res.end(cached.body);
   }
+  const acceptHdr = ext === '.css'
+    ? 'text/css,*/*;q=0.1'
+    : 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8';
   const reqHeaders = {
-    accept: '*/*',
-    'accept-encoding': 'identity',
-    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    referer: effSite.origin + '/',
+    accept: acceptHdr,
+    'accept-encoding': 'gzip, deflate, br',
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
   };
+  if (!noRefererRetry) reqHeaders.referer = effSite.origin + '/';
   if (cred && cred.cookies && cred.cookies.size > 0) {
     reqHeaders.cookie = [...cred.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
   }
@@ -735,9 +742,13 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
       upRes.resume();
       const nextUrl = new URL(upRes.headers.location, targetUrl.href);
       const nextIsExt = nextUrl.origin !== effSite.originUrl.origin;
-      return proxySafeAsset(req, res, nextIsExt ? nextUrl.href : (nextUrl.pathname + nextUrl.search), nextIsExt, redirectsLeft - 1, isFavicon, effSite);
+      return proxySafeAsset(req, res, nextIsExt ? nextUrl.href : (nextUrl.pathname + nextUrl.search), nextIsExt, redirectsLeft - 1, isFavicon, effSite, noRefererRetry);
     }
     const status = upRes.statusCode || 200;
+    if (status === 403 && isExternal && !noRefererRetry) {
+      upRes.resume();
+      return proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft, isFavicon, effSite, true);
+    }
     if (status >= 400) {
       upRes.resume();
       if (isFavicon) {
@@ -778,6 +789,14 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     upRes.on('end', () => {
       if (tooLarge) return;
       let out = Buffer.concat(chunks);
+      const ce = String(upRes.headers['content-encoding'] || '').trim().toLowerCase();
+      if (ce && out.length) {
+        try {
+          if (ce.includes('gzip')) out = zlib.gunzipSync(out);
+          else if (ce.includes('br')) out = zlib.brotliDecompressSync(out);
+          else if (ce.includes('deflate')) out = zlib.inflateSync(out);
+        } catch (e) {}
+      }
       let ct = rawCt;
       let mime = rawMime;
       if (!isDirectlySafeMime) {
@@ -1453,6 +1472,7 @@ server.on('upgrade', (req, socket, head) => {
         sharedContext: shard ? shard.ctx : null,
         virtualStorage: Boolean(shard),
         useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
+        authWsRelay,
       }));
     }
 
@@ -1530,6 +1550,7 @@ async function gracefulShutdown(sig) {
     }
     await Promise.allSettled(flushes);
     await Promise.allSettled(pool.map((slot) => (slot && slot.browser ? slot.browser.close().catch(() => {}) : Promise.resolve())));
+    authWsRelay.close();
     stateStore.close();
   } catch (e) {}
   process.exit(0);
@@ -1544,6 +1565,7 @@ process.on('unhandledRejection', (err) => {
 });
 
 (async () => {
+  await authWsRelay.start().catch(() => {});
   for (let i = 0; i < BROWSER_POOL_SIZE; i++) {
     pool.push(await launchRasterlessBrowser(i));
   }

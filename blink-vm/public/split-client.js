@@ -551,8 +551,11 @@
   function emitInputValue(t, isChange) {
     if (!t || !elemToNid.has(t)) return;
     lastLocalInputAt = Date.now();
-    if (t.isContentEditable) send({ t: 'input', nid: nidOf(t), v: String(t.textContent || ''), change: !!isChange });
-    else if (t.type === 'checkbox' || t.type === 'radio') return;
+    if (t.isContentEditable) {
+      // Rich formatted contentEditable (TinyMCE/Quill/Feishu/ProseMirror): preserve rich HTML children via key/paste/composition!
+      if (t.querySelector && t.querySelector('*')) return;
+      send({ t: 'input', nid: nidOf(t), v: String(t.textContent || ''), change: !!isChange });
+    } else if (t.type === 'checkbox' || t.type === 'radio') return;
     else send({ t: 'input', nid: nidOf(t), v: String(t.value || ''), change: !!isChange });
   }
   document.addEventListener('compositionstart', function () {
@@ -560,7 +563,43 @@
   }, true);
   document.addEventListener('compositionend', function (e) {
     isComposing = false;
-    emitInputValue(e.target, false);
+    var t = e.target;
+    if (t && t.isContentEditable && t.querySelector && t.querySelector('*')) {
+      if (e.data) send({ t: 'paste', nid: nidOf(t), text: String(e.data) });
+      return;
+    }
+    emitInputValue(t, false);
+  }, true);
+  document.addEventListener('paste', function (e) {
+    var tgt = eventTargetOf(e);
+    if (!tgt) return;
+    var txt = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
+    if (!txt) return;
+    var isPlainField = (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA');
+    if (!isPlainField) {
+      e.preventDefault();
+      send({ t: 'paste', nid: nidOf(tgt), text: txt });
+    }
+  }, true);
+  var dragSrcNid = 0;
+  var dragSrcText = '';
+  document.addEventListener('dragstart', function (e) {
+    var tgt = eventTargetOf(e);
+    if (!tgt) return;
+    dragSrcNid = nidOf(tgt);
+    dragSrcText = (tgt.dataset && tgt.dataset.id) || tgt.id || String(tgt.textContent || '').trim().slice(0, 128);
+  }, true);
+  document.addEventListener('dragover', function (e) {
+    if (dragSrcNid) e.preventDefault();
+  }, true);
+  document.addEventListener('drop', function (e) {
+    if (!dragSrcNid) return;
+    e.preventDefault();
+    var dst = eventTargetOf(e);
+    var dstNid = nidOf(dst);
+    if (dstNid) send({ t: 'dnd', srcNid: dragSrcNid, dstNid: dstNid, text: dragSrcText });
+    dragSrcNid = 0;
+    dragSrcText = '';
   }, true);
   document.addEventListener('input', function (e) {
     if (isComposing || e.isComposing) return;
@@ -583,7 +622,8 @@
     var inEditable = tgt && (tgt.tagName === 'INPUT' || tgt.tagName === 'TEXTAREA' || tgt.isContentEditable);
     // Keep browser-native Ctrl/Cmd+C/V/X/A inside text fields intact while forwarding app shortcuts (Ctrl+S/K/Z/Enter etc.)
     var isNativeClipboard = inEditable && (e.ctrlKey || e.metaKey) && !e.altKey && /^[cvxa]$/i.test(k);
-    if (isNavOrEdit || (hasMod && !isNativeClipboard && k !== 'Control' && k !== 'Meta' && k !== 'Alt' && k !== 'Shift')) {
+    var isRichEditableChar = Boolean(tgt && tgt.isContentEditable && tgt.querySelector && tgt.querySelector('*') && k.length === 1 && !hasMod);
+    if (isNavOrEdit || isRichEditableChar || (hasMod && !isNativeClipboard && k !== 'Control' && k !== 'Meta' && k !== 'Alt' && k !== 'Shift')) {
       send({ t: 'key', nid: nidOf(tgt), k: k, c: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
     }
   }, true);

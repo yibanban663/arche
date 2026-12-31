@@ -82,6 +82,7 @@ class TrueBlinkSession {
     this.serverName = String(opts.serverName || '');
     this.insecure = Boolean(opts.insecure);
     this.assetPrefix = String(opts.assetPrefix || '/rbi');
+    this.authWsRelay = opts.authWsRelay || null;
     this.browser = opts.browser;
     this.sharedContext = opts.sharedContext || null; // non-null in Arche 3.2 shared-shard reuse mode!
     this.virtualStorage = Boolean(opts.virtualStorage || opts.sharedContext);
@@ -474,6 +475,18 @@ class TrueBlinkSession {
     });
 
     // 3. Inject In-Blink Bridge BEFORE any origin JS runs!
+    const wsRelayPort = this.authWsRelay ? this.authWsRelay.getPort() : 0;
+    if (this.authWsRelay && !this.wsRelayKey) {
+      this.wsRelayKey = this.authWsRelay.registerSession({
+        origin: this.origin,
+        originHost: this.originObj.host,
+        credStore: this.credStore,
+        insecure: this.insecure,
+        upstreamHost: this.upstreamHost,
+        upstreamPort: this.upstreamPort,
+        serverName: this.serverName,
+      });
+    }
     const bridgeSrc = buildBlinkBridgeScript({
       origin: this.origin,
       useBeginFrameControl: this.useBeginFrameControl,
@@ -481,6 +494,8 @@ class TrueBlinkSession {
       virtualStorage: this.virtualStorage,
       sid: this.sid,
       assetPrefix: this.assetPrefix,
+      wsRelayPort,
+      wsRelayKey: this.wsRelayKey || '',
     });
     await this.cdp.send('Page.enable');
     await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: bridgeSrc });
@@ -494,9 +509,34 @@ class TrueBlinkSession {
       const cdp = this.cdp;
       if (!cdp) return;
       try {
-        // Native WebSocket upgrade pass-through (never pass forbidden Upgrade/Sec-WebSocket-* in Fetch.continueRequest!)
+        // Native WebSocket upgrade: relay same-origin authenticated WS through isolated AuthWsRelay; block external SSRF WS!
         const upgHdr = request.headers && (request.headers.Upgrade || request.headers.upgrade || '');
         if (resourceType === 'WebSocket' || /websocket/i.test(String(upgHdr))) {
+          let wsUrlObj = null;
+          try { wsUrlObj = new URL(request.url); } catch (e) {}
+          const sameWsHost = Boolean(wsUrlObj && wsUrlObj.host === this.originObj.host);
+          if (wsUrlObj && !sameWsHost && isBlockedExternalHost(wsUrlObj.hostname)) {
+            await cdp.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+            return;
+          }
+          if (this.authWsRelay && sameWsHost && this.credStore && ((this.credStore.cookies && this.credStore.cookies.size > 0) || this.credStore.realToken)) {
+            const protoRaw = request.headers && (request.headers['Sec-WebSocket-Protocol'] || request.headers['sec-websocket-protocol'] || '');
+            const protocols = protoRaw ? String(protoRaw).split(',').map((x) => x.trim()).filter(Boolean) : [];
+            const relayUrl = this.authWsRelay.registerUpgrade({
+              targetUrl: request.url,
+              origin: this.origin,
+              sameOrigin: true,
+              cookies: this.credStore.cookies,
+              realToken: this.credStore.realToken,
+              fakeToken: this.credStore.fakeToken,
+              protocols,
+              insecure: this.insecure,
+            });
+            if (relayUrl) {
+              await cdp.send('Fetch.continueRequest', { requestId, url: relayUrl }).catch(() => {});
+              return;
+            }
+          }
           await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
           return;
         }
@@ -529,6 +569,10 @@ class TrueBlinkSession {
         const respHeaders = [];
         for (const [hk, hv] of Object.entries(up.headers || {})) {
           if (hv !== undefined && hv !== null) {
+            if (resourceType === 'Document' && hk.toLowerCase() === 'content-security-policy' && wsRelayPort > 0 && /connect-src\s+/i.test(String(hv))) {
+              respHeaders.push({ name: hk, value: String(hv).replace(/connect-src\s+/i, `connect-src ws://127.0.0.1:${wsRelayPort} `) });
+              continue;
+            }
             respHeaders.push({ name: hk, value: Array.isArray(hv) ? hv.join(', ') : String(hv) });
           }
         }
@@ -832,7 +876,7 @@ class TrueBlinkSession {
         await this.page.evaluate((nid, chk) => {
           if (window.__archeSetInput) window.__archeSetInput(nid, chk, true, true);
         }, Number(msg.nid), Boolean(msg.checked));
-      } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key') {
+      } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key' || msg.t === 'paste' || msg.t === 'dnd') {
         await this.page.evaluate((m) => { if (window.__archeDispatch) window.__archeDispatch(m); }, msg);
       } else if (msg.t === 'nav') {
         const targetPath = String(msg.path || '/');
@@ -861,6 +905,10 @@ class TrueBlinkSession {
     if (this.closed) return;
     this.closed = true;
     if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    if (this.wsRelayKey && this.authWsRelay) {
+      this.authWsRelay.unregisterSession(this.wsRelayKey);
+      this.wsRelayKey = '';
+    }
     if (this.stateStore) {
       await this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
     }

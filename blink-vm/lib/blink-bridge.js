@@ -18,12 +18,16 @@ function buildBlinkBridgeScript(opts) {
   const sidPrefix = JSON.stringify('__xy_' + String(opts.sid || 'anon').slice(0, 12) + '_');
   const muxMode = Boolean(opts.muxMode);
   const assetPrefix = JSON.stringify(String(opts.assetPrefix || '/rbi')); // '/rbi' -> /rbi/m, /rbi/x (100% Xuying rbiArchePath compatible!)
+  const wsRelayPort = Number(opts.wsRelayPort) || 0;
+  const wsRelayKey = JSON.stringify(String(opts.wsRelayKey || ''));
 
   return `(function () {
   'use strict';
   var MUX_MODE = ${muxMode ? 'true' : 'false'};
   var ASSET_M_PFX = ${assetPrefix} + '/m';
   var ASSET_X_PFX = ${assetPrefix} + '/x/';
+  var WS_RELAY_PORT = ${wsRelayPort};
+  var WS_RELAY_KEY = ${wsRelayKey};
 
   // In Arche 3.3 Iframe-Mux mode:
   //   - Top host window installs a lightweight slot registry (__archeMuxFrames) and exits early
@@ -40,6 +44,7 @@ function buildBlinkBridgeScript(opts) {
     if (window === window.top) {
       if (!window.__archeMuxFrames) window.__archeMuxFrames = new Map();
       if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
+      if (!window.__archeMuxWsKeys) window.__archeMuxWsKeys = new Map();
       return;
     }
     if (location.href === 'about:blank') return;
@@ -50,6 +55,7 @@ function buildBlinkBridgeScript(opts) {
         MUX_SLOT_ID = String(boot.slotId || '');
         if (boot.sid) SID_PREFIX = '__xy_' + String(boot.sid).slice(0, 12) + '_';
         if (boot.seedStorage && typeof boot.seedStorage === 'object') SEED_STORAGE = boot.seedStorage;
+        if (boot.wsRelayKey) WS_RELAY_KEY = String(boot.wsRelayKey);
         VIRTUAL_STORAGE = true;
         window.name = '';
         if (MUX_SLOT_ID && window.top && window.top.__archeMuxFrames) {
@@ -64,6 +70,9 @@ function buildBlinkBridgeScript(opts) {
           if (window.top && window.top.__archeMuxSeeds && window.top.__archeMuxSeeds.has(MUX_SLOT_ID)) {
             SEED_STORAGE = window.top.__archeMuxSeeds.get(MUX_SLOT_ID) || {};
           }
+          if (window.top && window.top.__archeMuxWsKeys && window.top.__archeMuxWsKeys.has(MUX_SLOT_ID)) {
+            WS_RELAY_KEY = String(window.top.__archeMuxWsKeys.get(MUX_SLOT_ID) || '');
+          }
           VIRTUAL_STORAGE = true;
           if (window.top && window.top.__archeMuxFrames) {
             window.top.__archeMuxFrames.set(MUX_SLOT_ID, window);
@@ -77,6 +86,34 @@ function buildBlinkBridgeScript(opts) {
 
   if (window.__archeBridgeInstalled) return;
   window.__archeBridgeInstalled = true;
+
+  // 0. Authenticated WebSocket Relay (per-session isolated HttpOnly Cookie & Bearer injection + SSRF block)
+  if (WS_RELAY_PORT > 0 && WS_RELAY_KEY && typeof window.WebSocket === 'function') {
+    (function (OrigWS, rPort, rKey) {
+      function ArcheWebSocket(url, protocols) {
+        var absHref = String(url || '');
+        try {
+          var parsed = new URL(absHref, location.href);
+          if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+          else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+          absHref = parsed.href;
+        } catch (e) {}
+        var relayUrl = 'ws://127.0.0.1:' + rPort + '/?k=' + encodeURIComponent(rKey) + '&u=' + encodeURIComponent(absHref);
+        var ws = (protocols !== undefined) ? new OrigWS(relayUrl, protocols) : new OrigWS(relayUrl);
+        try {
+          Object.defineProperty(ws, 'url', { get: function () { return absHref; }, configurable: true });
+        } catch (e) {}
+        return ws;
+      }
+      ArcheWebSocket.prototype = OrigWS.prototype;
+      ArcheWebSocket.CONNECTING = OrigWS.CONNECTING;
+      ArcheWebSocket.OPEN = OrigWS.OPEN;
+      ArcheWebSocket.CLOSING = OrigWS.CLOSING;
+      ArcheWebSocket.CLOSED = OrigWS.CLOSED;
+      try { window.WebSocket = ArcheWebSocket; } catch (e) {}
+    })(window.WebSocket, WS_RELAY_PORT, WS_RELAY_KEY);
+    WS_RELAY_KEY = '';
+  }
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15 };
   var SKIP_TAGS = { SCRIPT: 1, NOSCRIPT: 1 };
@@ -593,6 +630,7 @@ function buildBlinkBridgeScript(opts) {
               location.assign(u.href);
               return window;
             }
+            queueOp([OP.DIALOG, 'alert', '已拦截跨站新窗口跳转：' + u.origin + '（如需放通第三方 SSO，请在站点策略中注册该域名）']);
           }
         } catch (e) {}
       }
@@ -833,13 +871,102 @@ function buildBlinkBridgeScript(opts) {
     return origInputClick.apply(this, arguments);
   };
 
-  // 10. Serialize & MutationObserver
+  // 10. Serialize & MutationObserver (with Constructable Stylesheets + Same-Origin Nested <iframe> ShadowDOM Streaming!)
+  function emitAdoptedSheets(docOrSr, parentNid, out) {
+    try {
+      var sheets = docOrSr && docOrSr.adoptedStyleSheets;
+      if (!sheets || !sheets.length) return;
+      var cssParts = [];
+      for (var si = 0; si < sheets.length; si++) {
+        var rules = sheets[si] && sheets[si].cssRules;
+        if (!rules) continue;
+        for (var ri = 0; ri < rules.length; ri++) cssParts.push(rules[ri].cssText);
+      }
+      if (!cssParts.length) return;
+      var stNid = nextNid++;
+      var txNid = nextNid++;
+      out.push([OP.CREATE, stNid, 0, 'style', { 'data-arche-adopted': '1' }]);
+      out.push([OP.INSERT, parentNid, stNid, 0]);
+      out.push([OP.CREATE, txNid, 2, rewriteCssUrls(cssParts.join('\\n'))]);
+      out.push([OP.INSERT, stNid, txNid, 0]);
+    } catch (e) {}
+  }
+
+  function serializeNestedFrameContent(frameEl, hostNid, srNid, out) {
+    var subDoc = null;
+    try { subDoc = frameEl.contentDocument; } catch (e) {}
+    if (!subDoc || !subDoc.documentElement) return false;
+    var rootWrapNid = nextNid++;
+    frameEl.__archeSubRootNid = rootWrapNid;
+    out.push([OP.CREATE, rootWrapNid, 0, 'div', { 'data-arche-frame-body': '1', style: 'width:100%;height:100%;box-sizing:border-box;overflow:auto;' }]);
+    out.push([OP.INSERT, srNid, rootWrapNid, 0]);
+    emitAdoptedSheets(subDoc, rootWrapNid, out);
+    if (subDoc.head) {
+      for (var hi = 0; hi < subDoc.head.childNodes.length; hi++) {
+        var hn = subDoc.head.childNodes[hi];
+        if (hn && hn.nodeType === 1) {
+          var hTag = String(hn.tagName || '').toUpperCase();
+          if (hTag === 'STYLE' || hTag === 'LINK') serializeNode(hn, rootWrapNid, 0, out);
+        }
+      }
+    }
+    if (subDoc.body) {
+      nodeToId.set(subDoc.body, rootWrapNid);
+      idToNode.set(rootWrapNid, subDoc.body);
+      for (var bi = 0; bi < subDoc.body.childNodes.length; bi++) {
+        serializeNode(subDoc.body.childNodes[bi], rootWrapNid, 0, out);
+      }
+      observeRoot(subDoc.body);
+    }
+    return true;
+  }
+
   function serializeNode(node, parentNid, nextSiblingNid, out) {
     if (!node) return;
     if (node.nodeType === 1) {
       if (shouldSkipElement(node)) return;
       var tag = String(node.tagName || '').toUpperCase();
       var nid = assignId(node);
+      // Same-origin nested <iframe> / <frame>: render as CSS-encapsulated ShadowDOM container (keeps SHELL_CSP frame-src 'none' & 0 origin JS!)
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        var subDoc = null;
+        try { subDoc = node.contentDocument; } catch (e) {}
+        var fAttrs = safeAttrsOf(node);
+        fAttrs['data-arche-frame'] = '1';
+        var baseStyle = String(fAttrs.style || '');
+        var fw = node.getAttribute('width');
+        var fh = node.getAttribute('height');
+        var extra = 'display:inline-block;overflow:auto;box-sizing:border-box;';
+        if (fw && baseStyle.indexOf('width') < 0) extra += 'width:' + (/^\\d+$/.test(fw) ? (fw + 'px') : fw) + ';';
+        if (fh && baseStyle.indexOf('height') < 0) extra += 'height:' + (/^\\d+$/.test(fh) ? (fh + 'px') : fh) + ';';
+        fAttrs.style = extra + baseStyle;
+        out.push([OP.CREATE, nid, 0, 'div', fAttrs]);
+        out.push([OP.INSERT, parentNid, nid, nextSiblingNid || 0]);
+        var fSrNid = node.__archeFrameSrNid || (nextNid++);
+        node.__archeFrameSrNid = fSrNid;
+        out.push([OP.SHADOW, nid, fSrNid, 'open']);
+        if (subDoc && subDoc.documentElement) {
+          serializeNestedFrameContent(node, nid, fSrNid, out);
+        }
+        if (!node.__archeFrameHooked) {
+          node.__archeFrameHooked = true;
+          node.addEventListener('load', function () {
+            if (!started) return;
+            var curNid = nodeToId.get(node);
+            var curSr = node.__archeFrameSrNid;
+            if (!curNid || !curSr) return;
+            if (node.__archeSubRootNid) {
+              queueOp([OP.REMOVE, curSr, node.__archeSubRootNid]);
+              node.__archeSubRootNid = 0;
+            }
+            var subOps = [];
+            if (serializeNestedFrameContent(node, curNid, curSr, subOps)) {
+              for (var oi = 0; oi < subOps.length; oi++) queueOp(subOps[oi]);
+            }
+          });
+        }
+        return;
+      }
       var isSvg = node.namespaceURI === SVG_NS || tag === 'SVG';
       out.push([OP.CREATE, nid, isSvg ? 1 : 0, isSvg ? (node.localName || tag.toLowerCase()) : tag.toLowerCase(), safeAttrsOf(node)]);
       out.push([OP.INSERT, parentNid, nid, nextSiblingNid || 0]);
@@ -867,6 +994,7 @@ function buildBlinkBridgeScript(opts) {
       if (sr) {
         var srNid = assignId(sr);
         out.push([OP.SHADOW, nid, srNid, sr.mode || 'open']);
+        emitAdoptedSheets(sr, srNid, out);
         observeRoot(sr);
         for (var si = 0; si < sr.childNodes.length; si++) serializeNode(sr.childNodes[si], srNid, 0, out);
       }
@@ -938,6 +1066,7 @@ function buildBlinkBridgeScript(opts) {
     assignId(document.body);
     var headNodes = [];
     var bodyNodes = [];
+    emitAdoptedSheets(document, 2, headNodes);
     for (var i = 0; i < document.head.childNodes.length; i++) serializeNode(document.head.childNodes[i], 2, 0, headNodes);
     for (var j = 0; j < document.body.childNodes.length; j++) serializeNode(document.body.childNodes[j], 3, 0, bodyNodes);
     lastTitle = String(document.title || '');
@@ -1176,15 +1305,16 @@ function buildBlinkBridgeScript(opts) {
                 if (anchor.hasAttribute('download') || rawHref.indexOf('blob:') === 0 || rawHref.indexOf('data:') === 0) {
                   anchor.click();
                 } else {
-                  var targetUrl = new URL(rawHref, location.href || ORIGIN);
+                  var targetWin = (anchor.ownerDocument && anchor.ownerDocument.defaultView) || window;
+                  var targetUrl = new URL(rawHref, targetWin.location.href || ORIGIN);
                   var originUrl = new URL(ORIGIN);
                   if (targetUrl.origin === originUrl.origin) {
-                    if (targetUrl.pathname === location.pathname && targetUrl.search === location.search && targetUrl.hash) {
-                      location.hash = targetUrl.hash;
-                      var hashEl = document.getElementById(targetUrl.hash.slice(1));
+                    if (targetUrl.pathname === targetWin.location.pathname && targetUrl.search === targetWin.location.search && targetUrl.hash) {
+                      targetWin.location.hash = targetUrl.hash;
+                      var hashEl = anchor.ownerDocument.getElementById(targetUrl.hash.slice(1));
                       if (hashEl && hashEl.scrollIntoView) hashEl.scrollIntoView();
                     } else {
-                      location.assign(targetUrl.href);
+                      targetWin.location.assign(targetUrl.href);
                     }
                   }
                 }
@@ -1216,10 +1346,53 @@ function buildBlinkBridgeScript(opts) {
         key: k, code: String(msg.c || k),
         ctrlKey: Boolean(msg.ctrl), shiftKey: Boolean(msg.shift), altKey: Boolean(msg.alt), metaKey: Boolean(msg.meta),
       };
-      kel.dispatchEvent(new KeyboardEvent('keydown', kInit));
+      var notCanceled = kel.dispatchEvent(new KeyboardEvent('keydown', kInit));
+      if (notCanceled && kel.isContentEditable && !kInit.ctrlKey && !kInit.metaKey && !kInit.altKey) {
+        try {
+          var kdoc = kel.ownerDocument || document;
+          if (k.length === 1) kdoc.execCommand('insertText', false, k);
+          else if (k === 'Backspace') kdoc.execCommand('delete', false);
+          else if (k === 'Enter') kdoc.execCommand('insertLineBreak', false);
+        } catch (ex) {}
+      }
       kel.dispatchEvent(new KeyboardEvent('keyup', kInit));
       if (k === 'Enter' && kel.form) {
         kel.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      }
+    } else if (msg.t === 'paste') {
+      var pel = idToNode.get(msg.nid) || document.activeElement || document.body;
+      var pText = String(msg.text || '');
+      if (pel && typeof pel.focus === 'function') { try { pel.focus({ preventScroll: true }); } catch (ex) {} }
+      try {
+        var dt = new DataTransfer();
+        dt.setData('text/plain', pText);
+        var pev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt });
+        var allowPaste = pel.dispatchEvent(pev);
+        if (allowPaste) {
+          var pdoc = pel.ownerDocument || document;
+          if (pel.isContentEditable) {
+            pdoc.execCommand('insertText', false, pText);
+          } else if (pel.tagName === 'INPUT' || pel.tagName === 'TEXTAREA') {
+            var s0 = typeof pel.selectionStart === 'number' ? pel.selectionStart : pel.value.length;
+            var s1 = typeof pel.selectionEnd === 'number' ? pel.selectionEnd : pel.value.length;
+            var nextVal = pel.value.slice(0, s0) + pText + pel.value.slice(s1);
+            window.__archeSetInput(msg.nid, nextVal, false, false);
+          }
+        }
+      } catch (ex) {}
+    } else if (msg.t === 'dnd') {
+      var srcEl = idToNode.get(Number(msg.srcNid));
+      var dstEl = idToNode.get(Number(msg.dstNid));
+      if (srcEl && dstEl) {
+        try {
+          var ddt = new DataTransfer();
+          if (msg.text) ddt.setData('text/plain', String(msg.text));
+          srcEl.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          dstEl.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          dstEl.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          dstEl.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          srcEl.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+        } catch (ex) {}
       }
     }
   };
