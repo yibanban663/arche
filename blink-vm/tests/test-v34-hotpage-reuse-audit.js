@@ -258,6 +258,7 @@ function connectTab(port, opts = {}) {
       SPLIT_STATE_ENC_SECRET: STATE_ENC_SECRET,
       SPLIT_BG_WARM_MS: '600',
       SPLIT_BG_COLD_MS: '2200',
+      SPLIT_IDLE_MUX_HOST_MS: '3000',
       SPLIT_WAKE_BURST_SID: '30',
       SPLIT_WAKE_PER_MIN_SID: '60',
       SPLIT_CHROME_EXECUTABLE_PATH: chromeExe,
@@ -276,7 +277,7 @@ function connectTab(port, opts = {}) {
   });
 
   let passed = 0;
-  const total = 7;
+  const total = 8;
   const check = (name, ok, detail) => {
     console.log(`  [${ok ? 'PASS' : 'FAIL'}] ${name} -> ${detail}`);
     if (ok) passed++;
@@ -438,6 +439,24 @@ function connectTab(port, opts = {}) {
       '7. Host Context Recycle Race + Immediate Re-Mount Wave (6 -> recycle -> 6 -> drain)',
       w2Ok && stFinal.activeSessions === 0,
       `wave2Rendered=${w2Ok} finalActive=${stFinal.activeSessions} finalPssMB=${stFinal.blinkPssMB}`
+    );
+
+    // 8. Idle Single-Visitor IframeMuxHost Auto-TTL Reclaim (peakSlots=1 < 4 -> reclaimed after SPLIT_IDLE_MUX_HOST_MS=3000 -> clean reboot!)
+    const singleTab = await connectTab(archePort, { pagePath: '/idle-ttl-1', ip: '198.51.103.1' });
+    await singleTab.close();
+    let stReclaimed = null;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 350));
+      stReclaimed = await getStats();
+      if (stReclaimed.muxHostsTotal === 0 && stReclaimed.muxHostsIdleReclaimed >= 1) break;
+    }
+    const freshTab = await connectTab(archePort, { pagePath: '/idle-ttl-2', ip: '198.51.103.2' });
+    const rebootOk = freshTab.allText().includes('/idle-ttl-2');
+    await freshTab.close();
+    check(
+      '8. Idle Single-Visitor IframeMuxHost TTL Reclaim + Clean Fresh Reboot',
+      Boolean(stReclaimed && stReclaimed.muxHostsTotal === 0 && stReclaimed.muxHostsIdleReclaimed >= 1 && rebootOk),
+      `hostsAfterTtl=${stReclaimed && stReclaimed.muxHostsTotal} idleReclaimed=${stReclaimed && stReclaimed.muxHostsIdleReclaimed} rebootOk=${rebootOk}`
     );
 
     console.log(`\n=== ARCHE 3.4.1 HOT-PAGE & REUSE AUDIT SUITE: ${passed}/${total} PASSED ===`);

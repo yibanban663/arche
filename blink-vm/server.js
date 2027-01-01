@@ -67,6 +67,8 @@ const BG_WARM_MS = Number(process.env.SPLIT_BG_WARM_MS || 3000);
 const BG_COLD_MS = Number(process.env.SPLIT_BG_COLD_MS || 15000);
 const PRESSURE_WARM_MS = Number(process.env.SPLIT_PRESSURE_WARM_MS || 15000);
 const PRESSURE_COLD_MS = Number(process.env.SPLIT_PRESSURE_COLD_MS || 90000);
+const IDLE_MUX_HOST_MS = Number(process.env.SPLIT_IDLE_MUX_HOST_MS || 60000);
+const PRESSURE_IDLE_MUX_HOST_MS = Number(process.env.SPLIT_PRESSURE_IDLE_MUX_HOST_MS || 15000);
 function detectContainerMemoryMB() {
   if (process.platform !== 'linux') return 0;
   const readBytes = (p) => {
@@ -171,7 +173,7 @@ const securityAlerts = []; // ring buffer (last 200 WAF/Xuying alerts)
 const serverStats = {
   jsBlocked: 0, assetsServed: 0, totalConnections: 0, uploadsTotal: 0, pressureMode: false,
   aiTrapsTriggered: 0, staticSnapshotsServed: 0, shieldEscalations: 0,
-  muxSessionsStarted: 0, muxFallbacks: 0, sitesMisdirected421: 0,
+  muxSessionsStarted: 0, muxFallbacks: 0, muxHostsIdleReclaimed: 0, sitesMisdirected421: 0,
   sameUserAffinityHits: 0, draftsPreserved: 0, draftsRestored: 0,
 };
 
@@ -645,6 +647,27 @@ const sweeper = setInterval(() => {
   for (const [sk, se] of staticSnapshotCache.entries()) {
     if (now - se.at > STATIC_SNAPSHOT_TTL_MS) staticSnapshotCache.delete(sk);
   }
+  // Idle IframeMuxHost TTL reclaim: release empty single-visitor multi-site BrowserContexts (~95 MB each) after idle TTL!
+  const effIdleHostMs = pressure ? Math.min(IDLE_MUX_HOST_MS, PRESSURE_IDLE_MUX_HOST_MS) : IDLE_MUX_HOST_MS;
+  if (effIdleHostMs > 0) {
+    for (const slot of pool) {
+      if (!slot || !slot.muxHosts) continue;
+      for (const [hk, list] of slot.muxHosts.entries()) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          const h = list[i];
+          if (!h || h.recycling || h.activeCount > 0) continue;
+          if ((now - (h.lastUsedAt || 0)) >= effIdleHostMs) {
+            list.splice(i, 1);
+            if (h.ready || h.ctx) {
+              serverStats.muxHostsIdleReclaimed++;
+              h.destroy(true).catch(() => {});
+            }
+          }
+        }
+        if (list.length === 0) slot.muxHosts.delete(hk);
+      }
+    }
+  }
   stateStore.pruneLocal(8000, 7200000);
   dosGuard.prune();
 }, 2000);
@@ -952,6 +975,7 @@ function getStats() {
     muxActiveSessions: muxActive,
     muxSessionsStarted: serverStats.muxSessionsStarted,
     muxFallbacks: serverStats.muxFallbacks,
+    muxHostsIdleReclaimed: serverStats.muxHostsIdleReclaimed,
     muxIncompatibleOrigins: [...muxIncompatibleOrigins],
     perBrowserActive: pool.map((s) => (s ? s.active : 0)),
     rasterless: USE_BEGIN_FRAME_CONTROL,
