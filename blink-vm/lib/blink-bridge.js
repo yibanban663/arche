@@ -18,12 +18,16 @@ function buildBlinkBridgeScript(opts) {
   const sidPrefix = JSON.stringify('__xy_' + String(opts.sid || 'anon').slice(0, 12) + '_');
   const muxMode = Boolean(opts.muxMode);
   const assetPrefix = JSON.stringify(String(opts.assetPrefix || '/rbi')); // '/rbi' -> /rbi/m, /rbi/x (100% Xuying rbiArchePath compatible!)
+  const wsRelayPort = Number(opts.wsRelayPort) || 0;
+  const wsRelayKey = JSON.stringify(String(opts.wsRelayKey || ''));
 
   return `(function () {
   'use strict';
   var MUX_MODE = ${muxMode ? 'true' : 'false'};
   var ASSET_M_PFX = ${assetPrefix} + '/m';
   var ASSET_X_PFX = ${assetPrefix} + '/x/';
+  var WS_RELAY_PORT = ${wsRelayPort};
+  var WS_RELAY_KEY = ${wsRelayKey};
 
   // In Arche 3.3 Iframe-Mux mode:
   //   - Top host window installs a lightweight slot registry (__archeMuxFrames) and exits early
@@ -40,6 +44,7 @@ function buildBlinkBridgeScript(opts) {
     if (window === window.top) {
       if (!window.__archeMuxFrames) window.__archeMuxFrames = new Map();
       if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
+      if (!window.__archeMuxWsKeys) window.__archeMuxWsKeys = new Map();
       return;
     }
     if (location.href === 'about:blank') return;
@@ -50,6 +55,7 @@ function buildBlinkBridgeScript(opts) {
         MUX_SLOT_ID = String(boot.slotId || '');
         if (boot.sid) SID_PREFIX = '__xy_' + String(boot.sid).slice(0, 12) + '_';
         if (boot.seedStorage && typeof boot.seedStorage === 'object') SEED_STORAGE = boot.seedStorage;
+        if (boot.wsRelayKey) WS_RELAY_KEY = String(boot.wsRelayKey);
         VIRTUAL_STORAGE = true;
         window.name = '';
         if (MUX_SLOT_ID && window.top && window.top.__archeMuxFrames) {
@@ -64,6 +70,9 @@ function buildBlinkBridgeScript(opts) {
           if (window.top && window.top.__archeMuxSeeds && window.top.__archeMuxSeeds.has(MUX_SLOT_ID)) {
             SEED_STORAGE = window.top.__archeMuxSeeds.get(MUX_SLOT_ID) || {};
           }
+          if (window.top && window.top.__archeMuxWsKeys && window.top.__archeMuxWsKeys.has(MUX_SLOT_ID)) {
+            WS_RELAY_KEY = String(window.top.__archeMuxWsKeys.get(MUX_SLOT_ID) || '');
+          }
           VIRTUAL_STORAGE = true;
           if (window.top && window.top.__archeMuxFrames) {
             window.top.__archeMuxFrames.set(MUX_SLOT_ID, window);
@@ -77,6 +86,34 @@ function buildBlinkBridgeScript(opts) {
 
   if (window.__archeBridgeInstalled) return;
   window.__archeBridgeInstalled = true;
+
+  // 0. Authenticated WebSocket Relay (per-session isolated HttpOnly Cookie & Bearer injection + SSRF block)
+  if (WS_RELAY_PORT > 0 && WS_RELAY_KEY && typeof window.WebSocket === 'function') {
+    (function (OrigWS, rPort, rKey) {
+      function ArcheWebSocket(url, protocols) {
+        var absHref = String(url || '');
+        try {
+          var parsed = new URL(absHref, location.href);
+          if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+          else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+          absHref = parsed.href;
+        } catch (e) {}
+        var relayUrl = 'ws://127.0.0.1:' + rPort + '/?k=' + encodeURIComponent(rKey) + '&u=' + encodeURIComponent(absHref);
+        var ws = (protocols !== undefined) ? new OrigWS(relayUrl, protocols) : new OrigWS(relayUrl);
+        try {
+          Object.defineProperty(ws, 'url', { get: function () { return absHref; }, configurable: true });
+        } catch (e) {}
+        return ws;
+      }
+      ArcheWebSocket.prototype = OrigWS.prototype;
+      ArcheWebSocket.CONNECTING = OrigWS.CONNECTING;
+      ArcheWebSocket.OPEN = OrigWS.OPEN;
+      ArcheWebSocket.CLOSING = OrigWS.CLOSING;
+      ArcheWebSocket.CLOSED = OrigWS.CLOSED;
+      try { window.WebSocket = ArcheWebSocket; } catch (e) {}
+    })(window.WebSocket, WS_RELAY_PORT, WS_RELAY_KEY);
+    WS_RELAY_KEY = '';
+  }
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var OP = { INIT: 1, CREATE: 2, INSERT: 3, REMOVE: 4, ATTR: 5, TEXT: 6, PROP: 7, META: 8, CANVAS: 9, DOWNLOAD: 10, STATS: 11, CSSRULE: 12, SHADOW: 13, UPLOAD: 14, DIALOG: 15 };
   var SKIP_TAGS = { SCRIPT: 1, NOSCRIPT: 1 };
@@ -305,7 +342,7 @@ function buildBlinkBridgeScript(opts) {
       Object.defineProperty(window, 'localStorage', { get: function () { return vLocal; }, configurable: true });
       Object.defineProperty(window, 'sessionStorage', { get: function () { return vSession; }, configurable: true });
 
-      // Isolate document.cookie strictly per page (real HTTP cookies are already isolated in Edge credStore!)
+      // Isolate document.cookie strictly per page and sync JS-written cookies to this session's isolated credStore!
       var vCookies = Object.create(null);
       Object.defineProperty(Document.prototype, 'cookie', {
         get: function () {
@@ -319,8 +356,13 @@ function buildBlinkBridgeScript(opts) {
           if (eq <= 0) return;
           var ck = pair.slice(0, eq).trim();
           var cv = pair.slice(eq + 1).trim();
-          if (/max-age\s*=\s*0|expires\s*=\s*thu,\s*01\s*jan\s*1970/i.test(String(val || ''))) delete vCookies[ck];
-          else vCookies[ck] = cv;
+          if (/max-age\s*=\s*0|expires\s*=\s*thu,\s*01\s*jan\s*1970/i.test(String(val || ''))) {
+            delete vCookies[ck];
+            emitStorage({ op: 'cookie_del', k: ck });
+          } else {
+            vCookies[ck] = cv;
+            emitStorage({ op: 'cookie_set', k: ck, v: cv });
+          }
         },
         configurable: true,
       });
@@ -522,9 +564,13 @@ function buildBlinkBridgeScript(opts) {
   function safeAttrsOf(el) {
     var out = {};
     if (!el || !el.attributes) return out;
+    var tag = el.tagName ? String(el.tagName).toUpperCase() : '';
     for (var i = 0; i < el.attributes.length; i++) {
       var a = el.attributes[i];
       if (!a || isForbiddenAttr(a.name, a.value, el)) continue;
+      if (tag === 'A' && String(a.name).toLowerCase() === 'target' && String(a.value).toLowerCase() === '_blank') {
+        continue;
+      }
       out[a.name] = rewriteUrl(a.name, a.value, el);
     }
     return out;
@@ -561,7 +607,7 @@ function buildBlinkBridgeScript(opts) {
     return s;
   }
 
-  // Keep same-origin window.open() inside the current RBI tab instead of spawning untracked popups
+  // Keep window.open() inside the current RBI tab (same-origin & same-site subdomains) instead of untracked popups
   try {
     var origOpen = window.open;
     window.open = function (url) {
@@ -572,6 +618,19 @@ function buildBlinkBridgeScript(opts) {
           if (u.origin === o.origin) {
             location.assign(u.href);
             return window;
+          }
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            var uHost = u.hostname.toLowerCase();
+            var oHost = o.hostname.toLowerCase();
+            var uParts = uHost.split('.');
+            var oParts = oHost.split('.');
+            var sameRoot = uParts.length >= 2 && oParts.length >= 2 &&
+              uParts.slice(-2).join('.') === oParts.slice(-2).join('.');
+            if (sameRoot) {
+              location.assign(u.href);
+              return window;
+            }
+            queueOp([OP.DIALOG, 'alert', '已拦截跨站新窗口跳转：' + u.origin + '（如需放通第三方 SSO，请在站点策略中注册该域名）']);
           }
         } catch (e) {}
       }
@@ -622,7 +681,35 @@ function buildBlinkBridgeScript(opts) {
     return sr;
   };
 
-  // 7. Canvas2D Recorder (streams draw ops to visitor native GPU!)
+  // 7. Canvas2D Recorder + Dirty-Bitmap Fallback (ECharts/Chart.js gradients, drawImage, CAPTCHAs, WebGL)
+  var BITMAP_TRIGGERS = {
+    drawImage: 1, putImageData: 1,
+    createLinearGradient: 1, createRadialGradient: 1, createConicGradient: 1, createPattern: 1
+  };
+  function scheduleCanvasBitmap(canvasEl) {
+    if (!canvasEl || canvasEl.__archeBitmapTimer) return;
+    var w = canvasEl.width || 0, h = canvasEl.height || 0;
+    if (w < 8 || h < 8 || w > 2400 || h > 2400) return;
+    canvasEl.__archeBitmapTimer = setTimeout(function () {
+      canvasEl.__archeBitmapTimer = 0;
+      try {
+        var cw = canvasEl.width || 300, ch = canvasEl.height || 150;
+        if (cw < 8 || ch < 8) return;
+        var dataUrl = '';
+        try { dataUrl = canvasEl.toDataURL('image/webp', 0.82); } catch (e) {}
+        if (!dataUrl || dataUrl.indexOf('data:image/') !== 0) {
+          try { dataUrl = canvasEl.toDataURL('image/png'); } catch (e) {}
+        }
+        if (!dataUrl || dataUrl.length > 524288) return;
+        var sig = cw + 'x' + ch + ':' + dataUrl.length + ':' + dataUrl.slice(40, 88) + ':' + dataUrl.slice(-48);
+        if (canvasEl.__archeLastBitmapSig === sig) return;
+        canvasEl.__archeLastBitmapSig = sig;
+        canvasEl.__archeLastBitmap = dataUrl;
+        var nid = nodeToId.get(canvasEl);
+        if (nid) queueOp([OP.CANVAS, nid, cw, ch, [['__bitmap', dataUrl]]]);
+      } catch (e) {}
+    }, 240);
+  }
   function wrapCanvas2D(canvasEl, realCtx) {
     if (!realCtx || realCtx.__archeWrapped) return realCtx;
     realCtx.__archeWrapped = true;
@@ -632,6 +719,11 @@ function buildBlinkBridgeScript(opts) {
     var sched = false;
     var flush = function () {
       sched = false;
+      if (canvasEl.__archeBitmapMode) {
+        pending = [];
+        scheduleCanvasBitmap(canvasEl);
+        return;
+      }
       if (!pending.length) return;
       var nid = nodeToId.get(canvasEl);
       if (!nid) return; // keep pending until OP.INIT serializes canvasEl!
@@ -640,13 +732,24 @@ function buildBlinkBridgeScript(opts) {
       queueOp([OP.CANVAS, nid, canvasEl.width || 300, canvasEl.height || 150, cmds]);
     };
     var push = function (cmd) {
+      if (canvasEl.__archeBitmapMode) {
+        scheduleCanvasBitmap(canvasEl);
+        return;
+      }
       if (cmd[0] === 'clearRect' && cmd[1] === 0 && cmd[2] === 0) {
         pending = [cmd];
         fullLog.length = 0;
         fullLog.push(cmd);
       } else {
-        if (pending.length < 2500) pending.push(cmd);
-        if (fullLog.length < 2500) fullLog.push(cmd);
+        if (pending.length >= 2500 || fullLog.length >= 2500) {
+          canvasEl.__archeBitmapMode = true;
+          pending = [];
+          fullLog.length = 0;
+          scheduleCanvasBitmap(canvasEl);
+          return;
+        }
+        pending.push(cmd);
+        fullLog.push(cmd);
       }
       if (!sched) { sched = true; Promise.resolve().then(flush); }
     };
@@ -655,14 +758,28 @@ function buildBlinkBridgeScript(opts) {
     var proxy = new Proxy(realCtx, {
       set: function (target, prop, val) {
         target[prop] = val;
-        if (PROPS.indexOf(prop) >= 0 && (typeof val === 'string' || typeof val === 'number')) {
-          push(['=', prop, val]);
+        if (PROPS.indexOf(prop) >= 0) {
+          if (typeof val === 'string' || typeof val === 'number') {
+            push(['=', prop, val]);
+          } else if (val && typeof val === 'object') {
+            // CanvasGradient / CanvasPattern -> upgrade to dirty-bitmap sync
+            canvasEl.__archeBitmapMode = true;
+            scheduleCanvasBitmap(canvasEl);
+          }
         }
         return true;
       },
       get: function (target, prop) {
         var v = target[prop];
         if (typeof v === 'function') {
+          if (BITMAP_TRIGGERS[prop]) {
+            return function () {
+              canvasEl.__archeBitmapMode = true;
+              var res = v.apply(target, arguments);
+              scheduleCanvasBitmap(canvasEl);
+              return res;
+            };
+          }
           if (METHODS.indexOf(prop) >= 0) {
             return function () {
               var args = [];
@@ -683,10 +800,15 @@ function buildBlinkBridgeScript(opts) {
   }
   var origGetCtx = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (type) {
+    var tl = String(type || '').toLowerCase();
     var ctx = origGetCtx.apply(this, arguments);
-    if (String(type || '').toLowerCase() === '2d' && ctx) {
+    if (tl === '2d' && ctx) {
       if (!this.__archeCtx2d) this.__archeCtx2d = wrapCanvas2D(this, ctx);
       return this.__archeCtx2d;
+    }
+    if ((tl === 'webgl' || tl === 'webgl2' || tl === 'experimental-webgl') && ctx) {
+      this.__archeBitmapMode = true;
+      scheduleCanvasBitmap(this);
     }
     return ctx;
   };
@@ -749,13 +871,102 @@ function buildBlinkBridgeScript(opts) {
     return origInputClick.apply(this, arguments);
   };
 
-  // 10. Serialize & MutationObserver
+  // 10. Serialize & MutationObserver (with Constructable Stylesheets + Same-Origin Nested <iframe> ShadowDOM Streaming!)
+  function emitAdoptedSheets(docOrSr, parentNid, out) {
+    try {
+      var sheets = docOrSr && docOrSr.adoptedStyleSheets;
+      if (!sheets || !sheets.length) return;
+      var cssParts = [];
+      for (var si = 0; si < sheets.length; si++) {
+        var rules = sheets[si] && sheets[si].cssRules;
+        if (!rules) continue;
+        for (var ri = 0; ri < rules.length; ri++) cssParts.push(rules[ri].cssText);
+      }
+      if (!cssParts.length) return;
+      var stNid = nextNid++;
+      var txNid = nextNid++;
+      out.push([OP.CREATE, stNid, 0, 'style', { 'data-arche-adopted': '1' }]);
+      out.push([OP.INSERT, parentNid, stNid, 0]);
+      out.push([OP.CREATE, txNid, 2, rewriteCssUrls(cssParts.join('\\n'))]);
+      out.push([OP.INSERT, stNid, txNid, 0]);
+    } catch (e) {}
+  }
+
+  function serializeNestedFrameContent(frameEl, hostNid, srNid, out) {
+    var subDoc = null;
+    try { subDoc = frameEl.contentDocument; } catch (e) {}
+    if (!subDoc || !subDoc.documentElement) return false;
+    var rootWrapNid = nextNid++;
+    frameEl.__archeSubRootNid = rootWrapNid;
+    out.push([OP.CREATE, rootWrapNid, 0, 'div', { 'data-arche-frame-body': '1', style: 'width:100%;height:100%;box-sizing:border-box;overflow:auto;' }]);
+    out.push([OP.INSERT, srNid, rootWrapNid, 0]);
+    emitAdoptedSheets(subDoc, rootWrapNid, out);
+    if (subDoc.head) {
+      for (var hi = 0; hi < subDoc.head.childNodes.length; hi++) {
+        var hn = subDoc.head.childNodes[hi];
+        if (hn && hn.nodeType === 1) {
+          var hTag = String(hn.tagName || '').toUpperCase();
+          if (hTag === 'STYLE' || hTag === 'LINK') serializeNode(hn, rootWrapNid, 0, out);
+        }
+      }
+    }
+    if (subDoc.body) {
+      nodeToId.set(subDoc.body, rootWrapNid);
+      idToNode.set(rootWrapNid, subDoc.body);
+      for (var bi = 0; bi < subDoc.body.childNodes.length; bi++) {
+        serializeNode(subDoc.body.childNodes[bi], rootWrapNid, 0, out);
+      }
+      observeRoot(subDoc.body);
+    }
+    return true;
+  }
+
   function serializeNode(node, parentNid, nextSiblingNid, out) {
     if (!node) return;
     if (node.nodeType === 1) {
       if (shouldSkipElement(node)) return;
       var tag = String(node.tagName || '').toUpperCase();
       var nid = assignId(node);
+      // Same-origin nested <iframe> / <frame>: render as CSS-encapsulated ShadowDOM container (keeps SHELL_CSP frame-src 'none' & 0 origin JS!)
+      if (tag === 'IFRAME' || tag === 'FRAME') {
+        var subDoc = null;
+        try { subDoc = node.contentDocument; } catch (e) {}
+        var fAttrs = safeAttrsOf(node);
+        fAttrs['data-arche-frame'] = '1';
+        var baseStyle = String(fAttrs.style || '');
+        var fw = node.getAttribute('width');
+        var fh = node.getAttribute('height');
+        var extra = 'display:inline-block;overflow:auto;box-sizing:border-box;';
+        if (fw && baseStyle.indexOf('width') < 0) extra += 'width:' + (/^\\d+$/.test(fw) ? (fw + 'px') : fw) + ';';
+        if (fh && baseStyle.indexOf('height') < 0) extra += 'height:' + (/^\\d+$/.test(fh) ? (fh + 'px') : fh) + ';';
+        fAttrs.style = extra + baseStyle;
+        out.push([OP.CREATE, nid, 0, 'div', fAttrs]);
+        out.push([OP.INSERT, parentNid, nid, nextSiblingNid || 0]);
+        var fSrNid = node.__archeFrameSrNid || (nextNid++);
+        node.__archeFrameSrNid = fSrNid;
+        out.push([OP.SHADOW, nid, fSrNid, 'open']);
+        if (subDoc && subDoc.documentElement) {
+          serializeNestedFrameContent(node, nid, fSrNid, out);
+        }
+        if (!node.__archeFrameHooked) {
+          node.__archeFrameHooked = true;
+          node.addEventListener('load', function () {
+            if (!started) return;
+            var curNid = nodeToId.get(node);
+            var curSr = node.__archeFrameSrNid;
+            if (!curNid || !curSr) return;
+            if (node.__archeSubRootNid) {
+              queueOp([OP.REMOVE, curSr, node.__archeSubRootNid]);
+              node.__archeSubRootNid = 0;
+            }
+            var subOps = [];
+            if (serializeNestedFrameContent(node, curNid, curSr, subOps)) {
+              for (var oi = 0; oi < subOps.length; oi++) queueOp(subOps[oi]);
+            }
+          });
+        }
+        return;
+      }
       var isSvg = node.namespaceURI === SVG_NS || tag === 'SVG';
       out.push([OP.CREATE, nid, isSvg ? 1 : 0, isSvg ? (node.localName || tag.toLowerCase()) : tag.toLowerCase(), safeAttrsOf(node)]);
       out.push([OP.INSERT, parentNid, nid, nextSiblingNid || 0]);
@@ -770,13 +981,20 @@ function buildBlinkBridgeScript(opts) {
           for (var ri = 0; ri < rules.length; ri++) out.push([OP.CSSRULE, nid, 'ins', ri, rules[ri]]);
         }
       }
-      if (tag === 'CANVAS' && node.__archeCmdLog && node.__archeCmdLog.length) {
-        out.push([OP.CANVAS, nid, node.width || 300, node.height || 150, node.__archeCmdLog.slice()]);
+      if (tag === 'CANVAS') {
+        if (node.__archeBitmapMode && node.__archeLastBitmap) {
+          out.push([OP.CANVAS, nid, node.width || 300, node.height || 150, [['__bitmap', node.__archeLastBitmap]]]);
+        } else if (node.__archeBitmapMode) {
+          scheduleCanvasBitmap(node);
+        } else if (node.__archeCmdLog && node.__archeCmdLog.length) {
+          out.push([OP.CANVAS, nid, node.width || 300, node.height || 150, node.__archeCmdLog.slice()]);
+        }
       }
       var sr = shadowRoots.get(node) || node.shadowRoot;
       if (sr) {
         var srNid = assignId(sr);
         out.push([OP.SHADOW, nid, srNid, sr.mode || 'open']);
+        emitAdoptedSheets(sr, srNid, out);
         observeRoot(sr);
         for (var si = 0; si < sr.childNodes.length; si++) serializeNode(sr.childNodes[si], srNid, 0, out);
       }
@@ -848,6 +1066,7 @@ function buildBlinkBridgeScript(opts) {
     assignId(document.body);
     var headNodes = [];
     var bodyNodes = [];
+    emitAdoptedSheets(document, 2, headNodes);
     for (var i = 0; i < document.head.childNodes.length; i++) serializeNode(document.head.childNodes[i], 2, 0, headNodes);
     for (var j = 0; j < document.body.childNodes.length; j++) serializeNode(document.body.childNodes[j], 3, 0, bodyNodes);
     lastTitle = String(document.title || '');
@@ -1086,15 +1305,16 @@ function buildBlinkBridgeScript(opts) {
                 if (anchor.hasAttribute('download') || rawHref.indexOf('blob:') === 0 || rawHref.indexOf('data:') === 0) {
                   anchor.click();
                 } else {
-                  var targetUrl = new URL(rawHref, location.href || ORIGIN);
+                  var targetWin = (anchor.ownerDocument && anchor.ownerDocument.defaultView) || window;
+                  var targetUrl = new URL(rawHref, targetWin.location.href || ORIGIN);
                   var originUrl = new URL(ORIGIN);
                   if (targetUrl.origin === originUrl.origin) {
-                    if (targetUrl.pathname === location.pathname && targetUrl.search === location.search && targetUrl.hash) {
-                      location.hash = targetUrl.hash;
-                      var hashEl = document.getElementById(targetUrl.hash.slice(1));
+                    if (targetUrl.pathname === targetWin.location.pathname && targetUrl.search === targetWin.location.search && targetUrl.hash) {
+                      targetWin.location.hash = targetUrl.hash;
+                      var hashEl = anchor.ownerDocument.getElementById(targetUrl.hash.slice(1));
                       if (hashEl && hashEl.scrollIntoView) hashEl.scrollIntoView();
                     } else {
-                      location.assign(targetUrl.href);
+                      targetWin.location.assign(targetUrl.href);
                     }
                   }
                 }
@@ -1126,10 +1346,53 @@ function buildBlinkBridgeScript(opts) {
         key: k, code: String(msg.c || k),
         ctrlKey: Boolean(msg.ctrl), shiftKey: Boolean(msg.shift), altKey: Boolean(msg.alt), metaKey: Boolean(msg.meta),
       };
-      kel.dispatchEvent(new KeyboardEvent('keydown', kInit));
+      var notCanceled = kel.dispatchEvent(new KeyboardEvent('keydown', kInit));
+      if (notCanceled && kel.isContentEditable && !kInit.ctrlKey && !kInit.metaKey && !kInit.altKey) {
+        try {
+          var kdoc = kel.ownerDocument || document;
+          if (k.length === 1) kdoc.execCommand('insertText', false, k);
+          else if (k === 'Backspace') kdoc.execCommand('delete', false);
+          else if (k === 'Enter') kdoc.execCommand('insertLineBreak', false);
+        } catch (ex) {}
+      }
       kel.dispatchEvent(new KeyboardEvent('keyup', kInit));
       if (k === 'Enter' && kel.form) {
         kel.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      }
+    } else if (msg.t === 'paste') {
+      var pel = idToNode.get(msg.nid) || document.activeElement || document.body;
+      var pText = String(msg.text || '');
+      if (pel && typeof pel.focus === 'function') { try { pel.focus({ preventScroll: true }); } catch (ex) {} }
+      try {
+        var dt = new DataTransfer();
+        dt.setData('text/plain', pText);
+        var pev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt });
+        var allowPaste = pel.dispatchEvent(pev);
+        if (allowPaste) {
+          var pdoc = pel.ownerDocument || document;
+          if (pel.isContentEditable) {
+            pdoc.execCommand('insertText', false, pText);
+          } else if (pel.tagName === 'INPUT' || pel.tagName === 'TEXTAREA') {
+            var s0 = typeof pel.selectionStart === 'number' ? pel.selectionStart : pel.value.length;
+            var s1 = typeof pel.selectionEnd === 'number' ? pel.selectionEnd : pel.value.length;
+            var nextVal = pel.value.slice(0, s0) + pText + pel.value.slice(s1);
+            window.__archeSetInput(msg.nid, nextVal, false, false);
+          }
+        }
+      } catch (ex) {}
+    } else if (msg.t === 'dnd') {
+      var srcEl = idToNode.get(Number(msg.srcNid));
+      var dstEl = idToNode.get(Number(msg.dstNid));
+      if (srcEl && dstEl) {
+        try {
+          var ddt = new DataTransfer();
+          if (msg.text) ddt.setData('text/plain', String(msg.text));
+          srcEl.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          dstEl.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          dstEl.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          dstEl.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+          srcEl.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, composed: true, dataTransfer: ddt }));
+        } catch (ex) {}
       }
     }
   };

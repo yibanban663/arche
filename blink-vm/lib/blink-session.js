@@ -9,6 +9,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -69,7 +70,7 @@ class TrueBlinkSession {
     this.siteId = opts.siteId || 'default';
     this.tabId = opts.tabId || opts.sid;
     this.clientIp = String(opts.clientIp || 'unknown');
-    this.isAuthenticated = Boolean(opts.isAuthenticated);
+    this._authHint = Boolean(opts.isAuthenticated);
     this.onBeforeColdWake = typeof opts.onBeforeColdWake === 'function' ? opts.onBeforeColdWake : null;
     this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
     this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
@@ -81,6 +82,7 @@ class TrueBlinkSession {
     this.serverName = String(opts.serverName || '');
     this.insecure = Boolean(opts.insecure);
     this.assetPrefix = String(opts.assetPrefix || '/rbi');
+    this.authWsRelay = opts.authWsRelay || null;
     this.browser = opts.browser;
     this.sharedContext = opts.sharedContext || null; // non-null in Arche 3.2 shared-shard reuse mode!
     this.virtualStorage = Boolean(opts.virtualStorage || opts.sharedContext);
@@ -121,6 +123,10 @@ class TrueBlinkSession {
     this._msgQueue = Promise.resolve();
     this._dragAnchor = null;
     this.stats = { events: 0, totalUs: 0, maxUs: 0, batches: 0, bytesSent: 0, lastUs: 0, warmFreezes: 0, warmWakeMs: 0 };
+  }
+
+  get isAuthenticated() {
+    return Boolean(this._authHint || (this.credStore && (this.credStore.realToken || (this.credStore.cookies && this.credStore.cookies.size > 0))));
   }
 
   persistStateDebounced() {
@@ -293,12 +299,15 @@ class TrueBlinkSession {
         if (sameOrigin && (this.serverName || pinUpstream)) reqOpts.servername = this.serverName || u.hostname;
         if (sameOrigin && this.insecure) reqOpts.rejectUnauthorized = false;
       }
+      let settled = false;
+      const finish = (val) => { if (!settled) { settled = true; resolve(val); } };
       const req = mod.request(reqOpts, (res) => {
+        res.on('error', () => finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream stream error') }));
         // Follow 301/302/307/308 redirects cleanly inside upstreamFetch
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, u.href).href;
-          return resolve(this.upstreamFetch(nextUrl, res.statusCode === 303 ? 'GET' : method, headersObj, res.statusCode === 303 ? null : bodyBuf, redirectsLeft - 1));
+          return finish(this.upstreamFetch(nextUrl, res.statusCode === 303 ? 'GET' : method, headersObj, res.statusCode === 303 ? null : bodyBuf, redirectsLeft - 1));
         }
         const chunks = [];
         let totalBytes = 0;
@@ -308,13 +317,21 @@ class TrueBlinkSession {
           if (totalBytes > MAX_UPSTREAM_BODY_BYTES) {
             overflow = true;
             res.destroy();
-            return resolve({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream body too large') });
+            return finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream body too large') });
           }
           chunks.push(c);
         });
         res.on('end', () => {
-          if (overflow) return;
-          const rawBody = Buffer.concat(chunks);
+          if (overflow || settled) return;
+          let rawBody = Buffer.concat(chunks);
+          const ce = String(res.headers['content-encoding'] || '').trim().toLowerCase();
+          if (ce && rawBody.length) {
+            try {
+              if (ce.includes('gzip')) rawBody = zlib.gunzipSync(rawBody);
+              else if (ce.includes('br')) rawBody = zlib.brotliDecompressSync(rawBody);
+              else if (ce.includes('deflate')) rawBody = zlib.inflateSync(rawBody);
+            } catch (e) {}
+          }
           if (sameOrigin) {
             const sc = res.headers['set-cookie'];
             if (sc) {
@@ -363,11 +380,11 @@ class TrueBlinkSession {
           if (isStatic && res.statusCode === 200 && isCacheableStaticResponse(res.headers, finalBody.length)) {
             lruSet(sharedStaticCache, cacheKey, result, 600);
           }
-          resolve(result);
+          finish(result);
         });
       });
-      req.setTimeout(15000, () => req.destroy(new Error('upstream timeout')));
-      req.on('error', () => resolve({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream error') }));
+      req.setTimeout(12000, () => req.destroy(new Error('upstream timeout')));
+      req.on('error', () => finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream error') }));
       if (bodyBuf && bodyBuf.length) req.write(bodyBuf);
       req.end();
     });
@@ -436,10 +453,19 @@ class TrueBlinkSession {
       } else if (ev.name === '__archeStorage') {
         try {
           const s = JSON.parse(ev.payload);
-          this.credStore.storage = this.credStore.storage || {};
-          if (s.op === 'set') this.credStore.storage[s.k] = s.v;
-          else if (s.op === 'del') delete this.credStore.storage[s.k];
-          this.persistStateDebounced();
+          if (s.op === 'cookie_set' && s.k) {
+            if (!this.credStore.cookies) this.credStore.cookies = new Map();
+            this.credStore.cookies.set(String(s.k), String(s.v || ''));
+            this.persistStateDebounced();
+          } else if (s.op === 'cookie_del' && s.k) {
+            if (this.credStore.cookies) this.credStore.cookies.delete(String(s.k));
+            this.persistStateDebounced();
+          } else {
+            this.credStore.storage = this.credStore.storage || {};
+            if (s.op === 'set') this.credStore.storage[s.k] = s.v;
+            else if (s.op === 'del') delete this.credStore.storage[s.k];
+            this.persistStateDebounced();
+          }
         } catch (e) {}
       }
     });
@@ -453,6 +479,18 @@ class TrueBlinkSession {
     });
 
     // 3. Inject In-Blink Bridge BEFORE any origin JS runs!
+    const wsRelayPort = this.authWsRelay ? this.authWsRelay.getPort() : 0;
+    if (this.authWsRelay && !this.wsRelayKey) {
+      this.wsRelayKey = this.authWsRelay.registerSession({
+        origin: this.origin,
+        originHost: this.originObj.host,
+        credStore: this.credStore,
+        insecure: this.insecure,
+        upstreamHost: this.upstreamHost,
+        upstreamPort: this.upstreamPort,
+        serverName: this.serverName,
+      });
+    }
     const bridgeSrc = buildBlinkBridgeScript({
       origin: this.origin,
       useBeginFrameControl: this.useBeginFrameControl,
@@ -460,6 +498,8 @@ class TrueBlinkSession {
       virtualStorage: this.virtualStorage,
       sid: this.sid,
       assetPrefix: this.assetPrefix,
+      wsRelayPort,
+      wsRelayKey: this.wsRelayKey || '',
     });
     await this.cdp.send('Page.enable');
     await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: bridgeSrc });
@@ -473,9 +513,34 @@ class TrueBlinkSession {
       const cdp = this.cdp;
       if (!cdp) return;
       try {
-        // Native WebSocket upgrade pass-through (never pass forbidden Upgrade/Sec-WebSocket-* in Fetch.continueRequest!)
+        // Native WebSocket upgrade: relay same-origin authenticated WS through isolated AuthWsRelay; block external SSRF WS!
         const upgHdr = request.headers && (request.headers.Upgrade || request.headers.upgrade || '');
         if (resourceType === 'WebSocket' || /websocket/i.test(String(upgHdr))) {
+          let wsUrlObj = null;
+          try { wsUrlObj = new URL(request.url); } catch (e) {}
+          const sameWsHost = Boolean(wsUrlObj && wsUrlObj.host === this.originObj.host);
+          if (wsUrlObj && !sameWsHost && isBlockedExternalHost(wsUrlObj.hostname)) {
+            await cdp.send('Fetch.failRequest', { requestId, errorReason: 'AccessDenied' }).catch(() => {});
+            return;
+          }
+          if (this.authWsRelay && sameWsHost && this.credStore && ((this.credStore.cookies && this.credStore.cookies.size > 0) || this.credStore.realToken)) {
+            const protoRaw = request.headers && (request.headers['Sec-WebSocket-Protocol'] || request.headers['sec-websocket-protocol'] || '');
+            const protocols = protoRaw ? String(protoRaw).split(',').map((x) => x.trim()).filter(Boolean) : [];
+            const relayUrl = this.authWsRelay.registerUpgrade({
+              targetUrl: request.url,
+              origin: this.origin,
+              sameOrigin: true,
+              cookies: this.credStore.cookies,
+              realToken: this.credStore.realToken,
+              fakeToken: this.credStore.fakeToken,
+              protocols,
+              insecure: this.insecure,
+            });
+            if (relayUrl) {
+              await cdp.send('Fetch.continueRequest', { requestId, url: relayUrl }).catch(() => {});
+              return;
+            }
+          }
           await cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
           return;
         }
@@ -508,6 +573,10 @@ class TrueBlinkSession {
         const respHeaders = [];
         for (const [hk, hv] of Object.entries(up.headers || {})) {
           if (hv !== undefined && hv !== null) {
+            if (resourceType === 'Document' && hk.toLowerCase() === 'content-security-policy' && wsRelayPort > 0 && /connect-src\s+/i.test(String(hv))) {
+              respHeaders.push({ name: hk, value: String(hv).replace(/connect-src\s+/i, `connect-src ws://127.0.0.1:${wsRelayPort} `) });
+              continue;
+            }
             respHeaders.push({ name: hk, value: Array.isArray(hv) ? hv.join(', ') : String(hv) });
           }
         }
@@ -541,9 +610,9 @@ class TrueBlinkSession {
 
     // 5. Navigate real Blink to origin & wait for smart DOM settle (no fixed 550ms sleep!)
     await this.page.goto(this.origin + startPath, { waitUntil: 'domcontentloaded', timeout: 25000 });
-    if (this.closed) return;
+    if (this.closed) { await this._releaseContext(); return; }
     await this._waitSmartSettle(this.page, 320);
-    if (this.closed) return;
+    if (this.closed) { await this._releaseContext(); return; }
 
     // Restore any dehydrated form drafts & scroll position for this path before taking snapshot!
     const savedDraft = this.credStore && this.credStore.drafts ? this.credStore.drafts[startPath] : null;
@@ -554,6 +623,7 @@ class TrueBlinkSession {
 
     // Emit initial DOM + ShadowDOM + CSS-in-JS snapshot & start live MutationObserver
     this._initialStarted = true;
+    this.sendOps([[OP.META, { tabId: this.tabId }]]);
     await this.page.evaluate(() => {
       if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
     });
@@ -811,7 +881,7 @@ class TrueBlinkSession {
         await this.page.evaluate((nid, chk) => {
           if (window.__archeSetInput) window.__archeSetInput(nid, chk, true, true);
         }, Number(msg.nid), Boolean(msg.checked));
-      } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key') {
+      } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key' || msg.t === 'paste' || msg.t === 'dnd') {
         await this.page.evaluate((m) => { if (window.__archeDispatch) window.__archeDispatch(m); }, msg);
       } else if (msg.t === 'nav') {
         const targetPath = String(msg.path || '/');
@@ -840,6 +910,10 @@ class TrueBlinkSession {
     if (this.closed) return;
     this.closed = true;
     if (this._saveTimer) { clearTimeout(this._saveTimer); this._saveTimer = null; }
+    if (this.wsRelayKey && this.authWsRelay) {
+      this.authWsRelay.unregisterSession(this.wsRelayKey);
+      this.wsRelayKey = '';
+    }
     if (this.stateStore) {
       await this.stateStore.save(this.siteId, this.sid, this.credStore, this.lastPath).catch(() => {});
     }

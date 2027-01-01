@@ -1,0 +1,91 @@
+# Arche 3.4.1 Hardened Production Compose Overlay (Xuying + Arche)
+# Security & Ops Guarantees:
+#   - NO host network, NO host port 18210 exposure (internal bridge DNS only: arche-v3-blink:18210)
+#   - 3 distinct >=256-bit random secrets managed via read-only mounted secret files (0400/10042)
+#   - Non-root uid 10042 + cap_drop: [ALL] + no-new-privileges + seccomp-chromium.json
+#   - Built-in healthcheck, hard CPU/RAM/SHM/PID limits, and 1-command image rollback via ARCHE_IMAGE
+#
+# Usage (from DynamicDefend deployment/docker directory):
+#   docker compose -f docker-compose.yaml -f docker-compose.arche-sync.yaml up -d arche-v3-blink proxy-endpoint
+# Rollback:
+#   ARCHE_IMAGE=arche:v3.4.0-prod docker compose -f docker-compose.yaml -f docker-compose.arche-sync.yaml up -d arche-v3-blink
+
+services:
+  arche-v3-blink:
+    image: ${ARCHE_IMAGE:-arche:v3.4.1-prod}
+    container_name: arche-v3-blink
+    pull_policy: never
+    restart: unless-stopped
+    user: "10042:10042"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+      - /home/pptruser/.config:rw,nosuid,nodev,size=64m
+      - /home/pptruser/.pki:rw,nosuid,nodev,size=16m
+      - /home/pptruser/.local:rw,nosuid,nodev,size=32m
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_CHROOT
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=/opt/arche-v3/docker/seccomp-chromium.json
+    shm_size: 1g
+    mem_limit: 8g
+    cpus: "8.0"
+    pids_limit: 2048
+    expose:
+      - "18210"
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      SPLIT_PORT: "18210"
+      SPLIT_ORIGIN: "${ARCHE_DEFAULT_ORIGIN:-http://10.1.1.192}"
+      SPLIT_ISOLATION_MODE: "${SPLIT_ISOLATION_MODE:-iframe-mux}"
+      SPLIT_BROWSER_POOL: "${SPLIT_BROWSER_POOL:-4}"
+      SPLIT_SHARDS_PER_BROWSER: "${SPLIT_SHARDS_PER_BROWSER:-4}"
+      SPLIT_MUX_MAX_SLOTS: "${SPLIT_MUX_MAX_SLOTS:-100}"
+      SPLIT_MUX_HOSTS_PER_BROWSER: "${SPLIT_MUX_HOSTS_PER_BROWSER:-4}"
+      SPLIT_MAX_HOT_PER_USER: "${SPLIT_MAX_HOT_PER_USER:-3}"
+      SPLIT_REDIS_URL: "${SPLIT_REDIS_URL:-redis://redis:6379/2}"
+      SPLIT_KSM_PRELOAD: "/app-blink/native/libarche_ksm.so"
+      XDG_CONFIG_HOME: "/tmp/xdg-config"
+      XDG_CACHE_HOME: "/tmp/xdg-cache"
+      SPLIT_ADMIN_SECRET_FILE: "/run/secrets/arche_admin_secret"
+      SPLIT_COOKIE_SECRET_FILE: "/run/secrets/arche_cookie_secret"
+      SPLIT_STATE_ENC_SECRET_FILE: "/run/secrets/arche_state_enc_secret"
+    secrets:
+      - arche_admin_secret
+      - arche_cookie_secret
+      - arche_state_enc_secret
+    volumes:
+      - /sys/kernel/mm/ksm:/sys/kernel/mm/ksm:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18210/rbi/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+  proxy-endpoint:
+    depends_on:
+      arche-v3-blink:
+        condition: service_healthy
+    env_file:
+      - /opt/arche-v3/secrets/proxy-arche.env
+    environment:
+      DD_RBI_ARCH: "arche-v3-blink:18210"
+
+secrets:
+  arche_admin_secret:
+    file: /opt/arche-v3/secrets/admin.key
+  arche_cookie_secret:
+    file: /opt/arche-v3/secrets/cookie.key
+  arche_state_enc_secret:
+    file: /opt/arche-v3/secrets/state_enc.key

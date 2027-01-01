@@ -12,6 +12,7 @@
 
 const http = require('node:http');
 const https = require('node:https');
+const zlib = require('node:zlib');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -32,14 +33,24 @@ const { createStateStore } = require('./lib/state-store');
 const { createDosGuard } = require('./lib/dos-guard');
 const { SAFE_ASSET_EXT } = require('./lib/protocol');
 const { createPhantomEngine } = require('./lib/phantom');
-const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet } = require('./lib/net-guard');
+const { createAuthWsRelay } = require('./lib/ws-relay');
+const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet, isCacheableStaticResponse } = require('./lib/net-guard');
+const authWsRelay = createAuthWsRelay();
+
+function readSecretEnv(name) {
+  const filePath = String(process.env[name + '_FILE'] || '').trim();
+  if (filePath) {
+    try { return fs.readFileSync(filePath, 'utf8').trim(); } catch (e) {}
+  }
+  return String(process.env[name] || '').trim();
+}
 
 const STRICT_MULTI_SITE = process.env.SPLIT_MULTI_SITE_STRICT === '1';
 const TRUST_PROXY_HEADERS = process.env.SPLIT_TRUST_PROXY_HEADERS !== '0';
 const DEFAULT_ORIGIN = String(process.env.SPLIT_ORIGIN || (STRICT_MULTI_SITE ? '' : 'http://10.1.1.192')).replace(/\/+$/, '');
 const PORT = Number(process.env.SPLIT_PORT || 18210);
 const BIND = process.env.SPLIT_BIND || '0.0.0.0';
-const ADMIN_SECRET = String(process.env.SPLIT_ADMIN_SECRET || process.env.DD_RBI_ARCH_ADMIN_SECRET || '').trim();
+const ADMIN_SECRET = readSecretEnv('SPLIT_ADMIN_SECRET') || readSecretEnv('DD_RBI_ARCH_ADMIN_SECRET');
 const ASSET_PREFIX = String(process.env.SPLIT_ASSET_PREFIX || '/rbi').replace(/\/+$/, '');
 const REDIS_URL = String(process.env.SPLIT_REDIS_URL || '').trim();
 const REDIS_TTL_SEC = Number(process.env.SPLIT_REDIS_TTL_SEC || 7200);
@@ -49,7 +60,7 @@ const PHANTOM_AI_SHIELD = process.env.SPLIT_PHANTOM_AI_SHIELD !== '0';
 const WAF_RISK_SHIELD_THRESHOLD = Number(process.env.SPLIT_WAF_RISK_THRESHOLD || 50);
 const WAF_ALERT_WEBHOOK = String(process.env.SPLIT_WAF_ALERT_WEBHOOK || '');
 const STATIC_SNAPSHOT_TTL_MS = Number(process.env.SPLIT_STATIC_TTL_MS || 60000);
-const PHANTOM_SECRET = process.env.SPLIT_SECRET || crypto.randomBytes(24).toString('hex');
+const PHANTOM_SECRET = readSecretEnv('SPLIT_SECRET') || crypto.randomBytes(24).toString('hex');
 const WARM_FREEZE_MS = Number(process.env.SPLIT_WARM_FREEZE_MS || 45000);
 const COLD_HIBERNATE_MS = Number(process.env.SPLIT_COLD_HIBERNATE_MS || 300000);
 const BG_WARM_MS = Number(process.env.SPLIT_BG_WARM_MS || 3000);
@@ -93,13 +104,26 @@ const WAKE_BURST_IP = Number(process.env.SPLIT_WAKE_BURST_IP || 16);
 const WAKE_PER_MIN_IP = Number(process.env.SPLIT_WAKE_PER_MIN_IP || 30);
 const AUTH_POOL_RESERVE_RATIO = Number(process.env.SPLIT_AUTH_POOL_RESERVE || 0.80);
 const MAX_ANON_HOT_PER_IP = Number(process.env.SPLIT_MAX_ANON_HOT_PER_IP || 8);
-const COOKIE_SECRET = String(process.env.SPLIT_COOKIE_SECRET || ADMIN_SECRET || PHANTOM_SECRET);
-const STATE_ENC_SECRET = String(process.env.SPLIT_STATE_ENC_SECRET || process.env.SPLIT_COOKIE_SECRET || ADMIN_SECRET || '');
+const COOKIE_SECRET = readSecretEnv('SPLIT_COOKIE_SECRET') || ADMIN_SECRET || PHANTOM_SECRET;
+const STATE_ENC_SECRET = readSecretEnv('SPLIT_STATE_ENC_SECRET') || readSecretEnv('SPLIT_COOKIE_SECRET') || ADMIN_SECRET || '';
+const SECRETS_SEPARATED = Boolean(
+  ADMIN_SECRET && COOKIE_SECRET && STATE_ENC_SECRET &&
+  ADMIN_SECRET !== COOKIE_SECRET &&
+  ADMIN_SECRET !== STATE_ENC_SECRET &&
+  COOKIE_SECRET !== STATE_ENC_SECRET
+);
+const SECRETS_STRONG = Boolean(
+  SECRETS_SEPARATED &&
+  ADMIN_SECRET.length >= 32 &&
+  COOKIE_SECRET.length >= 32 &&
+  STATE_ENC_SECRET.length >= 32
+);
 const DROP_WS_ON_COLD = process.env.SPLIT_DROP_WS_ON_COLD !== '0';
 const USE_BEGIN_FRAME_CONTROL = process.env.SPLIT_BEGIN_FRAME !== '0';
 const USE_V8_LITE_MODE = process.env.SPLIT_V8_LITE !== '0';
 const CHROME_NO_SANDBOX = process.env.SPLIT_CHROME_NO_SANDBOX === '1';
 const KSM_PRELOAD_PATH = process.env.SPLIT_KSM_PRELOAD || '';
+const DOWNLOAD_POLICY = String(process.env.SPLIT_DOWNLOAD_POLICY || 'allow').trim().toLowerCase(); // 'allow' | 'block'
 const CHROME_EXECUTABLE_PATH = (() => {
   if (process.env.SPLIT_CHROME_EXECUTABLE_PATH) return process.env.SPLIT_CHROME_EXECUTABLE_PATH;
   if (!usingPuppeteerCore) return '';
@@ -137,6 +161,7 @@ const CLIENT_JS = fs.readFileSync(path.join(__dirname, 'public', 'split-client.j
 const LAZY_JS = fs.readFileSync(path.join(__dirname, 'public', 'l0-lazy.js'));
 
 const sessionByKey = new Map(); // `${siteId}:${sid}` -> latest active session
+const sessionByTabId = new Map(); // tabId -> exact tab session (prevents multi-tab upload misrouting!)
 const activeSessions = new Set();
 const pendingDownloads = new Map();
 const assetCache = new Map();
@@ -150,9 +175,26 @@ const serverStats = {
   sameUserAffinityHits: 0, draftsPreserved: 0, draftsRestored: 0,
 };
 
+function isLoopbackReq(req) {
+  const remote = String((req && req.socket && req.socket.remoteAddress) || '');
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+
+function hasProxyForwardHeaders(req) {
+  const h = req && req.headers;
+  if (!h) return false;
+  return Boolean(
+    h['x-forwarded-for'] || h['x-real-ip'] ||
+    h['x-rbi-client-ip'] || h['x-rbi-host'] || h['x-rbi-site'] ||
+    h['x-rbi-origin'] || h['x-rbi-upstream'] || h['x-rbi-server-name'] ||
+    h['x-rbi-risk-level'] || h['x-waf-action']
+  );
+}
+
 function checkAdminSecret(req) {
-  if (!ADMIN_SECRET) return true;
-  const provided = String(req.headers['x-admin-secret'] || '').trim();
+  if (hasProxyForwardHeaders(req)) return false;
+  if (!ADMIN_SECRET) return isLoopbackReq(req);
+  const provided = String((req && req.headers && req.headers['x-admin-secret']) || '').trim();
   const a = Buffer.from(ADMIN_SECRET, 'utf8');
   const b = Buffer.from(provided, 'utf8');
   if (a.length !== b.length) return false;
@@ -169,10 +211,8 @@ function checkInternalAccess(req) {
     if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
     return false;
   }
-  const hasProxyFwd = Boolean(req && req.headers && (req.headers['x-forwarded-for'] || req.headers['x-rbi-client-ip'] || req.headers['x-rbi-host'] || req.headers['x-rbi-site']));
-  if (hasProxyFwd) return false;
-  const remote = String((req && req.socket && req.socket.remoteAddress) || '');
-  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (hasProxyForwardHeaders(req)) return false;
+  return isLoopbackReq(req);
 }
 
 function readJsonBody(req, maxBytes = 256 * 1024) {
@@ -376,6 +416,7 @@ async function launchRasterlessBrowser(idx) {
     '--disable-default-apps',
     '--no-first-run',
     '--no-default-browser-check',
+    '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
     '--disable-features=BackForwardCache,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks,Translate,MediaRouter,OptimizationHints,PaintHolding',
     '--js-flags=' + jsFlags,
   ];
@@ -498,6 +539,33 @@ function pickMuxHost(site, sid) {
 
   const slot = pickBrowserSlot();
   if (!slot) return bestHost ? { slot: bestSlot, host: bestHost } : null;
+
+  // Multi-site idle IframeMuxHost LRU eviction: prevents unbounded BrowserContext growth
+  // when hosting 50~1000 distinct origins on one Arche instance!
+  const maxTotalHostsPerBrowser = Math.max(8, MUX_HOSTS_PER_BROWSER * 3);
+  let allIdle = [];
+  let totalOnSlot = 0;
+  for (const [k, arr] of slot.muxHosts.entries()) {
+    totalOnSlot += arr.length;
+    for (const h of arr) {
+      if (!h.recycling && h.activeCount === 0) allIdle.push({ key: k, host: h });
+    }
+  }
+  if (totalOnSlot >= maxTotalHostsPerBrowser && allIdle.length > 0) {
+    allIdle.sort((a, b) => (a.host.lastUsedAt || 0) - (b.host.lastUsedAt || 0));
+    const evictCount = Math.min(allIdle.length, (totalOnSlot - maxTotalHostsPerBrowser) + 2);
+    for (let ei = 0; ei < evictCount; ei++) {
+      const vic = allIdle[ei];
+      const arr = slot.muxHosts.get(vic.key);
+      if (arr) {
+        const idx = arr.indexOf(vic.host);
+        if (idx >= 0) arr.splice(idx, 1);
+        if (arr.length === 0) slot.muxHosts.delete(vic.key);
+      }
+      vic.host.destroy().catch(() => {});
+    }
+  }
+
   let list = slot.muxHosts.get(hostKey);
   if (!list) { list = []; slot.muxHosts.set(hostKey, list); }
   if (list.length >= MUX_HOSTS_PER_BROWSER && bestHost) {
@@ -514,6 +582,7 @@ function pickMuxHost(site, sid) {
     useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
     assetPrefix: ASSET_PREFIX,
     maxSlots: MUX_MAX_SLOTS,
+    authWsRelay,
   });
   list.push(host);
   return { slot, host };
@@ -525,8 +594,18 @@ function parseSid(cookieHdr) {
   return parsed.tampered ? '' : parsed.sid;
 }
 
-function makeSignedSidCookieHeader(cookieVal) {
-  return `split_sid=${cookieVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`;
+const COOKIE_SECURE_FORCE = process.env.SPLIT_COOKIE_SECURE === '1';
+
+function isHttpsReq(req) {
+  if (COOKIE_SECURE_FORCE) return true;
+  if (!req) return false;
+  if (req.socket && req.socket.encrypted) return true;
+  const xfp = String((req.headers && (req.headers['x-forwarded-proto'] || req.headers['x-rbi-proto'])) || '').toLowerCase();
+  return xfp.split(',')[0].trim() === 'https';
+}
+
+function makeSignedSidCookieHeader(cookieVal, req) {
+  return `split_sid=${cookieVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${isHttpsReq(req) ? '; Secure' : ''}`;
 }
 
 // 3-Tier Adaptive Thermal Sweeper + Background Tab Fast Dehydration (3s Warm / 15s Cold + Idle-WS-Drop!)
@@ -621,11 +700,13 @@ function sniffSafeAssetMime(buf, ext) {
   if (buf.length >= 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
   if (buf.length >= 4 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
   if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp' && /^(?:avif|avis|mif1|heic|heix)$/i.test(buf.toString('ascii', 8, 12))) return 'image/avif';
   if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && (buf[2] === 0x01 || buf[2] === 0x02) && buf[3] === 0x00) return 'image/x-icon';
   if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4D) return 'image/bmp';
   if (buf.length >= 4 && buf.toString('ascii', 0, 4) === 'wOF2') return 'font/woff2';
   if (buf.length >= 4 && buf.toString('ascii', 0, 4) === 'wOFF') return 'font/woff';
   if (buf.length >= 4 && ((buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) || buf.toString('ascii', 0, 4) === 'OTTO')) return 'font/ttf';
+  if (ext === '.eot' && buf.length >= 36 && buf[34] === 0x4C && buf[35] === 0x50) return 'application/vnd.ms-fontobject';
   const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart();
   if ((head.startsWith('<svg') || (head.startsWith('<?xml') && /<svg[\s>]/i.test(head))) && !/<script\b/i.test(buf.toString('utf8'))) {
     return 'image/svg+xml';
@@ -636,7 +717,7 @@ function sniffSafeAssetMime(buf, ext) {
   return '';
 }
 
-function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, isFavicon = false, site = null) {
+function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, isFavicon = false, site = null, noRefererRetry = false) {
   const effSite = site || siteRegistry.resolveForRequest(req);
   if (!effSite) {
     serverStats.sitesMisdirected421++;
@@ -659,8 +740,9 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
   }
   const sid = parseSid(req.headers.cookie);
   const cred = (!isExternal && sid) ? stateStore.getSync(effSite.id, sid) : null;
+  const hasAuthCreds = Boolean(!isExternal && cred && ((cred.cookies && cred.cookies.size > 0) || cred.realToken));
   const cacheKey = isExternal ? targetUrl.href : `${effSite.id}:${targetUrl.href}`;
-  const cached = assetCache.get(cacheKey);
+  const cached = !hasAuthCreds ? assetCache.get(cacheKey) : null;
   if (cached && (Date.now() - cached.at) < 300000) {
     serverStats.assetsServed++;
     res.writeHead(cached.status, {
@@ -671,12 +753,15 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     });
     return res.end(cached.body);
   }
+  const acceptHdr = ext === '.css'
+    ? 'text/css,*/*;q=0.1'
+    : 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8';
   const reqHeaders = {
-    accept: '*/*',
-    'accept-encoding': 'identity',
-    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    referer: effSite.origin + '/',
+    accept: acceptHdr,
+    'accept-encoding': 'gzip, deflate, br',
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36',
   };
+  if (!noRefererRetry) reqHeaders.referer = effSite.origin + '/';
   if (cred && cred.cookies && cred.cookies.size > 0) {
     reqHeaders.cookie = [...cred.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
   }
@@ -699,13 +784,18 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     if (effSite.insecure) reqOpts.rejectUnauthorized = false;
   }
   const upReq = mod.request(reqOpts, (upRes) => {
+    upRes.on('error', () => { if (!res.headersSent) { res.writeHead(isFavicon ? 204 : 502); res.end(isFavicon ? '' : 'upstream stream error'); } });
     if ([301, 302, 303, 307, 308].includes(upRes.statusCode) && upRes.headers.location && redirectsLeft > 0) {
       upRes.resume();
       const nextUrl = new URL(upRes.headers.location, targetUrl.href);
       const nextIsExt = nextUrl.origin !== effSite.originUrl.origin;
-      return proxySafeAsset(req, res, nextIsExt ? nextUrl.href : (nextUrl.pathname + nextUrl.search), nextIsExt, redirectsLeft - 1, isFavicon, effSite);
+      return proxySafeAsset(req, res, nextIsExt ? nextUrl.href : (nextUrl.pathname + nextUrl.search), nextIsExt, redirectsLeft - 1, isFavicon, effSite, noRefererRetry);
     }
     const status = upRes.statusCode || 200;
+    if (status === 403 && isExternal && !noRefererRetry) {
+      upRes.resume();
+      return proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft, isFavicon, effSite, true);
+    }
     if (status >= 400) {
       upRes.resume();
       if (isFavicon) {
@@ -746,6 +836,14 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     upRes.on('end', () => {
       if (tooLarge) return;
       let out = Buffer.concat(chunks);
+      const ce = String(upRes.headers['content-encoding'] || '').trim().toLowerCase();
+      if (ce && out.length) {
+        try {
+          if (ce.includes('gzip')) out = zlib.gunzipSync(out);
+          else if (ce.includes('br')) out = zlib.brotliDecompressSync(out);
+          else if (ce.includes('deflate')) out = zlib.inflateSync(out);
+        } catch (e) {}
+      }
       let ct = rawCt;
       let mime = rawMime;
       if (!isDirectlySafeMime) {
@@ -783,17 +881,25 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
         css = css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (m, q, p) => `url(${q}${rewriteCssRef(p)}${q})`);
         css = css.replace(/@import\s+(['"])([^'"]+)\1/gi, (m, q, p) => `@import ${q}${rewriteCssRef(p)}${q}`);
         if (PHANTOM_ON) {
+          const ffBlocks = [];
+          css = css.replace(/@font-face\s*\{[^}]*\}/gi, (m) => { ffBlocks.push(m); return `__ARCHE_FF_${ffBlocks.length - 1}__`; });
           css = css.replace(/(font-family\s*:\s*)([^;{}]+)/gi, (m, pfx, val) => (val.includes('XyPh') ? m : `${pfx}'XyPh',${val}`));
+          css = css.replace(/(\bfont\s*:\s*[^;{}]*?\b\d+(?:\.\d+)?(?:px|pt|em|rem|%|vw|vh|ex|ch)(?:\s*\/\s*[\d.a-z%]+)?\s+)([^;{}]+)/gi, (m, pfx, val) => (val.includes('XyPh') ? m : `${pfx}'XyPh',${val}`));
+          if (ffBlocks.length) css = css.replace(/__ARCHE_FF_(\d+)__/g, (_, i) => ffBlocks[Number(i)]);
         }
         out = Buffer.from(css, 'utf8');
       }
-      if (status === 200 && out.length <= 2 * 1024 * 1024) {
+      const upCc = String(upRes.headers['cache-control'] || '').toLowerCase();
+      const canShareAsset = status === 200
+        && isCacheableStaticResponse(upRes.headers, out.length, 2 * 1024 * 1024)
+        && (!hasAuthCreds || upCc.includes('public'));
+      if (canShareAsset) {
         lruSet(assetCache, cacheKey, { status, contentType: ct, body: out, at: Date.now() }, 400);
       }
       res.writeHead(status, {
         'content-type': ct,
         'content-length': out.length,
-        'cache-control': 'public, max-age=3600',
+        'cache-control': canShareAsset ? 'public, max-age=3600' : 'private, no-store',
         'x-content-type-options': 'nosniff',
       });
       res.end(out);
@@ -884,6 +990,8 @@ function getStats() {
     sameUserAffinityHits: serverStats.sameUserAffinityHits,
     draftsPreserved: serverStats.draftsPreserved,
     draftsRestored: serverStats.draftsRestored,
+    secretsSeparated: SECRETS_SEPARATED,
+    secretsStrong: SECRETS_STRONG,
     dosGuard: dosGuard.stats(),
   };
 }
@@ -954,10 +1062,14 @@ const server = http.createServer((req, res) => {
     }, null, 2));
   }
 
-  // Xuying Native Multi-Site Dynamic Registration Admin API: GET / POST / DELETE /rbi/admin/sites
-  if (p === '/rbi/admin/sites' || p.startsWith('/rbi/admin/sites/')) {
+  // Xuying Native Multi-Site Dynamic Registration Admin API: /rbi/admin/* (INTERNAL ONLY — NEVER externally reachable!)
+  if (p === '/rbi/admin' || p.startsWith('/rbi/admin/')) {
+    if (hasProxyForwardHeaders(req)) {
+      res.writeHead(403, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ ok: false, error: 'forbidden' }));
+    }
     if (!checkAdminSecret(req)) {
-      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
+      res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
       return res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
     }
     if (req.method === 'GET' && p === '/rbi/admin/sites') {
@@ -982,8 +1094,8 @@ const server = http.createServer((req, res) => {
       res.writeHead(removed ? 200 : 404, { 'content-type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ ok: removed, id: targetId }));
     }
-    res.writeHead(405, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(JSON.stringify({ ok: false, error: 'method not allowed' }));
+    res.writeHead(p === '/rbi/admin/sites' ? 405 : 404, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({ ok: false, error: p === '/rbi/admin/sites' ? 'method not allowed' : 'not found' }));
   }
 
   if (p === '/metrics') {
@@ -1044,7 +1156,7 @@ const server = http.createServer((req, res) => {
         'x-content-type-options': 'nosniff',
         'x-arche-tier': 'L0-static-clean',
       };
-      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
+      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
     }).catch((err) => {
@@ -1056,8 +1168,7 @@ const server = http.createServer((req, res) => {
 
   if ((p === '/split/upload' || p === '/rbi/upload') && req.method === 'POST') {
     const sid = parseSid(req.headers.cookie);
-    const sess = sessionByKey.get(`${site.id}:${sid}`);
-    if (!sess) { res.writeHead(404); return res.end('no session'); }
+    if (!sid) { res.writeHead(403); return res.end('unauthorized'); }
     const chunks = [];
     let total = 0;
     let rejected = false;
@@ -1078,6 +1189,19 @@ const server = http.createServer((req, res) => {
       if (rejected) return;
       try {
         const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        let sess = null;
+        if (j.tabId) {
+          const cand = sessionByTabId.get(String(j.tabId));
+          if (!cand || cand.closed || cand.sid !== sid || cand.siteId !== site.id) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ ok: false, error: 'tab_mismatch' }));
+          }
+          sess = cand;
+        } else {
+          const fallback = sessionByKey.get(`${site.id}:${sid}`);
+          if (fallback && !fallback.closed) sess = fallback;
+        }
+        if (!sess) { res.writeHead(404); return res.end('no session'); }
         const files = (j.files || []).map((f) => ({ name: f.name, body: Buffer.from(f.b64 || '', 'base64') }));
         const ok = await sess.handleFileUpload(j.inputNid, files);
         if (ok) serverStats.uploadsTotal++;
@@ -1090,6 +1214,10 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (p === '/split/download' || p === '/rbi/download') {
+    if (DOWNLOAD_POLICY === 'block') {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('Blocked by Arche 3.4 download policy');
+    }
     const sid = parseSid(req.headers.cookie);
     const tok = String(u.searchParams.get('token') || '');
     const rec = pendingDownloads.get(tok);
@@ -1155,7 +1283,7 @@ const server = http.createServer((req, res) => {
         'x-content-type-options': 'nosniff',
         'x-arche-tier': 'L0-static-clean',
       };
-      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
+      if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
     }).catch(() => {
@@ -1175,7 +1303,7 @@ const server = http.createServer((req, res) => {
     const minted = dosGuard.mintSignedSid();
     sid = minted.sid;
     setCookieVal = minted.cookieValue;
-    hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal);
+    hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
   }
   const wsTicket = dosGuard.mintWsTicket(sid, site.id, clientIp);
   res.writeHead(200, hdrs);
@@ -1413,12 +1541,14 @@ server.on('upgrade', (req, socket, head) => {
         sharedContext: shard ? shard.ctx : null,
         virtualStorage: Boolean(shard),
         useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
+        authWsRelay,
       }));
     }
 
     const sessKey = `${site.id}:${sid}`;
     activeSessions.add(sess);
     sessionByKey.set(sessKey, sess);
+    sessionByTabId.set(tabId, sess);
 
     ws.on('message', (raw) => {
       let msg = null;
@@ -1443,7 +1573,13 @@ server.on('upgrade', (req, socket, head) => {
         }
       }
       activeSessions.delete(sess);
-      if (sessionByKey.get(sessKey) === sess) sessionByKey.delete(sessKey);
+      sessionByTabId.delete(tabId);
+      if (sessionByKey.get(sessKey) === sess) {
+        // Re-point sessionByKey to another live tab of this same user if one exists!
+        const sibling = [...activeSessions].find((s) => !s.closed && s.siteId === site.id && s.sid === sid);
+        if (sibling) sessionByKey.set(sessKey, sibling);
+        else sessionByKey.delete(sessKey);
+      }
       sess.close().then(async () => {
         if (shard && shard.active === 0 && shard.peakActive >= 4 && !shard.recycling && slot.browser && slot.browser.connected) {
           shard.recycling = true;
@@ -1490,18 +1626,29 @@ async function gracefulShutdown(sig) {
     }
     await Promise.allSettled(flushes);
     await Promise.allSettled(pool.map((slot) => (slot && slot.browser ? slot.browser.close().catch(() => {}) : Promise.resolve())));
+    authWsRelay.close();
     stateStore.close();
   } catch (e) {}
   process.exit(0);
 }
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('uncaughtException', (err) => {
+  console.error('[arche-3.4] uncaughtException (contained):', err && err.message || err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[arche-3.4] unhandledRejection (contained):', err && err.message || err);
+});
 
 (async () => {
+  await authWsRelay.start().catch(() => {});
   for (let i = 0; i < BROWSER_POOL_SIZE; i++) {
     pool.push(await launchRasterlessBrowser(i));
   }
   server.listen(PORT, BIND, () => {
-    console.log(`[arche-3.3-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)})`);
+    console.log(`[arche-3.4.1-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)}, secretsSeparated=${SECRETS_SEPARATED}, secretsStrong=${SECRETS_STRONG})`);
+    if (ADMIN_SECRET && !SECRETS_STRONG) {
+      console.warn('[arche-security] WARNING: configure 3 distinct >=32-char random secrets via SPLIT_ADMIN_SECRET_FILE, SPLIT_COOKIE_SECRET_FILE, and SPLIT_STATE_ENC_SECRET_FILE');
+    }
   });
 })().catch((e) => { console.error(e); process.exit(1); });

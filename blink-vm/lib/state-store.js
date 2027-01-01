@@ -224,6 +224,7 @@ function createStateStore(opts) {
 
   async function load(siteId, sid) {
     const k = makeKey(siteId, sid);
+    const existing = localMap.get(k);
     if (redis) {
       try {
         const raw = await redis.cmd(['GET', k]);
@@ -231,6 +232,19 @@ function createStateStore(opts) {
           stats.redisHits++;
           const plain = decryptPayload(raw, encKey);
           const hydrated = hydrateCred(plain);
+          if (existing) {
+            // Merge IN-PLACE so multiple live tabs of the same (siteId, sid) share ONE canonical credStore reference!
+            if (hydrated.realToken && !existing.realToken) existing.realToken = hydrated.realToken;
+            if (hydrated.fakeToken && !existing.fakeToken) existing.fakeToken = hydrated.fakeToken;
+            for (const [ck, cv] of hydrated.cookies.entries()) {
+              if (!existing.cookies.has(ck)) existing.cookies.set(ck, cv);
+            }
+            existing.storage = Object.assign({}, hydrated.storage, existing.storage || {});
+            existing.drafts = Object.assign({}, hydrated.drafts, existing.drafts || {});
+            if (!existing.lastPath || existing.lastPath === '/') existing.lastPath = hydrated.lastPath || '/';
+            existing.at = Date.now();
+            return existing;
+          }
           localMap.set(k, hydrated);
           return hydrated;
         }
