@@ -96,6 +96,7 @@ function createSiteRegistry(opts) {
       serverName: String(spec.serverName || '').trim(),
       insecure: Boolean(spec.insecure),
       uxMode: String(spec.uxMode || 'universal'),
+      l0LazyPublic: Boolean(spec.l0LazyPublic),
       updatedAt: Date.now(),
     };
     byId.set(id, rec);
@@ -128,6 +129,7 @@ function createSiteRegistry(opts) {
       serverName: s.serverName,
       insecure: s.insecure,
       uxMode: s.uxMode,
+      l0LazyPublic: Boolean(s.l0LazyPublic),
       updatedAt: s.updatedAt,
     }));
   }

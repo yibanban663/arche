@@ -817,6 +817,7 @@ class TrueBlinkSession {
       }
       return;
     }
+    if (msg.t === 'scroll' && this.state !== 'hot') return;
     if (msg.t !== 'scroll') this.lastActivityAt = Date.now();
 
     if (this.state === 'warm') {

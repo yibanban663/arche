@@ -30,12 +30,19 @@
 
   function buildHint(el, action) {
     if (!el) return null;
-    var h = { action: action || 'click', tag: el.tagName || '' };
+    var tag = el.tagName || '';
+    var h = { action: action || 'click', tag: tag };
     if (el.id) h.id = String(el.id);
     else if (el.name) h.name = String(el.name);
     if (el.type) h.type = String(el.type);
     var txt = String(el.textContent || '').trim();
     if (txt && txt.length <= 64) h.text = txt;
+    try {
+      var list = document.querySelectorAll(tag);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] === el) { h.idx = i; break; }
+      }
+    } catch (e) {}
     return h;
   }
 
@@ -45,6 +52,13 @@
     if (!t || !t.closest) return;
     var interactive = t.closest('button, input, select, textarea, [role="button"], [role="tab"], form, a[href]');
     if (!interactive) return;
+    // Allow immediate 0ms local focus & typing in text inputs/textareas/selects while upgrading in background!
+    var tag = interactive.tagName;
+    var itype = tag === 'INPUT' ? String(interactive.type || 'text').toLowerCase() : '';
+    if (tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && itype !== 'submit' && itype !== 'button' && itype !== 'reset' && itype !== 'image')) {
+      upgradeToLiveBlink(interactive, buildHint(interactive, 'focus'));
+      return;
+    }
     var a = t.closest('a[href]');
     if (a) {
       var href = String(a.getAttribute('href') || '').trim();

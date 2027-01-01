@@ -55,18 +55,19 @@ const ASSET_PREFIX = String(process.env.SPLIT_ASSET_PREFIX || '/rbi').replace(/\
 const REDIS_URL = String(process.env.SPLIT_REDIS_URL || '').trim();
 const REDIS_TTL_SEC = Number(process.env.SPLIT_REDIS_TTL_SEC || 7200);
 const L0_LAZY_PUBLIC = process.env.SPLIT_L0_LAZY_PUBLIC === '1';
+const CLIENT_OFFLOAD = process.env.SPLIT_CLIENT_OFFLOAD === '1';
 const PHANTOM_ON = process.env.SPLIT_PHANTOM_DOM !== '0';
 const PHANTOM_AI_SHIELD = process.env.SPLIT_PHANTOM_AI_SHIELD !== '0';
 const WAF_RISK_SHIELD_THRESHOLD = Number(process.env.SPLIT_WAF_RISK_THRESHOLD || 50);
 const WAF_ALERT_WEBHOOK = String(process.env.SPLIT_WAF_ALERT_WEBHOOK || '');
 const STATIC_SNAPSHOT_TTL_MS = Number(process.env.SPLIT_STATIC_TTL_MS || 60000);
 const PHANTOM_SECRET = readSecretEnv('SPLIT_SECRET') || crypto.randomBytes(24).toString('hex');
-const WARM_FREEZE_MS = Number(process.env.SPLIT_WARM_FREEZE_MS || 45000);
-const COLD_HIBERNATE_MS = Number(process.env.SPLIT_COLD_HIBERNATE_MS || 300000);
+const WARM_FREEZE_MS = Number(process.env.SPLIT_WARM_FREEZE_MS || (CLIENT_OFFLOAD ? 25000 : 45000));
+const COLD_HIBERNATE_MS = Number(process.env.SPLIT_COLD_HIBERNATE_MS || (CLIENT_OFFLOAD ? 60000 : 300000));
 const BG_WARM_MS = Number(process.env.SPLIT_BG_WARM_MS || 3000);
 const BG_COLD_MS = Number(process.env.SPLIT_BG_COLD_MS || 15000);
 const PRESSURE_WARM_MS = Number(process.env.SPLIT_PRESSURE_WARM_MS || 15000);
-const PRESSURE_COLD_MS = Number(process.env.SPLIT_PRESSURE_COLD_MS || 90000);
+const PRESSURE_COLD_MS = Number(process.env.SPLIT_PRESSURE_COLD_MS || (CLIENT_OFFLOAD ? 25000 : 90000));
 const IDLE_MUX_HOST_MS = Number(process.env.SPLIT_IDLE_MUX_HOST_MS || 60000);
 const PRESSURE_IDLE_MUX_HOST_MS = Number(process.env.SPLIT_PRESSURE_IDLE_MUX_HOST_MS || 15000);
 function detectContainerMemoryMB() {
@@ -269,7 +270,7 @@ function recordSecurityAlert(alert) {
 }
 
 // L0 Zero-WS / Zero-Renderer Static Clean Snapshot Generator (with optional /rbi-lazy.js on-demand upgrade!)
-async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade = true) {
+async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade = true, wsTicket = '') {
   const cleanPath = (typeof targetPath === 'string' && targetPath.startsWith('/') && !targetPath.startsWith('//')) ? targetPath : '/';
   const cacheKey = `${site.id}:${cleanPath}`;
   const cached = staticSnapshotCache.get(cacheKey);
@@ -293,7 +294,13 @@ async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade =
             rq.continue().catch(() => {});
           });
           await page.goto(site.origin + cleanPath, { waitUntil: 'domcontentloaded', timeout: 20000 });
-          await new Promise((r) => setTimeout(r, 320));
+          // Wait for React/Vue SPA hydration instead of blind short sleep so L0 snapshot is never an empty root!
+          await page.waitForFunction(() => {
+            const b = document.body;
+            if (!b) return false;
+            return (b.innerText || '').trim().length >= 8 || b.querySelectorAll('input,button,a[href],form,table').length >= 2;
+          }, { timeout: 2500 }).catch(() => {});
+          await new Promise((r) => setTimeout(r, 180));
           const rendered = await page.evaluate((originStr, assetPrefix) => {
             const o = new URL(originStr);
             const mPfx = (assetPrefix || '/rbi') + '/m';
@@ -350,6 +357,9 @@ async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade =
     const c = phantomEngine.getSessionCipher(sid);
     injectTags += `<style data-split-shell="1" data-xuying-l0="1">@font-face{font-family:'${c.family}';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}@font-face{font-family:'XyPh';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}body{font-family:'${c.family}','XyPh',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}</style>`;
     outHtml = phantomEngine.encodeTextNodes(outHtml, c.perm);
+  }
+  if (wsTicket) {
+    injectTags += `<meta name="arche-ws-ticket" content="${String(wsTicket).replace(/[^a-zA-Z0-9._-]/g, '')}" data-split-shell="1">`;
   }
   if (withLazyUpgrade) {
     injectTags += '<script src="/rbi-lazy.js" defer data-split-shell="1"></script>';
@@ -951,9 +961,19 @@ function getStats() {
     totalUs += s.stats.totalUs;
   }
   let muxHostsTotal = 0;
+  let hostBatchesDispatched = 0;
+  let hostBatchEventsTotal = 0;
   for (const slot of pool) {
     if (!slot || !slot.muxHosts) continue;
-    for (const list of slot.muxHosts.values()) muxHostsTotal += list.length;
+    for (const list of slot.muxHosts.values()) {
+      muxHostsTotal += list.length;
+      for (const h of list) {
+        if (h && h.batchStats) {
+          hostBatchesDispatched += h.batchStats.batchesDispatched || 0;
+          hostBatchEventsTotal += h.batchStats.eventsBatched || 0;
+        }
+      }
+    }
   }
   const modeLabel = ISOLATION_MODE === 'iframe-mux'
     ? 'Iframe-Mux 3.3 (Host Reuse + Auto-Fallback)'
@@ -968,6 +988,12 @@ function getStats() {
     sitesMisdirected421: serverStats.sitesMisdirected421,
     assetPrefix: ASSET_PREFIX,
     l0LazyPublic: L0_LAZY_PUBLIC,
+    clientOffload: CLIENT_OFFLOAD,
+    coldHibernateMs: COLD_HIBERNATE_MS,
+    warmFreezeMs: WARM_FREEZE_MS,
+    hostBatchesDispatched,
+    hostBatchEventsTotal,
+    hostBatchAvgSize: hostBatchesDispatched > 0 ? +(hostBatchEventsTotal / hostBatchesDispatched).toFixed(2) : 0,
     stateStore: stateStore.stats(),
     browserPool: pool.filter((s) => s && s.browser && s.browser.connected).length,
     shardPool: pool.reduce((sum, s) => sum + ((s && s.shards) ? s.shards.length : 0), 0),
@@ -1105,7 +1131,7 @@ const server = http.createServer((req, res) => {
       readJsonBody(req).then((body) => {
         const rec = siteRegistry.registerSite(body);
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: true, site: { id: rec.id, hosts: rec.hosts, origin: rec.origin, serverName: rec.serverName, insecure: rec.insecure, uxMode: rec.uxMode } }));
+        res.end(JSON.stringify({ ok: true, site: { id: rec.id, hosts: rec.hosts, origin: rec.origin, serverName: rec.serverName, insecure: rec.insecure, uxMode: rec.uxMode, l0LazyPublic: Boolean(rec.l0LazyPublic) } }));
       }).catch((err) => {
         res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ ok: false, error: err && err.message || 'bad request' }));
@@ -1172,7 +1198,8 @@ const server = http.createServer((req, res) => {
     }
     const targetP = u.searchParams.get('path') || '/';
     const lazy = u.searchParams.get('lazy') !== '0';
-    buildStaticCleanSnapshot(site, targetP, sid, lazy).then((htmlBuf) => {
+    const wsTicketL0 = dosGuard.mintWsTicket(sid, site.id, dosGuard.extractClientIp(req));
+    buildStaticCleanSnapshot(site, targetP, sid, lazy, wsTicketL0).then((htmlBuf) => {
       const hdrs = {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
@@ -1292,14 +1319,15 @@ const server = http.createServer((req, res) => {
   const credLocal = sid ? stateStore.getSync(site.id, sid) : null;
   const hasAuth = Boolean(credLocal && (credLocal.realToken || (credLocal.cookies && credLocal.cookies.size > 0)));
   const shouldServeL0 = wafAction === 'static'
-    || (L0_LAZY_PUBLIC && req.method === 'GET' && !hasAuth && wafAction !== 'rbi' && wafAction !== 'shield' && wafRiskScore < WAF_RISK_SHIELD_THRESHOLD);
+    || ((L0_LAZY_PUBLIC || Boolean(site.l0LazyPublic)) && req.method === 'GET' && !hasAuth && wafAction !== 'rbi' && wafAction !== 'shield' && wafRiskScore < WAF_RISK_SHIELD_THRESHOLD);
   if (shouldServeL0) {
     if (!sid) {
       const minted = dosGuard.mintSignedSid();
       sid = minted.sid;
       setCookieVal = minted.cookieValue;
     }
-    buildStaticCleanSnapshot(site, p + u.search, sid, true).then((htmlBuf) => {
+    const wsTicketL0 = dosGuard.mintWsTicket(sid, site.id, clientIp);
+    buildStaticCleanSnapshot(site, p + u.search, sid, true, wsTicketL0).then((htmlBuf) => {
       const hdrs = {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',

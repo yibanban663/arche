@@ -33,6 +33,10 @@
   var hasInited = false;
   var rateLimitedUntil = 0;
   var consecutiveWsFailures = 0;
+  var wakingFromCold = false;
+  var pendingWakeAction = null;
+  var pendingLocalDraftSnap = null;
+  var offloadStats = { inputsCoalesced: 0, hoversSuppressed: 0, scrollsSuppressed: 0, coldDraftsReplayed: 0 };
   var hudEl = null;
   var noticeEl = null;
   var showHud = false;
@@ -247,10 +251,128 @@
     picker.click();
   }
 
+  // Volatile in-memory client draft capture (NEVER persisted to disk/localStorage) for seamless L0 -> L1 upgrade
+  // AND Cold-Dehydration client-held reading wake without losing any keystroke typed while reconnecting!
+  function captureVolatileClientDrafts() {
+    var fields = [];
+    var activeSpec = null;
+    try {
+      var list = document.querySelectorAll('input, textarea, select');
+      var ae = document.activeElement;
+      for (var i = 0; i < list.length && fields.length < 48; i++) {
+        var el = list[i];
+        var tag = el.tagName;
+        var type = tag === 'INPUT' ? String(el.type || 'text').toLowerCase() : tag.toLowerCase();
+        if (type === 'hidden' || type === 'file' || type === 'submit' || type === 'button' || type === 'reset') continue;
+        var spec = {
+          id: el.id ? String(el.id) : '',
+          name: el.name ? String(el.name) : '',
+          tag: tag,
+          type: type,
+          idx: i,
+        };
+        if (el === ae) {
+          activeSpec = Object.assign({ selStart: typeof el.selectionStart === 'number' ? el.selectionStart : -1 }, spec);
+        }
+        if (type === 'checkbox' || type === 'radio') {
+          if (el.checked !== el.defaultChecked) fields.push(Object.assign({ kind: 'chk', checked: !!el.checked }, spec));
+        } else {
+          var v = String(el.value || '');
+          if (v && v !== String(el.defaultValue || '') && v.length <= 4096) {
+            fields.push(Object.assign({ kind: 'val', value: v }, spec));
+          }
+        }
+      }
+    } catch (e) {}
+    return {
+      fields: fields,
+      active: activeSpec,
+      sx: Math.round(window.scrollX || 0),
+      sy: Math.round(window.scrollY || 0),
+    };
+  }
+
+  function matchControlInDoc(spec, list) {
+    if (!spec) return null;
+    if (spec.id) {
+      var byId = document.getElementById(spec.id);
+      if (byId) return byId;
+    }
+    if (spec.name) {
+      try {
+        var byName = document.querySelector(String(spec.tag || 'input').toLowerCase() + '[name="' + String(spec.name).replace(/"/g, '\\"') + '"]');
+        if (byName) return byName;
+      } catch (e) {}
+    }
+    if (typeof spec.idx === 'number' && spec.idx >= 0 && spec.idx < list.length) {
+      var cand = list[spec.idx];
+      if (cand && cand.tagName === spec.tag) return cand;
+    }
+    return null;
+  }
+
+  function replayVolatileClientDrafts(snap) {
+    if (!snap) return false;
+    var replayed = false;
+    var remaining = [];
+    try {
+      var list = document.querySelectorAll('input, textarea, select');
+      var fields = Array.isArray(snap.fields) ? snap.fields : [];
+      for (var i = 0; i < fields.length; i++) {
+        var f = fields[i];
+        var el = matchControlInDoc(f, list);
+        if (!el) { remaining.push(f); continue; }
+        var id = nidOf(el);
+        if (f.kind === 'chk') {
+          el.checked = !!f.checked;
+          if (id) send({ t: 'check', nid: id, checked: !!f.checked });
+          replayed = true;
+        } else if (f.kind === 'val') {
+          if (el.value !== f.value) {
+            el.value = f.value;
+            if (id) send({ t: 'input', nid: id, v: f.value, change: true });
+            replayed = true;
+          }
+        }
+      }
+      snap.fields = remaining;
+      if (snap.active && !snap.activeRestored) {
+        var ael = matchControlInDoc(snap.active, list);
+        if (ael && typeof ael.focus === 'function') {
+          snap.activeRestored = true;
+          ael.focus({ preventScroll: true });
+          if (typeof snap.active.selStart === 'number' && snap.active.selStart >= 0 && typeof ael.setSelectionRange === 'function') {
+            try { ael.setSelectionRange(snap.active.selStart, snap.active.selStart); } catch (e) {}
+          }
+        }
+      }
+      if ((snap.sx || snap.sy) && !snap.scrollRestored) {
+        snap.scrollRestored = true;
+        try { window.scrollTo(snap.sx, snap.sy); } catch (e) {}
+      }
+    } catch (e) {}
+    if (replayed) offloadStats.coldDraftsReplayed++;
+    return replayed;
+  }
+
+  function schedulePendingDraftReplay() {
+    if (!pendingLocalDraftSnap) return;
+    if (Date.now() > pendingLocalDraftSnap.expiresAt) { pendingLocalDraftSnap = null; return; }
+    replayVolatileClientDrafts(pendingLocalDraftSnap);
+    if (!pendingLocalDraftSnap.fields.length && (!pendingLocalDraftSnap.active || pendingLocalDraftSnap.activeRestored)) {
+      pendingLocalDraftSnap = null;
+    }
+  }
+
   function applyOp(op) {
     if (!Array.isArray(op) || !op.length) return;
     var code = op[0];
     if (code === OP.INIT) {
+      var shouldCaptureLocalDrafts = Boolean(window.__archeL0UpgradeHint || wakingFromCold);
+      var localDraftSnap = shouldCaptureLocalDrafts ? captureVolatileClientDrafts() : null;
+      var savedWakeAction = wakingFromCold ? pendingWakeAction : null;
+      wakingFromCold = false;
+      pendingWakeAction = null;
       lifeState = 'hot';
       var info = op[1] || {};
       if (info.title) document.title = info.title;
@@ -272,29 +394,40 @@
           else history.replaceState({}, '', info.path);
         } catch (e) {}
       }
-      if (hasInited) {
+      if (hasInited && !shouldCaptureLocalDrafts) {
         try { window.scrollTo(0, 0); } catch (e) {}
       }
       hasInited = true;
       updateHud();
-      if (window.__archeL0UpgradeHint) {
-        var hint = window.__archeL0UpgradeHint;
-        window.__archeL0UpgradeHint = null;
+      if (localDraftSnap && (localDraftSnap.fields.length || localDraftSnap.active)) {
+        localDraftSnap.expiresAt = Date.now() + 3000;
+        pendingLocalDraftSnap = localDraftSnap;
+        schedulePendingDraftReplay();
+      }
+      var replayHint = window.__archeL0UpgradeHint || savedWakeAction;
+      window.__archeL0UpgradeHint = null;
+      if (replayHint) {
         setTimeout(function () {
           try {
             var target = null;
-            if (hint.id) target = document.getElementById(hint.id);
-            else if (hint.name) target = document.querySelector('[name="' + String(hint.name).replace(/"/g, '\\"') + '"]');
-            else if (hint.tag && hint.text) {
-              var cands = document.querySelectorAll(hint.tag);
+            if (replayHint.id) target = document.getElementById(replayHint.id);
+            else if (replayHint.name) target = document.querySelector('[name="' + String(replayHint.name).replace(/"/g, '\\"') + '"]');
+            else if (replayHint.tag && replayHint.text) {
+              var cands = document.querySelectorAll(replayHint.tag);
               for (var ci = 0; ci < cands.length; ci++) {
-                if (String(cands[ci].textContent || '').trim() === hint.text) { target = cands[ci]; break; }
+                if (String(cands[ci].textContent || '').trim() === replayHint.text) { target = cands[ci]; break; }
               }
             }
+            if (!target && replayHint.tag && typeof replayHint.idx === 'number') {
+              var byTag = document.querySelectorAll(replayHint.tag);
+              if (replayHint.idx >= 0 && replayHint.idx < byTag.length) target = byTag[replayHint.idx];
+            }
             if (!target) return;
-            if (hint.action === 'focus') {
-              if (typeof target.focus === 'function') target.focus();
-            } else if (hint.action === 'click') {
+            if (replayHint.action === 'focus') {
+              if (!localDraftSnap || !localDraftSnap.active) {
+                if (typeof target.focus === 'function') target.focus();
+              }
+            } else if (replayHint.action === 'click' || replayHint.action === 'submit') {
               var r = target.getBoundingClientRect ? target.getBoundingClientRect() : { left: 0, top: 0, width: 10, height: 10 };
               send({ t: 'mouse', e: 'click', nid: nidOf(target), x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), rx: 0.5, ry: 0.5, b: 0, bs: 0 });
             }
@@ -341,7 +474,7 @@
       if (pe) {
         var prop = op[2], val = op[3];
         if (prop === 'value' && document.activeElement === pe) {
-          if (isComposing || (Date.now() - lastLocalInputAt) < 280 || pe.value === String(val)) return;
+          if (isComposing || (Date.now() - lastLocalInputAt) < 420 || pe.value === String(val)) return;
         }
         try { pe[prop] = val; } catch (e) {}
       }
@@ -412,13 +545,34 @@
     }
   }
 
-  function send(obj) {
+  function buildWakeActionHint(el, action) {
+    if (!el || el.nodeType !== 1) return null;
+    var tag = el.tagName || '';
+    var h = { action: action || 'click', tag: tag };
+    if (el.id) h.id = String(el.id);
+    else if (el.name) h.name = String(el.name);
+    var txt = String(el.textContent || '').trim();
+    if (txt && txt.length <= 64) h.text = txt;
+    try {
+      var all = document.querySelectorAll(tag);
+      for (var i = 0; i < all.length; i++) {
+        if (all[i] === el) { h.idx = i; break; }
+      }
+    } catch (e) {}
+    return h;
+  }
+
+  function send(obj, sourceEl) {
     if (hibernatedDropped && obj) {
       // Only deliberate user interaction wakes a cold-hibernated tab (NEVER passive scroll/mouseover/mousemove/resize!)
       var isPassive = obj.t === 'scroll' || obj.t === 'resize' || (obj.t === 'mouse' && (obj.e === 'mouseover' || obj.e === 'mousemove'));
       if (isPassive) return;
       if (rateLimitedUntil && Date.now() < rateLimitedUntil) return;
       hibernatedDropped = false;
+      wakingFromCold = true;
+      if (obj.t === 'mouse' && obj.e === 'click' && sourceEl) {
+        pendingWakeAction = buildWakeActionHint(sourceEl, 'click');
+      }
       connect();
       return;
     }
@@ -463,50 +617,80 @@
     return { t: 'mouse', e: name, nid: id, x: Math.round(e.clientX), y: Math.round(e.clientY), rx: Math.round(rx * 1000) / 1000, ry: Math.round(ry * 1000) / 1000, b: e.button, bs: e.buttons, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey };
   }
 
-  // Sync scroll containers so CDP (clientX, clientY) hits the EXACT pixel in server Blink!
+  // Client-side scroll offload: 180ms debounce + duplicate suppression + never wake warm/cold tabs on passive scroll!
   var scrollTimers = new WeakMap();
+  var lastScrollSent = new WeakMap();
   document.addEventListener('scroll', function (e) {
+    if (lifeState !== 'hot' || hibernatedDropped) {
+      offloadStats.scrollsSuppressed++;
+      return;
+    }
     var t = e.target === document ? document.documentElement : e.target;
     if (!t || scrollTimers.has(t)) return;
     var tid = setTimeout(function () {
       scrollTimers.delete(t);
+      if (lifeState !== 'hot' || hibernatedDropped) return;
       var id = t === document.documentElement ? 1 : elemToNid.get(t);
       if (!id) return;
-      var st = t === document.documentElement ? window.scrollY : t.scrollTop;
-      var sl = t === document.documentElement ? window.scrollX : t.scrollLeft;
-      send({ t: 'scroll', nid: id, st: Math.round(st || 0), sl: Math.round(sl || 0) });
-    }, 60);
+      var st = Math.round((t === document.documentElement ? window.scrollY : t.scrollTop) || 0);
+      var sl = Math.round((t === document.documentElement ? window.scrollX : t.scrollLeft) || 0);
+      var prev = lastScrollSent.get(t);
+      if (prev && prev.st === st && prev.sl === sl) {
+        offloadStats.scrollsSuppressed++;
+        return;
+      }
+      lastScrollSent.set(t, { st: st, sl: sl });
+      send({ t: 'scroll', nid: id, st: st, sl: sl });
+    }, 180);
     scrollTimers.set(t, tid);
   }, true);
 
   document.addEventListener('mousedown', function (e) {
     if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
+    var tgt = eventTargetOf(e);
+    flushPendingInputs(nidOf(tgt));
     // If clicking a file input directly on visitor side, intercept and upload cleanly
     if (e.target && e.target.tagName === 'INPUT' && e.target.type === 'file') {
       e.preventDefault();
       triggerClientUpload(nidOf(e.target), e.target.getAttribute('accept') || '', Boolean(e.target.multiple));
       return;
     }
-    send(mousePayload('mousedown', e));
+    send(mousePayload('mousedown', e), tgt);
   }, true);
   var movePending = null;
   var lastHoverNid = 0;
   var hoverTimer = null;
+  function isHoverRelevant(el) {
+    var cur = el;
+    for (var depth = 0; depth < 3 && cur && cur.nodeType === 1; depth++) {
+      var tag = cur.tagName;
+      if (tag === 'A' || tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'SUMMARY' || tag === 'LABEL' || tag === 'LI' || tag === 'TR' || tag === 'TD' || tag === 'TH' || tag === 'SVG' || tag === 'CANVAS') return true;
+      if (cur.hasAttribute && (cur.hasAttribute('role') || cur.hasAttribute('aria-haspopup') || cur.hasAttribute('tabindex') || cur.hasAttribute('title') || cur.hasAttribute('data-tooltip'))) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
   document.addEventListener('mousemove', function (e) {
     if (e.buttons) {
       movePending = mousePayload('mousemove', e);
       return;
     }
+    if (lifeState !== 'hot' || hibernatedDropped) return;
     var tgt = eventTargetOf(e);
     var nid = nidOf(tgt);
-    if (nid && nid !== lastHoverNid && !hoverTimer) {
-      lastHoverNid = nid;
-      var payload = mousePayload('mouseover', e);
-      hoverTimer = setTimeout(function () {
-        hoverTimer = null;
-        send(payload);
-      }, 110);
+    if (nid === lastHoverNid) return;
+    lastHoverNid = nid;
+    if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; }
+    // Pure CSS :hover on static layout containers runs 100% locally in client browser — zero server round-trip!
+    if (!nid || !isHoverRelevant(tgt)) {
+      offloadStats.hoversSuppressed++;
+      return;
     }
+    var payload = mousePayload('mouseover', e);
+    hoverTimer = setTimeout(function () {
+      hoverTimer = null;
+      if (lastHoverNid === nid && lifeState === 'hot' && !hibernatedDropped) send(payload);
+    }, 240);
   }, true);
   (function pumpMove() {
     if (movePending) { var m = movePending; movePending = null; send(m); }
@@ -514,15 +698,17 @@
   })();
   document.addEventListener('mouseup', function (e) {
     if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
-    send(mousePayload('mouseup', e));
+    send(mousePayload('mouseup', e), eventTargetOf(e));
   }, true);
   document.addEventListener('dblclick', function (e) {
     if (e.target && e.target.closest && e.target.closest('[data-split-hud]')) return;
-    send(mousePayload('dblclick', e));
+    flushPendingInputs();
+    send(mousePayload('dblclick', e), eventTargetOf(e));
   }, true);
   document.addEventListener('click', function (e) {
     var tgt = eventTargetOf(e);
     if (tgt && tgt.closest && tgt.closest('[data-split-hud]')) return;
+    flushPendingInputs();
     var a = tgt && tgt.closest ? tgt.closest('a[href], area[href]') : null;
     if (a) {
       var href = String(a.getAttribute('href') || '').trim();
@@ -535,9 +721,9 @@
       // Let server-side Blink be the single source of truth for <details><summary> toggle (prevents double-toggle race)
       e.preventDefault();
     }
-    send(mousePayload('click', e));
+    send(mousePayload('click', e), tgt);
   }, true);
-  document.addEventListener('submit', function (e) { e.preventDefault(); }, true);
+  document.addEventListener('submit', function (e) { flushPendingInputs(); e.preventDefault(); }, true);
 
   document.addEventListener('wheel', function (e) {
     var cur = eventTargetOf(e);
@@ -551,18 +737,72 @@
     send({ t: 'wheel', nid: nidOf(hit), x: Math.round(e.clientX), y: Math.round(e.clientY), dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
   }, { capture: true, passive: false });
 
+  // Client-side input coalescing: local typing stays 0ms in visitor's native <input>,
+  // batched to server every 120ms (or flushed immediately on Enter/Tab/blur/click/change)!
   var isComposing = false;
   var lastLocalInputAt = 0;
+  var pendingInputs = new Map(); // nid -> { nid, v, change, timer }
+  var INPUT_COALESCE_MS = 120;
+
+  function flushPendingInputs(skipNid) {
+    if (!pendingInputs.size) return;
+    var entries = [];
+    pendingInputs.forEach(function (rec, k) {
+      if (skipNid && k === skipNid) return;
+      entries.push(rec);
+    });
+    for (var i = 0; i < entries.length; i++) {
+      var rec = entries[i];
+      if (rec.timer) clearTimeout(rec.timer);
+      pendingInputs.delete(rec.nid);
+      send({ t: 'input', nid: rec.nid, v: rec.v, change: !!rec.change });
+    }
+  }
+
   function emitInputValue(t, isChange) {
     if (!t || !elemToNid.has(t)) return;
     lastLocalInputAt = Date.now();
+    var id = nidOf(t);
+    var val = '';
     if (t.isContentEditable) {
       // Rich formatted contentEditable (TinyMCE/Quill/Feishu/ProseMirror): preserve rich HTML children via key/paste/composition!
       if (t.querySelector && t.querySelector('*')) return;
-      send({ t: 'input', nid: nidOf(t), v: String(t.textContent || ''), change: !!isChange });
-    } else if (t.type === 'checkbox' || t.type === 'radio') return;
-    else send({ t: 'input', nid: nidOf(t), v: String(t.value || ''), change: !!isChange });
+      val = String(t.textContent || '');
+    } else if (t.type === 'checkbox' || t.type === 'radio') {
+      return;
+    } else {
+      val = String(t.value || '');
+    }
+    if (isChange) {
+      var existing = pendingInputs.get(id);
+      if (existing && existing.timer) clearTimeout(existing.timer);
+      pendingInputs.delete(id);
+      send({ t: 'input', nid: id, v: val, change: true });
+      return;
+    }
+    var prev = pendingInputs.get(id);
+    if (prev) {
+      if (prev.timer) clearTimeout(prev.timer);
+      offloadStats.inputsCoalesced++;
+    }
+    var rec = { nid: id, v: val, change: false, timer: null };
+    rec.timer = setTimeout(function () {
+      if (pendingInputs.get(id) === rec) pendingInputs.delete(id);
+      send({ t: 'input', nid: id, v: rec.v, change: false });
+    }, INPUT_COALESCE_MS);
+    pendingInputs.set(id, rec);
   }
+  document.addEventListener('blur', function (e) {
+    var t = e.target;
+    if (!t || !elemToNid.has(t)) return;
+    var id = nidOf(t);
+    var rec = pendingInputs.get(id);
+    if (rec) {
+      if (rec.timer) clearTimeout(rec.timer);
+      pendingInputs.delete(id);
+      send({ t: 'input', nid: id, v: rec.v, change: true });
+    }
+  }, true);
   document.addEventListener('compositionstart', function () {
     isComposing = true;
   }, true);
@@ -629,6 +869,7 @@
     var isNativeClipboard = inEditable && (e.ctrlKey || e.metaKey) && !e.altKey && /^[cvxa]$/i.test(k);
     var isRichEditableChar = Boolean(tgt && tgt.isContentEditable && tgt.querySelector && tgt.querySelector('*') && k.length === 1 && !hasMod);
     if (isNavOrEdit || isRichEditableChar || (hasMod && !isNativeClipboard && k !== 'Control' && k !== 'Meta' && k !== 'Alt' && k !== 'Shift')) {
+      if (k === 'Enter' || k === 'Tab' || k === 'Escape' || hasMod) flushPendingInputs();
       send({ t: 'key', nid: nidOf(tgt), k: k, c: e.code, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey, meta: e.metaKey });
     }
   }, true);
@@ -686,6 +927,7 @@
       try { ops = JSON.parse(txt); } catch (e) { return; }
       if (Array.isArray(ops)) {
         for (var i = 0; i < ops.length; i++) applyOp(ops[i]);
+        if (pendingLocalDraftSnap) schedulePendingDraftReplay();
       }
     };
     ws.onclose = function (ev) {
@@ -727,7 +969,7 @@
 
   window.__splitDebug = function () {
     return {
-      engine: 'arche-3.3-true-blink',
+      engine: 'arche-3.4-true-blink',
       nodes: nodeMap.size,
       lifeState: lifeState,
       lastServerUs: lastServerUs,
@@ -735,6 +977,10 @@
       totalBatches: totalBatches,
       totalOpsBytes: totalOpsBytes,
       ready: !!(ws && ws.readyState === 1),
+      inputsCoalesced: offloadStats.inputsCoalesced,
+      hoversSuppressed: offloadStats.hoversSuppressed,
+      scrollsSuppressed: offloadStats.scrollsSuppressed,
+      coldDraftsReplayed: offloadStats.coldDraftsReplayed,
     };
   };
   connect();

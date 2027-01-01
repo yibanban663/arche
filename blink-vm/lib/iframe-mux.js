@@ -75,6 +75,85 @@ class IframeMuxHost {
     this.lastUsedAt = Date.now();
     this.peakSlots = 0;
     this._mountLock = Promise.resolve(); // serializes ~2ms iframe create + frameAttached capture to prevent cross-tenant frameId races!
+    // Micro-frame event batcher: coalesces concurrent slot events on this host into ONE CDP page.evaluate() call!
+    this._batchQueue = [];
+    this._batchTimer = null;
+    this._batchFlushing = false;
+    this.batchStats = { batchesDispatched: 0, eventsBatched: 0 };
+  }
+
+  enqueueSlotAction(slot, action) {
+    return new Promise((resolve) => {
+      if (!this.page || !this.ready || this.recycling || !slot || slot.closed) return resolve();
+      this._batchQueue.push({ slotId: slot.slotId, action, resolve });
+      if (this._batchQueue.length >= 64) {
+        if (this._batchTimer) { clearTimeout(this._batchTimer); this._batchTimer = null; }
+        this._flushActionBatch();
+      } else if (!this._batchTimer && !this._batchFlushing) {
+        this._batchTimer = setTimeout(() => {
+          this._batchTimer = null;
+          this._flushActionBatch();
+        }, 4);
+      }
+    });
+  }
+
+  async _flushActionBatch() {
+    if (this._batchFlushing) return;
+    this._batchFlushing = true;
+    try {
+      while (this._batchQueue.length > 0) {
+        const batch = this._batchQueue.splice(0, 128);
+        if (!this.page || !this.ready || this.recycling) {
+          for (const item of batch) item.resolve();
+          continue;
+        }
+        const payload = batch.map((item) => [item.slotId, item.action]);
+        this.batchStats.batchesDispatched++;
+        this.batchStats.eventsBatched += payload.length;
+        try {
+          await this.page.evaluate((items) => {
+            const frames = window.__archeMuxFrames;
+            for (let i = 0; i < items.length; i++) {
+              const sid = items[i][0];
+              const act = items[i][1];
+              try {
+                if (act.t === 'resize') {
+                  const ifr = document.getElementById('arche_slot_' + sid);
+                  if (ifr) { ifr.style.width = act.w + 'px'; ifr.style.height = act.h + 'px'; }
+                } else if (act.t === 'nav_url') {
+                  const ifr = document.getElementById('arche_slot_' + sid);
+                  if (ifr) ifr.src = act.url;
+                } else {
+                  const w = frames && frames.get(sid);
+                  if (!w) continue;
+                  if (act.t === 'input') {
+                    if (w.__archeSetInput) w.__archeSetInput(act.nid, act.v, false, act.chg);
+                  } else if (act.t === 'check') {
+                    if (w.__archeSetInput) w.__archeSetInput(act.nid, act.chk, true, true);
+                  } else if (act.t === 'scroll') {
+                    if (w.__archeSyncScroll) w.__archeSyncScroll(act.nid, act.st, act.sl);
+                  } else if (act.t === 'nav_spa') {
+                    if (w.__archeNav) w.__archeNav(act.p);
+                  } else if (act.t === 'dispatch') {
+                    if (w.__archeDispatch) w.__archeDispatch(act.m);
+                  }
+                }
+              } catch (e) {}
+            }
+          }, payload);
+        } catch (e) {}
+        for (const item of batch) item.resolve();
+      }
+    } finally {
+      this._batchFlushing = false;
+      if (this._batchQueue.length > 0 && !this._batchTimer) {
+        this._batchTimer = setTimeout(() => {
+          this._batchTimer = null;
+          this._flushActionBatch();
+        }, 4);
+      }
+    }
   }
 
   get activeCount() {
@@ -656,6 +735,11 @@ class IframeMuxHost {
     this.cdp = null;
     this.ready = false;
     this.peakSlots = 0;
+    if (this._batchTimer) { clearTimeout(this._batchTimer); this._batchTimer = null; }
+    if (this._batchQueue.length) {
+      const pending = this._batchQueue.splice(0, this._batchQueue.length);
+      for (const item of pending) { try { item.resolve(); } catch (e) {} }
+    }
     this.frameIdToSlot.clear();
     this.parentFrameMap.clear();
     try { if (oldCdp) await oldCdp.detach().catch(() => {}); } catch (e) {}
@@ -976,6 +1060,7 @@ class IframeMuxSession {
       }
       return;
     }
+    if (msg.t === 'scroll' && this.state !== 'hot') return;
     if (msg.t !== 'scroll') this.lastActivityAt = Date.now();
     if (this.state === 'warm') await this.warmWake();
     else if (this.state === 'cold') {
@@ -1024,43 +1109,22 @@ class IframeMuxSession {
       if (msg.t === 'resize') {
         this.viewport.w = Math.max(320, Math.min(2560, Number(msg.w) || 1280));
         this.viewport.h = Math.max(240, Math.min(1600, Number(msg.h) || 800));
-        await this.host.page.evaluate((slotId, w, h) => {
-          const ifr = document.getElementById('arche_slot_' + slotId);
-          if (ifr) { ifr.style.width = w + 'px'; ifr.style.height = h + 'px'; }
-        }, this.slotId, this.viewport.w, this.viewport.h);
+        await this.host.enqueueSlotAction(this, { t: 'resize', w: this.viewport.w, h: this.viewport.h });
       } else if (msg.t === 'scroll') {
-        await this.host.page.evaluate((slotId, nid, st, sl) => {
-          const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-          if (w && w.__archeSyncScroll) w.__archeSyncScroll(nid, st, sl);
-        }, this.slotId, Number(msg.nid) || 1, Number(msg.st) || 0, Number(msg.sl) || 0);
+        await this.host.enqueueSlotAction(this, { t: 'scroll', nid: Number(msg.nid) || 1, st: Number(msg.st) || 0, sl: Number(msg.sl) || 0 });
       } else if (msg.t === 'input') {
-        await this.host.page.evaluate((slotId, nid, v, chg) => {
-          const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-          if (w && w.__archeSetInput) w.__archeSetInput(nid, v, false, chg);
-        }, this.slotId, Number(msg.nid), String(msg.v !== undefined ? msg.v : ''), Boolean(msg.change));
+        await this.host.enqueueSlotAction(this, { t: 'input', nid: Number(msg.nid), v: String(msg.v !== undefined ? msg.v : ''), chg: Boolean(msg.change) });
       } else if (msg.t === 'check') {
-        await this.host.page.evaluate((slotId, nid, chk) => {
-          const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-          if (w && w.__archeSetInput) w.__archeSetInput(nid, chk, true, true);
-        }, this.slotId, Number(msg.nid), Boolean(msg.checked));
+        await this.host.enqueueSlotAction(this, { t: 'check', nid: Number(msg.nid), chk: Boolean(msg.checked) });
       } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key' || msg.t === 'paste' || msg.t === 'dnd') {
-        await this.host.page.evaluate((slotId, m) => {
-          const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-          if (w && w.__archeDispatch) w.__archeDispatch(m);
-        }, this.slotId, msg);
+        await this.host.enqueueSlotAction(this, { t: 'dispatch', m: msg });
       } else if (msg.t === 'nav') {
         const targetPath = String(msg.path || '/');
         if (targetPath.startsWith('/') && !targetPath.startsWith('//')) {
           if (this._hadFullDocNav) {
-            await this.host.page.evaluate((slotId, url) => {
-              const ifr = document.getElementById('arche_slot_' + slotId);
-              if (ifr) ifr.src = url;
-            }, this.slotId, this.origin + targetPath);
+            await this.host.enqueueSlotAction(this, { t: 'nav_url', url: this.origin + targetPath });
           } else {
-            await this.host.page.evaluate((slotId, p) => {
-              const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-              if (w && w.__archeNav) w.__archeNav(p);
-            }, this.slotId, targetPath);
+            await this.host.enqueueSlotAction(this, { t: 'nav_spa', p: targetPath });
           }
         }
       }
