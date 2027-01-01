@@ -34,7 +34,7 @@ const { createDosGuard } = require('./lib/dos-guard');
 const { SAFE_ASSET_EXT } = require('./lib/protocol');
 const { createPhantomEngine } = require('./lib/phantom');
 const { createAuthWsRelay } = require('./lib/ws-relay');
-const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet } = require('./lib/net-guard');
+const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet, isCacheableStaticResponse } = require('./lib/net-guard');
 const authWsRelay = createAuthWsRelay();
 
 function readSecretEnv(name) {
@@ -161,6 +161,7 @@ const CLIENT_JS = fs.readFileSync(path.join(__dirname, 'public', 'split-client.j
 const LAZY_JS = fs.readFileSync(path.join(__dirname, 'public', 'l0-lazy.js'));
 
 const sessionByKey = new Map(); // `${siteId}:${sid}` -> latest active session
+const sessionByTabId = new Map(); // tabId -> exact tab session (prevents multi-tab upload misrouting!)
 const activeSessions = new Set();
 const pendingDownloads = new Map();
 const assetCache = new Map();
@@ -739,8 +740,9 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
   }
   const sid = parseSid(req.headers.cookie);
   const cred = (!isExternal && sid) ? stateStore.getSync(effSite.id, sid) : null;
+  const hasAuthCreds = Boolean(!isExternal && cred && ((cred.cookies && cred.cookies.size > 0) || cred.realToken));
   const cacheKey = isExternal ? targetUrl.href : `${effSite.id}:${targetUrl.href}`;
-  const cached = assetCache.get(cacheKey);
+  const cached = !hasAuthCreds ? assetCache.get(cacheKey) : null;
   if (cached && (Date.now() - cached.at) < 300000) {
     serverStats.assetsServed++;
     res.writeHead(cached.status, {
@@ -887,13 +889,17 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
         }
         out = Buffer.from(css, 'utf8');
       }
-      if (status === 200 && out.length <= 2 * 1024 * 1024) {
+      const upCc = String(upRes.headers['cache-control'] || '').toLowerCase();
+      const canShareAsset = status === 200
+        && isCacheableStaticResponse(upRes.headers, out.length, 2 * 1024 * 1024)
+        && (!hasAuthCreds || upCc.includes('public'));
+      if (canShareAsset) {
         lruSet(assetCache, cacheKey, { status, contentType: ct, body: out, at: Date.now() }, 400);
       }
       res.writeHead(status, {
         'content-type': ct,
         'content-length': out.length,
-        'cache-control': 'public, max-age=3600',
+        'cache-control': canShareAsset ? 'public, max-age=3600' : 'private, no-store',
         'x-content-type-options': 'nosniff',
       });
       res.end(out);
@@ -1162,8 +1168,7 @@ const server = http.createServer((req, res) => {
 
   if ((p === '/split/upload' || p === '/rbi/upload') && req.method === 'POST') {
     const sid = parseSid(req.headers.cookie);
-    const sess = sessionByKey.get(`${site.id}:${sid}`);
-    if (!sess) { res.writeHead(404); return res.end('no session'); }
+    if (!sid) { res.writeHead(403); return res.end('unauthorized'); }
     const chunks = [];
     let total = 0;
     let rejected = false;
@@ -1184,6 +1189,19 @@ const server = http.createServer((req, res) => {
       if (rejected) return;
       try {
         const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        let sess = null;
+        if (j.tabId) {
+          const cand = sessionByTabId.get(String(j.tabId));
+          if (!cand || cand.closed || cand.sid !== sid || cand.siteId !== site.id) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ ok: false, error: 'tab_mismatch' }));
+          }
+          sess = cand;
+        } else {
+          const fallback = sessionByKey.get(`${site.id}:${sid}`);
+          if (fallback && !fallback.closed) sess = fallback;
+        }
+        if (!sess) { res.writeHead(404); return res.end('no session'); }
         const files = (j.files || []).map((f) => ({ name: f.name, body: Buffer.from(f.b64 || '', 'base64') }));
         const ok = await sess.handleFileUpload(j.inputNid, files);
         if (ok) serverStats.uploadsTotal++;
@@ -1530,6 +1548,7 @@ server.on('upgrade', (req, socket, head) => {
     const sessKey = `${site.id}:${sid}`;
     activeSessions.add(sess);
     sessionByKey.set(sessKey, sess);
+    sessionByTabId.set(tabId, sess);
 
     ws.on('message', (raw) => {
       let msg = null;
@@ -1554,7 +1573,13 @@ server.on('upgrade', (req, socket, head) => {
         }
       }
       activeSessions.delete(sess);
-      if (sessionByKey.get(sessKey) === sess) sessionByKey.delete(sessKey);
+      sessionByTabId.delete(tabId);
+      if (sessionByKey.get(sessKey) === sess) {
+        // Re-point sessionByKey to another live tab of this same user if one exists!
+        const sibling = [...activeSessions].find((s) => !s.closed && s.siteId === site.id && s.sid === sid);
+        if (sibling) sessionByKey.set(sessKey, sibling);
+        else sessionByKey.delete(sessKey);
+      }
       sess.close().then(async () => {
         if (shard && shard.active === 0 && shard.peakActive >= 4 && !shard.recycling && slot.browser && slot.browser.connected) {
           shard.recycling = true;

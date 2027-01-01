@@ -70,7 +70,7 @@ class TrueBlinkSession {
     this.siteId = opts.siteId || 'default';
     this.tabId = opts.tabId || opts.sid;
     this.clientIp = String(opts.clientIp || 'unknown');
-    this.isAuthenticated = Boolean(opts.isAuthenticated);
+    this._authHint = Boolean(opts.isAuthenticated);
     this.onBeforeColdWake = typeof opts.onBeforeColdWake === 'function' ? opts.onBeforeColdWake : null;
     this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
     this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
@@ -123,6 +123,10 @@ class TrueBlinkSession {
     this._msgQueue = Promise.resolve();
     this._dragAnchor = null;
     this.stats = { events: 0, totalUs: 0, maxUs: 0, batches: 0, bytesSent: 0, lastUs: 0, warmFreezes: 0, warmWakeMs: 0 };
+  }
+
+  get isAuthenticated() {
+    return Boolean(this._authHint || (this.credStore && (this.credStore.realToken || (this.credStore.cookies && this.credStore.cookies.size > 0))));
   }
 
   persistStateDebounced() {
@@ -606,9 +610,9 @@ class TrueBlinkSession {
 
     // 5. Navigate real Blink to origin & wait for smart DOM settle (no fixed 550ms sleep!)
     await this.page.goto(this.origin + startPath, { waitUntil: 'domcontentloaded', timeout: 25000 });
-    if (this.closed) return;
+    if (this.closed) { await this._releaseContext(); return; }
     await this._waitSmartSettle(this.page, 320);
-    if (this.closed) return;
+    if (this.closed) { await this._releaseContext(); return; }
 
     // Restore any dehydrated form drafts & scroll position for this path before taking snapshot!
     const savedDraft = this.credStore && this.credStore.drafts ? this.credStore.drafts[startPath] : null;
@@ -619,6 +623,7 @@ class TrueBlinkSession {
 
     // Emit initial DOM + ShadowDOM + CSS-in-JS snapshot & start live MutationObserver
     this._initialStarted = true;
+    this.sendOps([[OP.META, { tabId: this.tabId }]]);
     await this.page.evaluate(() => {
       if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
     });

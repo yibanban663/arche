@@ -489,6 +489,10 @@ class IframeMuxHost {
   }
 
   async mountSlot(slot, startPath) {
+    // Wait out any in-flight host context recycle before booting/mounting
+    for (let w = 0; w < 20 && this.recycling; w++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     await this.ensureBooted();
     if (slot.closed) return;
     this.slots.set(slot.slotId, slot);
@@ -515,6 +519,8 @@ class IframeMuxHost {
     });
 
     const attachOne = async () => {
+      if (slot.closed) return '';
+      if (!this.cdp || !this.page || !this.ready) await this.ensureBooted();
       if (slot.closed || !this.cdp || !this.page) return '';
       const attachedPromise = new Promise((resolve) => {
         const handler = (ev) => {
@@ -559,7 +565,11 @@ class IframeMuxHost {
     } finally {
       releaseLock();
     }
-    if (slot.closed) return;
+    // Critical: if visitor disconnected mid-mount, actively unmount so ZERO orphan iframe or wsRelayKey leaks!
+    if (slot.closed) {
+      await this.unmountSlot(slot).catch(() => {});
+      return;
+    }
 
     // Step 2: Navigate the bound iframe via relative path (matches host protocol even if Chrome upgraded http -> https!)
     // Progressive First-Paint: poll readyState & DOM population immediately instead of blocking 12s on slow third-party onload trackers!
@@ -599,6 +609,9 @@ class IframeMuxHost {
         ifr.src = url;
       });
     }, slot.slotId, targetUrl);
+    if (slot.closed) {
+      await this.unmountSlot(slot).catch(() => {});
+    }
   }
 
   async unmountSlot(slot) {
@@ -621,15 +634,21 @@ class IframeMuxHost {
       }, slot.slotId).catch(() => {});
     }
     // Recycle empty host BrowserContext once all slots drain -> 100% OS memory reclaim!
+    // Mark recycling synchronously BEFORE awaiting destroy() so pickMuxHost never hands out a dying host!
     this.lastUsedAt = Date.now();
     if (this.slots.size === 0 && this.peakSlots >= 4 && !this.recycling && this.browser && this.browser.connected) {
-      await this.destroy();
+      await this.destroy(true);
     }
   }
 
-  async destroy() {
+  async destroy(onlyIfEmpty = false) {
     if (this.recycling) return;
+    if (onlyIfEmpty && this.slots.size > 0) return;
     this.recycling = true;
+    if (onlyIfEmpty && this.slots.size > 0) {
+      this.recycling = false;
+      return;
+    }
     const oldCtx = this.ctx;
     const oldCdp = this.cdp;
     this.ctx = null;
@@ -652,7 +671,7 @@ class IframeMuxSession {
     this.tabId = opts.tabId || (opts.sid + ':' + randomHex(4));
     this.slotId = 's_' + randomHex(6);
     this.clientIp = String(opts.clientIp || 'unknown');
-    this.isAuthenticated = Boolean(opts.isAuthenticated);
+    this._authHint = Boolean(opts.isAuthenticated);
     this.onBeforeColdWake = typeof opts.onBeforeColdWake === 'function' ? opts.onBeforeColdWake : null;
     this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
     this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
@@ -691,6 +710,11 @@ class IframeMuxSession {
     this._lastDlAt = 0;
     this._msgQueue = Promise.resolve();
     this.stats = { events: 0, totalUs: 0, maxUs: 0, batches: 0, bytesSent: 0, lastUs: 0, warmFreezes: 0, warmWakeMs: 0 };
+  }
+
+  // Live authentication promotion: as soon as user acquires a Cookie or JWT mid-session, immediately protect under 80% Auth-Pool SLA!
+  get isAuthenticated() {
+    return Boolean(this._authHint || (this.credStore && (this.credStore.realToken || (this.credStore.cookies && this.credStore.cookies.size > 0))));
   }
 
   persistStateDebounced() {
@@ -822,6 +846,7 @@ class IframeMuxSession {
       if (ok && this.onDraftEvent) { try { this.onDraftEvent('restored'); } catch (e) {} }
     }
     this._initialStarted = true;
+    this.sendOps([[OP.META, { tabId: this.tabId }]]);
     await this.startSnapshot();
     this.state = 'hot';
   }

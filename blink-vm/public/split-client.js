@@ -26,6 +26,7 @@
   var totalOpsBytes = 0;
   var totalBatches = 0;
   var lifeState = 'hot'; // 'hot' | 'warm' | 'hibernated'
+  var currentTabId = '';
   var shieldState = '';
   var hibernatedDropped = false;
   var reconnectTimer = null;
@@ -237,7 +238,7 @@
         fetch('/rbi/upload', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ inputNid: inputNid, files: files }),
+          body: JSON.stringify({ tabId: currentTabId, inputNid: inputNid, files: files }),
         }).catch(function () {});
       });
       if (picker.parentNode) picker.parentNode.removeChild(picker);
@@ -348,6 +349,7 @@
     }
     if (code === OP.META) {
       var m = op[1] || {};
+      if (m.tabId) currentTabId = String(m.tabId);
       if (m.state) { lifeState = m.state; updateHud(); }
       if (m.challengeRequired) {
         var waitSec = Math.max(5, Number(m.retryAfterSec) || 15);
@@ -411,7 +413,10 @@
   }
 
   function send(obj) {
-    if (hibernatedDropped && obj && obj.t !== 'scroll') {
+    if (hibernatedDropped && obj) {
+      // Only deliberate user interaction wakes a cold-hibernated tab (NEVER passive scroll/mouseover/mousemove/resize!)
+      var isPassive = obj.t === 'scroll' || obj.t === 'resize' || (obj.t === 'mouse' && (obj.e === 'mouseover' || obj.e === 'mousemove'));
+      if (isPassive) return;
       if (rateLimitedUntil && Date.now() < rateLimitedUntil) return;
       hibernatedDropped = false;
       connect();
