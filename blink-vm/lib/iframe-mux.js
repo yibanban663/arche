@@ -80,6 +80,9 @@ class IframeMuxHost {
     this._batchTimer = null;
     this._batchFlushing = false;
     this.batchStats = { batchesDispatched: 0, eventsBatched: 0 };
+    this._unmountsSinceGc = 0;
+    this._lastGcAt = 0;
+    this.gcRuns = 0;
   }
 
   enqueueSlotAction(slot, action) {
@@ -678,10 +681,10 @@ class IframeMuxHost {
             ));
             const now = performance.now();
             if (populated && !populatedAt) populatedAt = now;
-            if (loadedAt && (now - loadedAt >= 180 || (populated && now - loadedAt >= 60))) return fin();
-            if ((rs === 'interactive' || rs === 'complete') && populatedAt && (now - populatedAt >= 260)) return fin();
+            if (loadedAt && (now - loadedAt >= 60 || (populated && now - loadedAt >= 15))) return fin();
+            if ((rs === 'interactive' || rs === 'complete') && populatedAt && (now - populatedAt >= 50)) return fin();
           } catch (e) {}
-        }, 40);
+        }, 20);
         ifr.onload = () => {
           if (!loadedAt) loadedAt = performance.now();
         };
@@ -715,8 +718,17 @@ class IframeMuxHost {
     // Recycle empty host BrowserContext once all slots drain -> 100% OS memory reclaim!
     // Mark recycling synchronously BEFORE awaiting destroy() so pickMuxHost never hands out a dying host!
     this.lastUsedAt = Date.now();
+    this._unmountsSinceGc++;
     if (this.slots.size === 0 && this.peakSlots >= 4 && !this.recycling && this.browser && this.browser.connected) {
       await this.destroy(true);
+    } else if (this.slots.size > 0 && this._unmountsSinceGc >= 20 && (this.lastUsedAt - this._lastGcAt) >= 15000 && this.cdp && this.ready && !this.recycling) {
+      // Periodic gentle GC + moderate pressure hint so long-lived hosts return freed iframe heap pages to Linux OS!
+      this._unmountsSinceGc = 0;
+      this._lastGcAt = this.lastUsedAt;
+      this.gcRuns++;
+      const cdpRef = this.cdp;
+      cdpRef.send('Memory.simulatePressureNotification', { level: 'moderate' }).catch(() => {});
+      cdpRef.send('HeapProfiler.collectGarbage').catch(() => {});
     }
   }
 

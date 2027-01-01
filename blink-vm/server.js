@@ -68,6 +68,7 @@ const BG_WARM_MS = Number(process.env.SPLIT_BG_WARM_MS || 3000);
 const BG_COLD_MS = Number(process.env.SPLIT_BG_COLD_MS || 15000);
 const PRESSURE_WARM_MS = Number(process.env.SPLIT_PRESSURE_WARM_MS || 15000);
 const PRESSURE_COLD_MS = Number(process.env.SPLIT_PRESSURE_COLD_MS || (CLIENT_OFFLOAD ? 25000 : 90000));
+const MAX_COLD_PER_SWEEP = Math.max(1, Number(process.env.SPLIT_MAX_COLD_PER_SWEEP || 16));
 const IDLE_MUX_HOST_MS = Number(process.env.SPLIT_IDLE_MUX_HOST_MS || 60000);
 const PRESSURE_IDLE_MUX_HOST_MS = Number(process.env.SPLIT_PRESSURE_IDLE_MUX_HOST_MS || 15000);
 function detectContainerMemoryMB() {
@@ -629,13 +630,14 @@ const sweeper = setInterval(() => {
   const effWarmMs = pressure ? Math.min(WARM_FREEZE_MS, PRESSURE_WARM_MS) : WARM_FREEZE_MS;
   const effColdMs = pressure ? Math.min(COLD_HIBERNATE_MS, PRESSURE_COLD_MS) : COLD_HIBERNATE_MS;
 
+  const coldCandidates = [];
   for (const s of activeSessions) {
     if (s.closed) continue;
     const idle = now - s.lastActivityAt;
     if (s.hidden && s.hiddenAt > 0) {
       const hiddenFor = now - s.hiddenAt;
       if (BG_COLD_MS > 0 && s.state !== 'cold' && hiddenFor >= BG_COLD_MS) {
-        s.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
+        coldCandidates.push({ s, age: hiddenFor + 1000000 });
         continue;
       } else if (BG_WARM_MS > 0 && s.state === 'hot' && hiddenFor >= BG_WARM_MS) {
         s.warmFreeze().catch(() => {});
@@ -643,9 +645,18 @@ const sweeper = setInterval(() => {
       }
     }
     if (effColdMs > 0 && s.state !== 'cold' && idle >= effColdMs) {
-      s.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
+      coldCandidates.push({ s, age: idle });
     } else if (effWarmMs > 0 && s.state === 'hot' && idle >= effWarmMs) {
       s.warmFreeze().catch(() => {});
+    }
+  }
+  // Smooth rate-limited cold dehydration (oldest idle first) prevents 700% CPU spikes when hundreds cross idle TTL together!
+  if (coldCandidates.length > 0) {
+    coldCandidates.sort((a, b) => b.age - a.age);
+    const maxThisTick = pressure ? (MAX_COLD_PER_SWEEP * 2) : MAX_COLD_PER_SWEEP;
+    const limit = Math.min(coldCandidates.length, maxThisTick);
+    for (let i = 0; i < limit; i++) {
+      coldCandidates[i].s.coldHibernate({ dropWs: DROP_WS_ON_COLD }).catch(() => {});
     }
   }
   for (const [tok, rec] of pendingDownloads.entries()) {
@@ -963,6 +974,7 @@ function getStats() {
   let muxHostsTotal = 0;
   let hostBatchesDispatched = 0;
   let hostBatchEventsTotal = 0;
+  let hostGcRuns = 0;
   for (const slot of pool) {
     if (!slot || !slot.muxHosts) continue;
     for (const list of slot.muxHosts.values()) {
@@ -972,6 +984,7 @@ function getStats() {
           hostBatchesDispatched += h.batchStats.batchesDispatched || 0;
           hostBatchEventsTotal += h.batchStats.eventsBatched || 0;
         }
+        if (h && h.gcRuns) hostGcRuns += h.gcRuns;
       }
     }
   }
@@ -991,9 +1004,11 @@ function getStats() {
     clientOffload: CLIENT_OFFLOAD,
     coldHibernateMs: COLD_HIBERNATE_MS,
     warmFreezeMs: WARM_FREEZE_MS,
+    maxColdPerSweep: MAX_COLD_PER_SWEEP,
     hostBatchesDispatched,
     hostBatchEventsTotal,
     hostBatchAvgSize: hostBatchesDispatched > 0 ? +(hostBatchEventsTotal / hostBatchesDispatched).toFixed(2) : 0,
+    hostGcRuns,
     stateStore: stateStore.stats(),
     browserPool: pool.filter((s) => s && s.browser && s.browser.connected).length,
     shardPool: pool.reduce((sum, s) => sum + ((s && s.shards) ? s.shards.length : 0), 0),
