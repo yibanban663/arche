@@ -89,5 +89,7 @@
     upgradeToLiveBlink(e.target, buildHint(e.target, 'submit'));
   }, true);
 
-  window.__archeL0State = function () { return { tier: 'L0-static-lazy', upgraded: upgraded }; };
+  if (!document.querySelector('meta[name="x-tk"]')) {
+    window.__archeL0State = function () { return { tier: 'L0-static-lazy', upgraded: upgraded }; };
+  }
 })();

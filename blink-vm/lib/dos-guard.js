@@ -45,6 +45,8 @@ function normalizeIp(raw) {
 
 function createDosGuard(opts = {}) {
   const secret = String(opts.secret || crypto.randomBytes(32).toString('hex'));
+  const cookieName = String(opts.cookieName || 'split_sid').replace(/[^a-zA-Z0-9_-]/g, '') || 'split_sid';
+  const cookieRe = new RegExp(`(?:^|;\\s*)${cookieName}=([a-f0-9]{24,64})(?:\\.([a-f0-9]{16}))?`, 'i');
   const trustProxyHeaders = opts.trustProxyHeaders !== false;
   const wsStrictAuth = opts.wsStrictAuth !== false; // default TRUE: raw unauthenticated WS -> 403!
   const wsTicketTtlSec = Math.max(30, Number(opts.wsTicketTtlSec || 300));
@@ -114,7 +116,7 @@ function createDosGuard(opts = {}) {
   }
 
   function parseSignedSidCookie(cookieHdr) {
-    const m = /(?:^|;\s*)split_sid=([a-f0-9]{24,64})(?:\.([a-f0-9]{16}))?/i.exec(String(cookieHdr || ''));
+    const m = cookieRe.exec(String(cookieHdr || ''));
     if (!m) return { sid: '', signed: false, raw: '' };
     const rawSid = m[1];
     const sig = m[2] || '';
@@ -327,6 +329,7 @@ function createDosGuard(opts = {}) {
   }
 
   return {
+    cookieName,
     wsStrictAuth,
     authPoolReserveRatio,
     maxAnonHotPerIp,

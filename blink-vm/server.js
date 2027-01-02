@@ -114,6 +114,7 @@ const ISOLATION_MODE = RAW_ISOLATION_MODE === 'strict' ? 'strict-process' : RAW_
 const AUTH_ISOLATION_MODE = String(process.env.SPLIT_AUTH_ISOLATION || 'shared-shard').trim().toLowerCase(); // 'shared-shard' | 'strict-process'
 const STATE_ALLOW_PLAINTEXT = process.env.SPLIT_STATE_ALLOW_PLAINTEXT === '1';
 const ASSET_STRICT_SIGN = process.env.SPLIT_ASSET_STRICT_SIGN !== '0';
+const STEALTH_MODE = process.env.SPLIT_STEALTH_MODE === '1';
 const WS_MAX_PAYLOAD_BYTES = Math.max(32768, Number(process.env.SPLIT_WS_MAX_PAYLOAD || 256 * 1024));
 const WS_MSG_BURST = Math.max(30, Number(process.env.SPLIT_WS_MSG_BURST || 240));
 const WS_MSG_PER_SEC = Math.max(20, Number(process.env.SPLIT_WS_MSG_PER_SEC || 150));
@@ -131,6 +132,14 @@ const WAKE_PER_MIN_IP = Number(process.env.SPLIT_WAKE_PER_MIN_IP || 30);
 const AUTH_POOL_RESERVE_RATIO = Number(process.env.SPLIT_AUTH_POOL_RESERVE || 0.80);
 const MAX_ANON_HOT_PER_IP = Number(process.env.SPLIT_MAX_ANON_HOT_PER_IP || 8);
 const COOKIE_SECRET = readSecretEnv('SPLIT_COOKIE_SECRET') || ADMIN_SECRET || PHANTOM_SECRET;
+const COOKIE_NAME = (() => {
+  const custom = String(process.env.SPLIT_COOKIE_NAME || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (custom) return custom;
+  if (STEALTH_MODE) {
+    return '_s' + crypto.createHmac('sha256', COOKIE_SECRET).update('arche-stealth-cookie-v1').digest('hex').slice(0, 10);
+  }
+  return 'split_sid';
+})();
 const STATE_ENC_SECRET = readSecretEnv('SPLIT_STATE_ENC_SECRET') || readSecretEnv('SPLIT_COOKIE_SECRET') || ADMIN_SECRET || '';
 const SECRETS_SEPARATED = Boolean(
   ADMIN_SECRET && COOKIE_SECRET && STATE_ENC_SECRET &&
@@ -179,6 +188,7 @@ const stateStore = createStateStore({
 });
 const dosGuard = createDosGuard({
   secret: COOKIE_SECRET,
+  cookieName: COOKIE_NAME,
   trustProxyHeaders: TRUST_PROXY_HEADERS,
   wsStrictAuth: WS_STRICT_AUTH,
   wakeBurstSid: WAKE_BURST_SID,
@@ -499,7 +509,8 @@ async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade =
     outHtml = phantomEngine.encodeTextNodes(outHtml, c.perm);
   }
   if (wsTicket) {
-    injectTags += `<meta name="arche-ws-ticket" content="${String(wsTicket).replace(/[^a-zA-Z0-9._-]/g, '')}" data-split-shell="1">`;
+    const tkName = STEALTH_MODE ? 'x-tk' : 'arche-ws-ticket';
+    injectTags += `<meta name="${tkName}" content="${String(wsTicket).replace(/[^a-zA-Z0-9._-]/g, '')}" data-split-shell="1">`;
   }
   if (withLazyUpgrade) {
     injectTags += '<script src="/rbi-lazy.js" defer data-split-shell="1"></script>';
@@ -761,7 +772,7 @@ function isHttpsReq(req) {
 }
 
 function makeSignedSidCookieHeader(cookieVal, req) {
-  return `split_sid=${cookieVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${isHttpsReq(req) ? '; Secure' : ''}`;
+  return `${COOKIE_NAME}=${cookieVal}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${isHttpsReq(req) ? '; Secure' : ''}`;
 }
 
 // 3-Tier Adaptive Thermal Sweeper + Background Tab Fast Dehydration (3s Warm / 15s Cold + Idle-WS-Drop!)
@@ -857,17 +868,18 @@ function buildShellHtml(sid, wafRiskScore, wafAction, wsTicket) {
     const c = phantomEngine.getSessionCipher(sid);
     phStyle = `<style data-split-shell="1">@font-face{font-family:'${c.family}';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}@font-face{font-family:'XyPh';src:url('data:font/ttf;base64,${c.b64}') format('truetype');unicode-range:U+E100-E13F;font-display:swap;}body{font-family:'${c.family}','XyPh',-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;}</style>`;
   }
-  if (wafRiskScore > 0 || wafAction) {
+  if (!STEALTH_MODE && (wafRiskScore > 0 || wafAction)) {
     phMeta = `<meta name="arche-waf" content="risk=${Number(wafRiskScore) || 0};act=${String(wafAction || '').replace(/[^a-z0-9_-]/gi, '')}" data-split-shell="1">`;
   }
   if (wsTicket) {
-    tkMeta = `<meta name="arche-ws-ticket" content="${String(wsTicket).replace(/[^a-zA-Z0-9._-]/g, '')}" data-split-shell="1">`;
+    const tkName = STEALTH_MODE ? 'x-tk' : 'arche-ws-ticket';
+    tkMeta = `<meta name="${tkName}" content="${String(wsTicket).replace(/[^a-zA-Z0-9._-]/g, '')}" data-split-shell="1">`;
   }
   return Buffer.from(
     '<!doctype html><html lang="zh-CN"><head>'
     + '<meta charset="utf-8" data-split-shell="1">'
     + '<meta name="viewport" content="width=device-width,initial-scale=1" data-split-shell="1">'
-    + '<title data-split-shell="1">Arche 3.3 True-Blink Split-VM</title>'
+    + `<title data-split-shell="1">${STEALTH_MODE ? '' : 'Arche 3.4 True-Blink Split-VM'}</title>`
     + phMeta
     + tkMeta
     + phStyle
@@ -928,7 +940,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
   if (FORBIDDEN_ASSET_EXT.has(ext)) {
     serverStats.jsBlocked++;
     res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Blocked by Arche 3.3 True-RBI: origin scripts never leave the server');
+    return res.end(STEALTH_MODE ? 'Forbidden' : 'Blocked by Arche 3.3 True-RBI: origin scripts never leave the server');
   }
   const sid = parseSid(req.headers.cookie);
   const cred = (!isExternal && sid) ? stateStore.getSync(effSite.id, sid) : null;
@@ -1378,14 +1390,14 @@ const server = http.createServer((req, res) => {
   if (!site) {
     serverStats.sitesMisdirected421++;
     res.writeHead(421, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Misdirected Request: site not registered in Arche 3.3');
+    return res.end(STEALTH_MODE ? 'Misdirected Request' : 'Misdirected Request: site not registered in Arche 3.3');
   }
 
   if (p === '/split/static' || p === '/rbi/static') {
     const allowedStatic = L0_LAZY_PUBLIC || Boolean(site.l0LazyPublic) || checkInternalAccess(req) || canTrustProxyHeaders(req) && String(req.headers['x-waf-action'] || '').toLowerCase() === 'static';
     if (!allowedStatic) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-      return res.end('L0 static endpoint disabled for this site');
+      return res.end(STEALTH_MODE ? 'Forbidden' : 'L0 static endpoint disabled for this site');
     }
     let sid = parseSid(req.headers.cookie);
     let setCookieVal = '';
@@ -1404,8 +1416,8 @@ const server = http.createServer((req, res) => {
         'cache-control': 'no-store',
         'content-security-policy': SHELL_CSP,
         'x-content-type-options': 'nosniff',
-        'x-arche-tier': 'L0-static-clean',
       };
+      if (!STEALTH_MODE) hdrs['x-arche-tier'] = 'L0-static-clean';
       if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
@@ -1414,7 +1426,7 @@ const server = http.createServer((req, res) => {
       const eh = { 'content-type': 'text/plain; charset=utf-8' };
       if (err && err.retryAfterSec) eh['retry-after'] = String(err.retryAfterSec);
       res.writeHead(code, eh);
-      res.end('static snapshot error: ' + (err && err.message || err));
+      res.end(STEALTH_MODE ? 'Service Unavailable' : ('static snapshot error: ' + (err && err.message || err)));
     });
     return;
   }
@@ -1515,7 +1527,7 @@ const server = http.createServer((req, res) => {
       if (!verified.ok) {
         serverStats.unsignedAssetsBlocked++;
         res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-        return res.end('Forbidden: unsigned external asset token');
+        return res.end(STEALTH_MODE ? 'Forbidden' : 'Forbidden: unsigned external asset token');
       }
       extUrl = verified.url;
     } else {
@@ -1523,7 +1535,7 @@ const server = http.createServer((req, res) => {
       const b64Part = dot > 0 ? rawEnc.slice(0, dot) : rawEnc;
       try { extUrl = Buffer.from(b64Part, 'base64url').toString('utf8'); } catch (e) {}
     }
-    if (!/^https?:\/\//i.test(extUrl)) { res.writeHead(400); return res.end('bad ext asset'); }
+    if (!/^https?:\/\//i.test(extUrl)) { res.writeHead(400); return res.end('Bad Request'); }
     return proxySafeAsset(req, res, extUrl, true, 3, false, site);
   }
   if (p === '/favicon.ico' || p === '/favicon.svg') return proxySafeAsset(req, res, p, false, 3, true, site);
@@ -1545,7 +1557,7 @@ const server = http.createServer((req, res) => {
   const { wafAction, wafRiskScore } = parseWafDecision(req);
   if (wafAction === 'block') {
     res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-    return res.end('Blocked by Xuying WAF + Arche 3.3');
+    return res.end(STEALTH_MODE ? 'Forbidden' : 'Blocked by Xuying WAF + Arche 3.3');
   }
   const credLocal = sid ? stateStore.getSync(site.id, sid) : null;
   const hasAuth = Boolean(credLocal && (credLocal.realToken || (credLocal.cookies && credLocal.cookies.size > 0)));
@@ -1564,8 +1576,8 @@ const server = http.createServer((req, res) => {
         'cache-control': 'no-store',
         'content-security-policy': SHELL_CSP,
         'x-content-type-options': 'nosniff',
-        'x-arche-tier': 'L0-static-clean',
       };
+      if (!STEALTH_MODE) hdrs['x-arche-tier'] = 'L0-static-clean';
       if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
@@ -1574,7 +1586,7 @@ const server = http.createServer((req, res) => {
       const eh = { 'content-type': 'text/plain; charset=utf-8' };
       if (err && err.retryAfterSec) eh['retry-after'] = String(err.retryAfterSec);
       res.writeHead(code, eh);
-      res.end('static snapshot failed');
+      res.end(STEALTH_MODE ? 'Service Unavailable' : 'static snapshot failed');
     });
     return;
   }
@@ -1584,8 +1596,10 @@ const server = http.createServer((req, res) => {
     'content-security-policy': SHELL_CSP,
     'x-content-type-options': 'nosniff',
     'x-frame-options': 'SAMEORIGIN',
-    'x-arche-tier': (wafAction === 'shield' || wafRiskScore >= WAF_RISK_SHIELD_THRESHOLD) ? 'L2-xuying-shield' : 'L1-true-blink',
   };
+  if (!STEALTH_MODE) {
+    hdrs['x-arche-tier'] = (wafAction === 'shield' || wafRiskScore >= WAF_RISK_SHIELD_THRESHOLD) ? 'L2-xuying-shield' : 'L1-true-blink';
+  }
   if (!sid) {
     const minted = dosGuard.mintSignedSid();
     sid = minted.sid;
@@ -1618,7 +1632,7 @@ server.on('upgrade', (req, socket, head) => {
   if (!isSameSiteOrigin(req, false)) {
     dosGuard.recordOriginRejected();
     recordSecurityAlert({ type: 'ws_origin_blocked', origin: String(req.headers.origin || ''), site: site.id });
-    socket.write('HTTP/1.1 403 Forbidden\r\nX-RBI-Error: origin_mismatch\r\nConnection: close\r\n\r\n');
+    socket.write(`HTTP/1.1 403 Forbidden\r\n${STEALTH_MODE ? '' : 'X-RBI-Error: origin_mismatch\r\n'}Connection: close\r\n\r\n`);
     socket.destroy();
     return;
   }
@@ -2048,7 +2062,7 @@ process.on('unhandledRejection', (err) => {
     pool.push(await launchRasterlessBrowser(i));
   }
   server.listen(PORT, BIND, () => {
-    console.log(`[arche-3.4.4-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, authIso=${AUTH_ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, assetStrictSign=${ASSET_STRICT_SIGN}, ksm=${Boolean(KSM_PRELOAD_PATH)}, secretsSeparated=${SECRETS_SEPARATED}, secretsStrong=${SECRETS_STRONG})`);
+    console.log(`[arche-3.4.5-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, authIso=${AUTH_ISOLATION_MODE}, stealth=${STEALTH_MODE}, cookie=${COOKIE_NAME}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, assetStrictSign=${ASSET_STRICT_SIGN}, ksm=${Boolean(KSM_PRELOAD_PATH)}, secretsSeparated=${SECRETS_SEPARATED}, secretsStrong=${SECRETS_STRONG})`);
     if (ADMIN_SECRET && !SECRETS_STRONG) {
       console.warn('[arche-security] WARNING: configure 3 distinct >=32-char random secrets via SPLIT_ADMIN_SECRET_FILE, SPLIT_COOKIE_SECRET_FILE, and SPLIT_STATE_ENC_SECRET_FILE');
     }

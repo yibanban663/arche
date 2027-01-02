@@ -897,7 +897,7 @@
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     var wafQs = '';
-    var ticketMeta = document.querySelector('meta[name="arche-ws-ticket"]');
+    var ticketMeta = document.querySelector('meta[name="x-tk"], meta[name="arche-ws-ticket"]');
     if (ticketMeta) {
       var tk = String(ticketMeta.getAttribute('content') || '').trim();
       if (tk) wafQs += '&t=' + encodeURIComponent(tk);
@@ -959,21 +959,23 @@
     };
   }
 
-  window.__splitDebug = function () {
-    return {
-      engine: 'arche-3.4-true-blink',
-      nodes: nodeMap.size,
-      lifeState: lifeState,
-      lastServerUs: lastServerUs,
-      lastRttMs: lastRttMs,
-      totalBatches: totalBatches,
-      totalOpsBytes: totalOpsBytes,
-      ready: !!(ws && ws.readyState === 1),
-      inputsCoalesced: offloadStats.inputsCoalesced,
-      hoversSuppressed: offloadStats.hoversSuppressed,
-      scrollsSuppressed: offloadStats.scrollsSuppressed,
-      coldDraftsReplayed: offloadStats.coldDraftsReplayed,
+  if (!document.querySelector('meta[name="x-tk"]')) {
+    window.__splitDebug = function () {
+      return {
+        engine: 'arche-3.4-true-blink',
+        nodes: nodeMap.size,
+        lifeState: lifeState,
+        lastServerUs: lastServerUs,
+        lastRttMs: lastRttMs,
+        totalBatches: totalBatches,
+        totalOpsBytes: totalOpsBytes,
+        ready: !!(ws && ws.readyState === 1),
+        inputsCoalesced: offloadStats.inputsCoalesced,
+        hoversSuppressed: offloadStats.hoversSuppressed,
+        scrollsSuppressed: offloadStats.scrollsSuppressed,
+        coldDraftsReplayed: offloadStats.coldDraftsReplayed,
+      };
     };
-  };
+  }
   connect();
 })();
