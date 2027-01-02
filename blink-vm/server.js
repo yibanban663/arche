@@ -1900,7 +1900,10 @@ server.on('upgrade', (req, socket, head) => {
           if (newShard.active > newShard.peakActive) newShard.peakActive = newShard.active;
         }
         try {
-          const handoffPath = oldSess.lastPath || startPath || '/';
+          const livePath = (typeof oldSess.captureLivePath === 'function')
+            ? await oldSess.captureLivePath().catch(() => oldSess.lastPath)
+            : oldSess.lastPath;
+          const handoffPath = livePath || oldSess.lastPath || startPath || '/';
           await newSess.start(handoffPath);
           if (cleaned || ws.readyState !== 1) {
             newSlot.active = Math.max(0, newSlot.active - 1);

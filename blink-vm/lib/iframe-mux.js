@@ -973,6 +973,23 @@ class IframeMuxSession {
     if (token) this.sendOps([[OP.DOWNLOAD, token, safeName]]);
   }
 
+  async captureLivePath() {
+    if (this.closed || !this.host || !this.host.page || !this.host.ready) return this.lastPath || '/';
+    try {
+      const live = await this.host.page.evaluate((slotId) => {
+        const ifr = document.getElementById('arche_slot_' + slotId);
+        const loc = ifr && ifr.contentWindow && ifr.contentWindow.location;
+        if (!loc || !loc.pathname) return '';
+        return String(loc.pathname + (loc.search || ''));
+      }, this.slotId).catch(() => '');
+      if (live && live.startsWith('/') && !live.startsWith('//')) {
+        this.lastPath = live;
+        return live;
+      }
+    } catch (e) {}
+    return this.lastPath || '/';
+  }
+
   async startSnapshot() {
     if (this.closed || !this.host.page) return;
     await this.host.page.evaluate((slotId, bKey) => {
