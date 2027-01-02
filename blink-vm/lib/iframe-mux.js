@@ -11,7 +11,6 @@
 
 const http = require('node:http');
 const https = require('node:https');
-const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -20,7 +19,19 @@ const { OP, encodePacket } = require('./protocol');
 const { parseImageDimensions, makeStubSvg } = require('./img-header');
 const { buildBlinkBridgeScript } = require('./blink-bridge');
 const { sharedImageStubCache, sharedStaticCache, HONEYPOT_NID } = require('./blink-session');
-const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet, isCacheableStaticResponse } = require('./net-guard');
+const {
+  sharedHttpAgent,
+  sharedHttpsAgent,
+  MAX_UPSTREAM_BODY_BYTES,
+  isBlockedExternalHost,
+  safeExternalLookup,
+  decompressBounded,
+  signExternalAssetUrlsInOps,
+  lruSet,
+  isCacheableStaticResponse,
+} = require('./net-guard');
+
+const MAX_CLIENT_TEXT_LEN = 65536;
 
 const muxIncompatibleOrigins = new Set(); // origins detected doing top.location frame-busting -> auto-fallback to shared-shard!
 
@@ -59,6 +70,7 @@ class IframeMuxHost {
     this.assetPrefix = opts.assetPrefix || '/rbi';
     this.maxSlots = Number(opts.maxSlots || 100);
     this.authWsRelay = opts.authWsRelay || null;
+    this.bridgeKey = '__ab_' + randomHex(12);
 
     this.ctx = null;
     this.page = null;
@@ -71,6 +83,7 @@ class IframeMuxHost {
     this.slots = new Map();          // slotId -> IframeMuxSession
     this.frameIdToSlot = new Map();  // CDP frameId -> IframeMuxSession
     this.parentFrameMap = new Map(); // childFrameId -> parentFrameId
+    this.execCtxToFrameId = new Map(); // CDP executionContextId -> frameId (authenticates binding calls!)
     this.lastActiveSlot = null;      // tracks latest interacting slot for dialog attribution
     this.lastUsedAt = Date.now();
     this.peakSlots = 0;
@@ -115,36 +128,37 @@ class IframeMuxHost {
         this.batchStats.batchesDispatched++;
         this.batchStats.eventsBatched += payload.length;
         try {
-          await this.page.evaluate((items) => {
-            const frames = window.__archeMuxFrames;
+          await this.page.evaluate((items, bKey) => {
             for (let i = 0; i < items.length; i++) {
               const sid = items[i][0];
               const act = items[i][1];
               try {
+                const ifr = document.getElementById('arche_slot_' + sid);
+                if (!ifr) continue;
                 if (act.t === 'resize') {
-                  const ifr = document.getElementById('arche_slot_' + sid);
-                  if (ifr) { ifr.style.width = act.w + 'px'; ifr.style.height = act.h + 'px'; }
+                  ifr.style.width = act.w + 'px';
+                  ifr.style.height = act.h + 'px';
                 } else if (act.t === 'nav_url') {
-                  const ifr = document.getElementById('arche_slot_' + sid);
-                  if (ifr) ifr.src = act.url;
+                  ifr.src = act.url;
                 } else {
-                  const w = frames && frames.get(sid);
-                  if (!w) continue;
+                  const w = ifr.contentWindow;
+                  const api = w && w[bKey];
+                  if (!api) continue;
                   if (act.t === 'input') {
-                    if (w.__archeSetInput) w.__archeSetInput(act.nid, act.v, false, act.chg);
+                    if (api.setInput) api.setInput(act.nid, act.v, false, act.chg);
                   } else if (act.t === 'check') {
-                    if (w.__archeSetInput) w.__archeSetInput(act.nid, act.chk, true, true);
+                    if (api.setInput) api.setInput(act.nid, act.chk, true, true);
                   } else if (act.t === 'scroll') {
-                    if (w.__archeSyncScroll) w.__archeSyncScroll(act.nid, act.st, act.sl);
+                    if (api.syncScroll) api.syncScroll(act.nid, act.st, act.sl);
                   } else if (act.t === 'nav_spa') {
-                    if (w.__archeNav) w.__archeNav(act.p);
+                    if (api.nav) api.nav(act.p);
                   } else if (act.t === 'dispatch') {
-                    if (w.__archeDispatch) w.__archeDispatch(act.m);
+                    if (api.dispatch) api.dispatch(act.m);
                   }
                 }
               } catch (e) {}
             }
-          }, payload);
+          }, payload, this.bridgeKey);
         } catch (e) {}
         for (const item of batch) item.resolve();
       }
@@ -195,12 +209,29 @@ class IframeMuxHost {
     await this.cdp.send('Runtime.addBinding', { name: '__archeMuxDownload' });
     await this.cdp.send('Runtime.addBinding', { name: '__archeMuxStorage' });
 
+    // Track executionContextId -> frameId so Runtime.bindingCalled NEVER trusts attacker-controlled slotId!
+    this.cdp.on('Runtime.executionContextCreated', (ev) => {
+      const ctx = ev && ev.context;
+      const fid = ctx && ctx.auxData && ctx.auxData.frameId;
+      if (ctx && ctx.id && fid) this.execCtxToFrameId.set(ctx.id, fid);
+    });
+    this.cdp.on('Runtime.executionContextDestroyed', (ev) => {
+      if (ev && ev.executionContextId) this.execCtxToFrameId.delete(ev.executionContextId);
+    });
+    this.cdp.on('Runtime.executionContextsCleared', () => {
+      this.execCtxToFrameId.clear();
+    });
+
     this.cdp.on('Runtime.bindingCalled', (ev) => {
       try {
         const pair = JSON.parse(ev.payload);
         if (!Array.isArray(pair) || pair.length < 2) return;
-        const slot = this.slots.get(String(pair[0]));
-        if (!slot || slot.closed) return;
+        // Strict caller authentication via CDP executionContextId -> frameId -> slot!
+        // Prevents a compromised iframe from spoofing another slot's slotId in pair[0]!
+        const callerFrameId = this.execCtxToFrameId.get(ev.executionContextId);
+        const callerSlot = callerFrameId ? this.resolveSlotForFrame(callerFrameId) : null;
+        if (!callerSlot || callerSlot.closed || callerSlot.slotId !== String(pair[0])) return;
+        const slot = callerSlot;
         if (ev.name === '__archeMuxEmit') {
           slot.sendOps(pair[1]);
         } else if (ev.name === '__archeMuxDownload') {
@@ -280,6 +311,7 @@ class IframeMuxHost {
       muxMode: true,
       assetPrefix: this.assetPrefix,
       wsRelayPort,
+      bridgeKey: this.bridgeKey,
     });
     await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: bridgeSrc });
 
@@ -386,6 +418,21 @@ class IframeMuxHost {
           respHeaders.push({ name: 'cache-control', value: 'public, max-age=31536000, immutable' });
         }
 
+        // On subsequent MPA full-document navigation inside a mux iframe, deliver a one-time non-enumerable mailbox
+        // keyed by unguessable per-host bridgeKey + slotId, immediately deleted by addScriptToEvaluateOnNewDocument!
+        if (isDoc && slot && !slot.closed && frameId === slot.frameId && slot._initialStarted && this.page && this.ready) {
+          const reBoot = '__arche_mux__:' + JSON.stringify({
+            slotId: slot.slotId,
+            sid: slot.sid,
+            seedStorage: (slot.credStore && slot.credStore.storage) || {},
+            wsRelayKey: slot.wsRelayKey || '',
+          });
+          const mailKey = `${this.bridgeKey}_${slot.slotId}`;
+          await this.page.evaluate((mk, bn) => {
+            Object.defineProperty(window, mk, { value: bn, configurable: true, enumerable: false, writable: true });
+          }, mailKey, reBoot).catch(() => {});
+        }
+
         await cdpRef.send('Fetch.fulfillRequest', {
           requestId,
           responseCode: up.status || 200,
@@ -409,6 +456,9 @@ class IframeMuxHost {
     return new Promise((resolve, reject) => {
       let u;
       try { u = new URL(urlStr, this.origin); } catch (e) { return reject(e); }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        return resolve({ status: 403, headers: { 'content-type': 'text/plain' }, body: Buffer.from('blocked protocol') });
+      }
       const sameOrigin = u.origin === this.originObj.origin;
       if (!sameOrigin && isBlockedExternalHost(u.hostname)) {
         return resolve({ status: 403, headers: { 'content-type': 'text/plain' }, body: Buffer.from('blocked private host') });
@@ -459,6 +509,7 @@ class IframeMuxHost {
         headers: h,
         agent: u.protocol === 'https:' ? (sameOrigin && this.insecure ? undefined : sharedHttpsAgent) : sharedHttpAgent,
       };
+      if (!sameOrigin) reqOpts.lookup = safeExternalLookup;
       if (u.protocol === 'https:') {
         if (sameOrigin && (this.serverName || pinUpstream)) reqOpts.servername = this.serverName || u.hostname;
         if (sameOrigin && this.insecure) reqOpts.rejectUnauthorized = false;
@@ -485,25 +536,30 @@ class IframeMuxHost {
           }
           chunks.push(c);
         });
-        res.on('end', () => {
+        res.on('end', async () => {
           if (overflow || settled) return;
           let rawBody = Buffer.concat(chunks);
           const ce = String(res.headers['content-encoding'] || '').trim().toLowerCase();
           if (ce && rawBody.length) {
             try {
-              if (ce.includes('gzip')) rawBody = zlib.gunzipSync(rawBody);
-              else if (ce.includes('br')) rawBody = zlib.brotliDecompressSync(rawBody);
-              else if (ce.includes('deflate')) rawBody = zlib.inflateSync(rawBody);
-            } catch (e) {}
+              rawBody = await decompressBounded(rawBody, ce, MAX_UPSTREAM_BODY_BYTES);
+            } catch (e) {
+              if (e && e.code === 'ERR_DECOMPRESS_LIMIT') {
+                return finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('decompressed body too large') });
+              }
+            }
           }
+          let newlyAuthed = false;
           if (sameOrigin && cred) {
             const sc = res.headers['set-cookie'];
             if (sc) {
+              const hadCookies = cred.cookies && cred.cookies.size > 0;
               for (const line of (Array.isArray(sc) ? sc : [sc])) {
                 const pair = String(line).split(';')[0];
                 const eq = pair.indexOf('=');
                 if (eq > 0) cred.cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
               }
+              if (!hadCookies && cred.cookies.size > 0) newlyAuthed = true;
               if (slot) slot.persistStateDebounced();
             }
           }
@@ -518,11 +574,15 @@ class IframeMuxHost {
             try {
               const j = JSON.parse(rawBody.toString('utf8'));
               if (swapLoginTokens(j, cred)) {
+                newlyAuthed = true;
                 finalBody = Buffer.from(JSON.stringify(j), 'utf8');
                 outHeaders['content-length'] = String(finalBody.length);
                 if (slot) slot.persistStateDebounced();
               }
             } catch (e) {}
+          }
+          if (newlyAuthed && slot && typeof slot.onAuthAcquired === 'function') {
+            try { slot.onAuthAcquired(slot); } catch (e) {}
           }
 
           if (slot) {
@@ -616,19 +676,13 @@ class IframeMuxHost {
         this.cdp.on('Page.frameAttached', handler);
       });
 
-      await this.page.evaluate((slotId, sid, bootName, seedObj, wsKey, w, h) => {
-        if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
-        window.__archeMuxSeeds.set(slotId, seedObj || {});
-        if (!window.__archeMuxWsKeys) window.__archeMuxWsKeys = new Map();
-        if (wsKey) window.__archeMuxWsKeys.set(slotId, wsKey);
+      await this.page.evaluate((slotId, bootName, w, h) => {
         const ifr = document.createElement('iframe');
         ifr.id = 'arche_slot_' + slotId;
-        ifr.dataset.archeSlot = slotId;
-        ifr.dataset.archeSid = sid;
         ifr.name = bootName;
         ifr.style.cssText = `position:fixed;left:0;top:0;width:${w}px;height:${h}px;border:0;`;
         document.body.appendChild(ifr);
-      }, slot.slotId, slot.sid, bootPayload, slot.credStore.storage || {}, slot.wsRelayKey || '', slot.viewport.w, slot.viewport.h);
+      }, slot.slotId, bootPayload, slot.viewport.w, slot.viewport.h);
 
       const fid = await attachedPromise;
       if (fid && !slot.closed) {
@@ -705,9 +759,6 @@ class IframeMuxHost {
     }
     if (this.page && this.ready) {
       await this.page.evaluate((slotId) => {
-        if (window.__archeMuxFrames) window.__archeMuxFrames.delete(slotId);
-        if (window.__archeMuxSeeds) window.__archeMuxSeeds.delete(slotId);
-        if (window.__archeMuxWsKeys) window.__archeMuxWsKeys.delete(slotId);
         const ifr = document.getElementById('arche_slot_' + slotId);
         if (ifr) {
           try { ifr.src = 'about:blank'; } catch (e) {}
@@ -754,6 +805,7 @@ class IframeMuxHost {
     }
     this.frameIdToSlot.clear();
     this.parentFrameMap.clear();
+    this.execCtxToFrameId.clear();
     try { if (oldCdp) await oldCdp.detach().catch(() => {}); } catch (e) {}
     try { if (oldCtx) await oldCtx.close().catch(() => {}); } catch (e) {}
     this.recycling = false;
@@ -772,6 +824,8 @@ class IframeMuxSession {
     this.onColdEvict = typeof opts.onColdEvict === 'function' ? opts.onColdEvict : null;
     this.onRateLimited = typeof opts.onRateLimited === 'function' ? opts.onRateLimited : null;
     this.onDraftEvent = typeof opts.onDraftEvent === 'function' ? opts.onDraftEvent : null;
+    this.onAuthAcquired = typeof opts.onAuthAcquired === 'function' ? opts.onAuthAcquired : null;
+    this.assetSignSecret = String(opts.assetSignSecret || '');
     this._tempFiles = [];
     this.host = opts.host;
     this.origin = this.host.origin;
@@ -895,6 +949,7 @@ class IframeMuxSession {
       else if (op[0] === OP.META && op[1] && op[1].path) this.lastPath = op[1].path;
     }
     this.applyPhantomToOps(ops);
+    if (this.assetSignSecret) signExternalAssetUrlsInOps(ops, this.host.assetPrefix, this.assetSignSecret);
     const buf = encodePacket(ops);
     this.stats.batches++;
     this.stats.bytesSent += buf.length;
@@ -920,10 +975,11 @@ class IframeMuxSession {
 
   async startSnapshot() {
     if (this.closed || !this.host.page) return;
-    await this.host.page.evaluate((slotId) => {
-      const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-      if (w && typeof w.__archeStartSnapshot === 'function') w.__archeStartSnapshot();
-    }, this.slotId);
+    await this.host.page.evaluate((slotId, bKey) => {
+      const ifr = document.getElementById('arche_slot_' + slotId);
+      const api = ifr && ifr.contentWindow && ifr.contentWindow[bKey];
+      if (api && typeof api.startSnapshot === 'function') api.startSnapshot();
+    }, this.slotId, this.host.bridgeKey);
   }
 
   async start(initialPath) {
@@ -935,10 +991,11 @@ class IframeMuxSession {
     if (this.closed) return;
     const savedDraft = this.credStore && this.credStore.drafts ? this.credStore.drafts[startPath] : null;
     if (savedDraft && this.host.page && this.host.ready) {
-      const ok = await this.host.page.evaluate((slotId, d) => {
-        const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-        return w && typeof w.__archeRestoreDraft === 'function' ? w.__archeRestoreDraft(d) : false;
-      }, this.slotId, savedDraft).catch(() => false);
+      const ok = await this.host.page.evaluate((slotId, bKey, d) => {
+        const ifr = document.getElementById('arche_slot_' + slotId);
+        const api = ifr && ifr.contentWindow && ifr.contentWindow[bKey];
+        return api && typeof api.restoreDraft === 'function' ? api.restoreDraft(d) : false;
+      }, this.slotId, this.host.bridgeKey, savedDraft).catch(() => false);
       if (ok && this.onDraftEvent) { try { this.onDraftEvent('restored'); } catch (e) {} }
     }
     this._initialStarted = true;
@@ -952,12 +1009,12 @@ class IframeMuxSession {
     this.state = 'warm';
     this.stats.warmFreezes++;
     if (this.host.page && this.host.ready) {
-      await this.host.page.evaluate((slotId) => {
-        const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-        if (w && typeof w.__archeSetFrozen === 'function') w.__archeSetFrozen(true);
+      await this.host.page.evaluate((slotId, bKey) => {
         const ifr = document.getElementById('arche_slot_' + slotId);
+        const api = ifr && ifr.contentWindow && ifr.contentWindow[bKey];
+        if (api && typeof api.setFrozen === 'function') api.setFrozen(true);
         if (ifr) ifr.style.display = 'none';
-      }, this.slotId).catch(() => {});
+      }, this.slotId, this.host.bridgeKey).catch(() => {});
     }
     this.sendOps([[OP.META, { state: 'warm' }]]);
   }
@@ -966,12 +1023,12 @@ class IframeMuxSession {
     if (this.closed || this.state !== 'warm') return;
     const t0 = performance.now();
     if (this.host.page && this.host.ready) {
-      await this.host.page.evaluate((slotId) => {
+      await this.host.page.evaluate((slotId, bKey) => {
         const ifr = document.getElementById('arche_slot_' + slotId);
         if (ifr) ifr.style.display = '';
-        const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-        if (w && typeof w.__archeSetFrozen === 'function') w.__archeSetFrozen(false);
-      }, this.slotId).catch(() => {});
+        const api = ifr && ifr.contentWindow && ifr.contentWindow[bKey];
+        if (api && typeof api.setFrozen === 'function') api.setFrozen(false);
+      }, this.slotId, this.host.bridgeKey).catch(() => {});
     }
     this.state = 'hot';
     this.stats.warmWakeMs = +(performance.now() - t0).toFixed(1);
@@ -984,10 +1041,11 @@ class IframeMuxSession {
     this.state = 'cold';
     if (this.host.page && this.host.ready) {
       try {
-        const draft = await this.host.page.evaluate((slotId) => {
-          const w = window.__archeMuxFrames && window.__archeMuxFrames.get(slotId);
-          return w && typeof w.__archeCaptureDraft === 'function' ? w.__archeCaptureDraft() : null;
-        }, this.slotId).catch(() => null);
+        const draft = await this.host.page.evaluate((slotId, bKey) => {
+          const ifr = document.getElementById('arche_slot_' + slotId);
+          const api = ifr && ifr.contentWindow && ifr.contentWindow[bKey];
+          return api && typeof api.captureDraft === 'function' ? api.captureDraft() : null;
+        }, this.slotId, this.host.bridgeKey).catch(() => null);
         if (draft && this.credStore) {
           if (!this.credStore.drafts) this.credStore.drafts = {};
           const keys = Object.keys(this.credStore.drafts);
@@ -1027,9 +1085,10 @@ class IframeMuxSession {
     this._tempFiles.push(upDir);
     try {
       await this.host.cdp.send('DOM.enable');
-      const slotLit = JSON.stringify(this.slotId);
+      const slotLit = JSON.stringify('arche_slot_' + this.slotId);
+      const bKeyLit = JSON.stringify(this.host.bridgeKey);
       const evalRes = await this.host.cdp.send('Runtime.evaluate', {
-        expression: `(function(){var w=window.__archeMuxFrames&&window.__archeMuxFrames.get(${slotLit});return w&&w.__archeGetNode?w.__archeGetNode(${Number(inputNid)}):null;})()`,
+        expression: `(function(){var ifr=document.getElementById(${slotLit});var api=ifr&&ifr.contentWindow&&ifr.contentWindow[${bKeyLit}];return api&&api.getNode?api.getNode(${Number(inputNid)}):null;})()`,
         returnByValue: false,
       });
       if (evalRes && evalRes.result && evalRes.result.objectId) {
@@ -1125,10 +1184,15 @@ class IframeMuxSession {
       } else if (msg.t === 'scroll') {
         await this.host.enqueueSlotAction(this, { t: 'scroll', nid: Number(msg.nid) || 1, st: Number(msg.st) || 0, sl: Number(msg.sl) || 0 });
       } else if (msg.t === 'input') {
-        await this.host.enqueueSlotAction(this, { t: 'input', nid: Number(msg.nid), v: String(msg.v !== undefined ? msg.v : ''), chg: Boolean(msg.change) });
+        const rawV = String(msg.v !== undefined ? msg.v : '');
+        const safeV = rawV.length > MAX_CLIENT_TEXT_LEN ? rawV.slice(0, MAX_CLIENT_TEXT_LEN) : rawV;
+        await this.host.enqueueSlotAction(this, { t: 'input', nid: Number(msg.nid), v: safeV, chg: Boolean(msg.change) });
       } else if (msg.t === 'check') {
         await this.host.enqueueSlotAction(this, { t: 'check', nid: Number(msg.nid), chk: Boolean(msg.checked) });
       } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key' || msg.t === 'paste' || msg.t === 'dnd') {
+        if (msg.t === 'paste' && typeof msg.text === 'string' && msg.text.length > MAX_CLIENT_TEXT_LEN) {
+          msg = Object.assign({}, msg, { text: msg.text.slice(0, MAX_CLIENT_TEXT_LEN) });
+        }
         await this.host.enqueueSlotAction(this, { t: 'dispatch', m: msg });
       } else if (msg.t === 'nav') {
         const targetPath = String(msg.path || '/');

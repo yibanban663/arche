@@ -41,6 +41,7 @@ function createSiteRegistry(opts) {
   const o = opts || {};
   const defaultOriginRaw = String(o.defaultOrigin || '').replace(/\/+$/, '');
   const trustProxyHeaders = o.trustProxyHeaders !== false;
+  const authValidator = typeof o.authValidator === 'function' ? o.authValidator : null;
   const strictMultiSite = Boolean(o.strictMultiSite);
   const byId = new Map();
   const byHost = new Map();
@@ -138,12 +139,13 @@ function createSiteRegistry(opts) {
   // Returns { id, origin, originUrl, serverName, insecure } or null (caller should answer 421).
   function resolveForRequest(req) {
     const hdrs = (req && req.headers) || {};
-    const rbiSite = trustProxyHeaders ? normalizeHostKey(hdrs['x-rbi-site']) : '';
-    const rbiOrigin = trustProxyHeaders ? String(hdrs['x-rbi-origin'] || '').trim().replace(/\/+$/, '') : '';
-    const rbiUpstream = trustProxyHeaders ? String(hdrs['x-rbi-upstream'] || '').trim() : '';
-    const rbiServerName = trustProxyHeaders ? String(hdrs['x-rbi-server-name'] || '').trim() : '';
-    const rbiInsecure = trustProxyHeaders && String(hdrs['x-rbi-upstream-insecure'] || '').trim() === '1';
-    const hostKey = normalizeHostKey(hdrs['x-rbi-host'] || hdrs.host);
+    const allowProxyHdrs = trustProxyHeaders && (!authValidator || authValidator(req));
+    const rbiSite = allowProxyHdrs ? normalizeHostKey(hdrs['x-rbi-site']) : '';
+    const rbiOrigin = allowProxyHdrs ? String(hdrs['x-rbi-origin'] || '').trim().replace(/\/+$/, '') : '';
+    const rbiUpstream = allowProxyHdrs ? String(hdrs['x-rbi-upstream'] || '').trim() : '';
+    const rbiServerName = allowProxyHdrs ? String(hdrs['x-rbi-server-name'] || '').trim() : '';
+    const rbiInsecure = allowProxyHdrs && String(hdrs['x-rbi-upstream-insecure'] || '').trim() === '1';
+    const hostKey = normalizeHostKey((allowProxyHdrs && hdrs['x-rbi-host']) || hdrs.host);
 
     // 1. If trusted X-RBI-Origin header is supplied by Xuying proxy, honor it AND pin TCP dialing to X-RBI-Upstream
     //    so public domains pointing at WAF never loop back into WAF (supports 48+ vhosts on 1 internal IP)!

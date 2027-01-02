@@ -12,7 +12,6 @@
 
 const http = require('node:http');
 const https = require('node:https');
-const zlib = require('node:zlib');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -34,7 +33,21 @@ const { createDosGuard } = require('./lib/dos-guard');
 const { SAFE_ASSET_EXT } = require('./lib/protocol');
 const { createPhantomEngine } = require('./lib/phantom');
 const { createAuthWsRelay } = require('./lib/ws-relay');
-const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet, isCacheableStaticResponse } = require('./lib/net-guard');
+const {
+  sharedHttpAgent,
+  sharedHttpsAgent,
+  MAX_UPSTREAM_BODY_BYTES,
+  MAX_ASSET_DECOMPRESSED_BYTES,
+  isBlockedExternalHost,
+  safeExternalLookup,
+  decompressBounded,
+  isSafeSvgContent,
+  signExternalAssetUrl,
+  verifySignedExternalAssetToken,
+  signExternalAssetUrlsInText,
+  lruSet,
+  isCacheableStaticResponse,
+} = require('./lib/net-guard');
 const authWsRelay = createAuthWsRelay();
 
 function readSecretEnv(name) {
@@ -47,6 +60,7 @@ function readSecretEnv(name) {
 
 const STRICT_MULTI_SITE = process.env.SPLIT_MULTI_SITE_STRICT === '1';
 const TRUST_PROXY_HEADERS = process.env.SPLIT_TRUST_PROXY_HEADERS !== '0';
+const INTERNAL_PROXY_SECRET = readSecretEnv('SPLIT_INTERNAL_PROXY_SECRET');
 const DEFAULT_ORIGIN = String(process.env.SPLIT_ORIGIN || (STRICT_MULTI_SITE ? '' : 'http://10.1.1.192')).replace(/\/+$/, '');
 const PORT = Number(process.env.SPLIT_PORT || 18210);
 const BIND = process.env.SPLIT_BIND || '0.0.0.0';
@@ -55,6 +69,8 @@ const ASSET_PREFIX = String(process.env.SPLIT_ASSET_PREFIX || '/rbi').replace(/\
 const REDIS_URL = String(process.env.SPLIT_REDIS_URL || '').trim();
 const REDIS_TTL_SEC = Number(process.env.SPLIT_REDIS_TTL_SEC || 7200);
 const L0_LAZY_PUBLIC = process.env.SPLIT_L0_LAZY_PUBLIC === '1';
+const L0_MAX_CONCURRENT = Math.max(1, Math.min(16, Number(process.env.SPLIT_L0_MAX_CONCURRENT || 4)));
+const L0_MAX_QUEUE = Math.max(4, Math.min(64, Number(process.env.SPLIT_L0_MAX_QUEUE || 16)));
 const CLIENT_OFFLOAD = process.env.SPLIT_CLIENT_OFFLOAD === '1';
 const PHANTOM_ON = process.env.SPLIT_PHANTOM_DOM !== '0';
 const PHANTOM_AI_SHIELD = process.env.SPLIT_PHANTOM_AI_SHIELD !== '0';
@@ -93,8 +109,14 @@ const MEM_BUDGET_MB = (() => {
   }
   return CONTAINER_MEM_MB > 0 ? Math.max(1024, Math.round(CONTAINER_MEM_MB * 0.78)) : 3200;
 })();
-const RAW_ISOLATION_MODE = String(process.env.SPLIT_ISOLATION_MODE || 'iframe-mux').trim().toLowerCase();
-const ISOLATION_MODE = RAW_ISOLATION_MODE === 'strict' ? 'strict-process' : RAW_ISOLATION_MODE; // 'iframe-mux' | 'shared-shard' | 'strict-process'
+const RAW_ISOLATION_MODE = String(process.env.SPLIT_ISOLATION_MODE || 'hybrid').trim().toLowerCase();
+const ISOLATION_MODE = RAW_ISOLATION_MODE === 'strict' ? 'strict-process' : RAW_ISOLATION_MODE; // 'hybrid' | 'iframe-mux' | 'shared-shard' | 'strict-process'
+const AUTH_ISOLATION_MODE = String(process.env.SPLIT_AUTH_ISOLATION || 'shared-shard').trim().toLowerCase(); // 'shared-shard' | 'strict-process'
+const STATE_ALLOW_PLAINTEXT = process.env.SPLIT_STATE_ALLOW_PLAINTEXT === '1';
+const ASSET_STRICT_SIGN = process.env.SPLIT_ASSET_STRICT_SIGN !== '0';
+const WS_MAX_PAYLOAD_BYTES = Math.max(32768, Number(process.env.SPLIT_WS_MAX_PAYLOAD || 256 * 1024));
+const WS_MSG_BURST = Math.max(30, Number(process.env.SPLIT_WS_MSG_BURST || 240));
+const WS_MSG_PER_SEC = Math.max(20, Number(process.env.SPLIT_WS_MSG_PER_SEC || 150));
 const BROWSER_POOL_SIZE = Math.max(1, Math.min(12, Number(process.env.SPLIT_BROWSER_POOL || 4)));
 const SHARDS_PER_BROWSER = Math.max(1, Math.min(8, Number(process.env.SPLIT_SHARDS_PER_BROWSER || 4)));
 const MUX_MAX_SLOTS = Math.max(10, Math.min(200, Number(process.env.SPLIT_MUX_MAX_SLOTS || 100)));
@@ -147,8 +169,14 @@ const siteRegistry = createSiteRegistry({
   defaultOrigin: DEFAULT_ORIGIN,
   trustProxyHeaders: TRUST_PROXY_HEADERS,
   strictMultiSite: STRICT_MULTI_SITE,
+  authValidator: INTERNAL_PROXY_SECRET ? hasValidInternalProxyAuth : null,
 });
-const stateStore = createStateStore({ redisUrl: REDIS_URL, ttlSec: REDIS_TTL_SEC, encSecret: STATE_ENC_SECRET });
+const stateStore = createStateStore({
+  redisUrl: REDIS_URL,
+  ttlSec: REDIS_TTL_SEC,
+  encSecret: STATE_ENC_SECRET,
+  strictEncrypted: !STATE_ALLOW_PLAINTEXT,
+});
 const dosGuard = createDosGuard({
   secret: COOKIE_SECRET,
   trustProxyHeaders: TRUST_PROXY_HEADERS,
@@ -168,15 +196,19 @@ const sessionByKey = new Map(); // `${siteId}:${sid}` -> latest active session
 const sessionByTabId = new Map(); // tabId -> exact tab session (prevents multi-tab upload misrouting!)
 const activeSessions = new Set();
 const pendingDownloads = new Map();
+const inFlightUploads = new Set(); // sid -> prevents concurrent 20MB upload RAM amplification!
 const assetCache = new Map();
-const staticSnapshotCache = new Map(); // `${siteId}:${path}` -> { html, at }
-const staticSnapshotInflight = new Map(); // `${siteId}:${path}` -> Promise<string> (single-flight coalescing!)
+const staticSnapshotCache = new Map(); // `${siteId}:${pathOnly}` -> { html, at }
+const staticSnapshotInflight = new Map(); // `${siteId}:${pathOnly}` -> Promise<string> (single-flight coalescing!)
+let l0ActiveRenders = 0;
+const l0WaitQueue = [];
 const securityAlerts = []; // ring buffer (last 200 WAF/Xuying alerts)
 const serverStats = {
   jsBlocked: 0, assetsServed: 0, totalConnections: 0, uploadsTotal: 0, pressureMode: false,
   aiTrapsTriggered: 0, staticSnapshotsServed: 0, shieldEscalations: 0,
   muxSessionsStarted: 0, muxFallbacks: 0, muxHostsIdleReclaimed: 0, sitesMisdirected421: 0,
-  sameUserAffinityHits: 0, draftsPreserved: 0, draftsRestored: 0,
+  sameUserAffinityHits: 0, draftsPreserved: 0, draftsRestored: 0, authPromotions: 0,
+  unsignedAssetsBlocked: 0, unsafeSvgBlocked: 0, l0QueueRejected: 0,
 };
 
 function isLoopbackReq(req) {
@@ -236,10 +268,50 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
   });
 }
 
-function parseWafDecision(req, u) {
-  const act = String(req.headers['x-waf-action'] || (u ? u.searchParams.get('act') : '') || '').trim().toLowerCase();
-  let risk = Number(req.headers['x-waf-risk-score'] || (u ? u.searchParams.get('risk') : '') || 0) || 0;
-  const lvlRaw = String(req.headers['x-rbi-risk-level'] || '').trim().toLowerCase();
+function hasValidInternalProxyAuth(req) {
+  if (!INTERNAL_PROXY_SECRET) return false;
+  const provided = String((req && req.headers && req.headers['x-rbi-proxy-auth']) || '').trim();
+  if (!provided) return false;
+  const a = Buffer.from(INTERNAL_PROXY_SECRET, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function canTrustProxyHeaders(req) {
+  if (!TRUST_PROXY_HEADERS) return false;
+  if (INTERNAL_PROXY_SECRET) return hasValidInternalProxyAuth(req);
+  return true;
+}
+
+function normalizeHostPort(rawHost, protoHint) {
+  let h = String(rawHost || '').trim().toLowerCase();
+  if (!h) return '';
+  if (h.endsWith(':80') && protoHint !== 'https:') h = h.slice(0, -3);
+  else if (h.endsWith(':443') && protoHint === 'https:') h = h.slice(0, -4);
+  return h;
+}
+
+// Strict Same-Origin verifier for WebSocket upgrades & POST /rbi/upload (eliminates CSWSH & CSRF!)
+function isSameSiteOrigin(req, requireOriginHeader = false) {
+  const originHdr = String((req && req.headers && req.headers.origin) || '').trim();
+  if (!originHdr) return !requireOriginHeader;
+  if (originHdr.toLowerCase() === 'null') return false;
+  let ou;
+  try { ou = new URL(originHdr); } catch (e) { return false; }
+  if (ou.protocol !== 'http:' && ou.protocol !== 'https:') return false;
+  const trustHdrs = canTrustProxyHeaders(req);
+  const rawHost = String((trustHdrs && req.headers['x-rbi-host']) || (req && req.headers && req.headers.host) || '').trim();
+  if (!rawHost) return false;
+  return normalizeHostPort(ou.host, ou.protocol) === normalizeHostPort(rawHost, ou.protocol);
+}
+
+// SECURITY INVARIANT: NEVER read WAF action or risk score from untrusted client URL query strings (?act=/?risk=)!
+// Only trusted internal proxy headers (or cryptographically signed ws_ticket on WS upgrade) may supply WAF decisions.
+function parseWafDecision(req) {
+  if (!canTrustProxyHeaders(req)) return { wafAction: '', wafRiskScore: 0 };
+  const act = String((req && req.headers && req.headers['x-waf-action']) || '').trim().toLowerCase();
+  let risk = Number((req && req.headers && req.headers['x-waf-risk-score']) || 0) || 0;
+  const lvlRaw = String((req && req.headers && req.headers['x-rbi-risk-level']) || '').trim().toLowerCase();
   if (lvlRaw) {
     let lvlScore = 0;
     if (/^[1-5]$/.test(lvlRaw)) lvlScore = Number(lvlRaw) * 20;
@@ -270,9 +342,45 @@ function recordSecurityAlert(alert) {
   }
 }
 
+// Bounded Concurrency Semaphore for L0 Static Snapshot rendering (prevents Chromium exhaustion DoS!)
+function acquireL0RenderSlot() {
+  if (l0ActiveRenders < L0_MAX_CONCURRENT) {
+    l0ActiveRenders++;
+    return Promise.resolve(true);
+  }
+  if (l0WaitQueue.length >= L0_MAX_QUEUE) {
+    serverStats.l0QueueRejected++;
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const entry = { resolve, timer: null };
+    entry.timer = setTimeout(() => {
+      const idx = l0WaitQueue.indexOf(entry);
+      if (idx >= 0) l0WaitQueue.splice(idx, 1);
+      serverStats.l0QueueRejected++;
+      resolve(false);
+    }, 8000);
+    l0WaitQueue.push(entry);
+  });
+}
+
+function releaseL0RenderSlot() {
+  if (l0WaitQueue.length > 0) {
+    const next = l0WaitQueue.shift();
+    if (next.timer) clearTimeout(next.timer);
+    next.resolve(true);
+    return;
+  }
+  l0ActiveRenders = Math.max(0, l0ActiveRenders - 1);
+}
+
 // L0 Zero-WS / Zero-Renderer Static Clean Snapshot Generator (with optional /rbi-lazy.js on-demand upgrade!)
-async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade = true, wsTicket = '') {
-  const cleanPath = (typeof targetPath === 'string' && targetPath.startsWith('/') && !targetPath.startsWith('//')) ? targetPath : '/';
+async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade = true, wsTicket = '', clientIp = 'unknown') {
+  const rawPath = (typeof targetPath === 'string' && targetPath.startsWith('/') && !targetPath.startsWith('//')) ? targetPath : '/';
+  // SECURITY INVARIANT: Strip arbitrary query strings from L0 cache key & navigation target
+  // to structurally eliminate ?cb=1..N unauthenticated cache-busting Chromium OOM DoS!
+  const qIdx = rawPath.indexOf('?');
+  const cleanPath = (qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath) || '/';
   const cacheKey = `${site.id}:${cleanPath}`;
   const cached = staticSnapshotCache.get(cacheKey);
   let baseHtml = '';
@@ -281,6 +389,20 @@ async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade =
   } else {
     let inflight = staticSnapshotInflight.get(cacheKey);
     if (!inflight) {
+      const ipGate = dosGuard.consumeL0Miss(clientIp);
+      if (!ipGate.ok) {
+        const err = new Error('L0 snapshot rate limit exceeded');
+        err.statusCode = 429;
+        err.retryAfterSec = ipGate.retryAfterSec || 5;
+        throw err;
+      }
+      const acquired = await acquireL0RenderSlot();
+      if (!acquired) {
+        const err = new Error('L0 snapshot renderer saturated');
+        err.statusCode = 503;
+        err.retryAfterSec = 2;
+        throw err;
+      }
       inflight = (async () => {
         const slot = pickBrowserSlot();
         if (!slot) throw new Error('no browser pool ready');
@@ -292,9 +414,24 @@ async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade =
           page.on('request', (rq) => {
             const rt = rq.resourceType();
             if (rt === 'image' || rt === 'font' || rt === 'media') return rq.abort().catch(() => {});
+            try {
+              const ru = new URL(rq.url());
+              if (ru.protocol !== 'http:' && ru.protocol !== 'https:') return rq.abort('blockedbyclient').catch(() => {});
+              if (ru.origin !== site.originUrl.origin && isBlockedExternalHost(ru.hostname)) {
+                return rq.abort('blockedbyclient').catch(() => {});
+              }
+            } catch (e) {
+              return rq.abort('blockedbyclient').catch(() => {});
+            }
             rq.continue().catch(() => {});
           });
-          await page.goto(site.origin + cleanPath, { waitUntil: 'domcontentloaded', timeout: 20000 });
+          const navBase = site.upstreamHost
+            ? `${site.originUrl.protocol}//${site.upstreamHost}${site.upstreamPort ? ':' + site.upstreamPort : ''}`
+            : site.origin;
+          if (site.upstreamHost) {
+            await page.setExtraHTTPHeaders({ host: site.originUrl.host }).catch(() => {});
+          }
+          await page.goto(navBase + cleanPath, { waitUntil: 'domcontentloaded', timeout: 20000 });
           // Wait for React/Vue SPA hydration instead of blind short sleep so L0 snapshot is never an empty root!
           await page.waitForFunction(() => {
             const b = document.body;
@@ -338,11 +475,13 @@ async function buildStaticCleanSnapshot(site, targetPath, sid, withLazyUpgrade =
             });
             return '<!doctype html>' + document.documentElement.outerHTML;
           }, site.origin, ASSET_PREFIX);
+          const signedHtml = signExternalAssetUrlsInText(rendered, ASSET_PREFIX, COOKIE_SECRET);
           if (staticSnapshotCache.size >= 100) staticSnapshotCache.delete(staticSnapshotCache.keys().next().value);
-          staticSnapshotCache.set(cacheKey, { html: rendered, at: Date.now() });
-          return rendered;
+          staticSnapshotCache.set(cacheKey, { html: signedHtml, at: Date.now() });
+          return signedHtml;
         } finally {
           await ctx.close().catch(() => {});
+          releaseL0RenderSlot();
         }
       })().finally(() => {
         staticSnapshotInflight.delete(cacheKey);
@@ -398,7 +537,7 @@ function getChromePssStats() {
 }
 
 async function launchRasterlessBrowser(idx) {
-  const isShared = ISOLATION_MODE === 'shared-shard' || ISOLATION_MODE === 'iframe-mux';
+  const isShared = ISOLATION_MODE === 'shared-shard' || ISOLATION_MODE === 'iframe-mux' || ISOLATION_MODE === 'hybrid';
   const jsFlags = USE_V8_LITE_MODE
     ? `--lite-mode --optimize-for-size --max-old-space-size=${isShared ? 512 : 64} --single-threaded-gc`
     : `--optimize-for-size --max-old-space-size=${isShared ? 512 : 128}`;
@@ -438,7 +577,11 @@ async function launchRasterlessBrowser(idx) {
   if (isShared) args.push('--process-per-site');
   if (USE_BEGIN_FRAME_CONTROL && !useNewHeadless) args.push('--enable-begin-frame-control');
   if (CHROME_NO_SANDBOX) args.push('--no-sandbox', '--disable-setuid-sandbox');
+  // Scrub all Arche/WAF secrets & Redis URLs from Chromium child process environment!
   const env = Object.assign({}, process.env);
+  for (const k of Object.keys(env)) {
+    if (/(?:SECRET|TOKEN|PASS|REDIS|AUTH_KEY|ADMIN|COOKIE)/i.test(k)) delete env[k];
+  }
   if (KSM_PRELOAD_PATH && fs.existsSync(KSM_PRELOAD_PATH)) {
     env.LD_PRELOAD = KSM_PRELOAD_PATH;
   }
@@ -447,7 +590,7 @@ async function launchRasterlessBrowser(idx) {
   if (CHROME_EXECUTABLE_PATH) launchOpts.executablePath = CHROME_EXECUTABLE_PATH;
   const b = await puppeteer.launch(launchOpts);
   const shards = [];
-  if (ISOLATION_MODE === 'shared-shard') {
+  if (ISOLATION_MODE === 'shared-shard' || ISOLATION_MODE === 'hybrid') {
     for (let si = 0; si < SHARDS_PER_BROWSER; si++) {
       const ctx = await b.createBrowserContext();
       shards.push({ idx: si, ctx, active: 0, peakActive: 0, closedSinceGc: 0, recycling: false });
@@ -738,6 +881,8 @@ const FORBIDDEN_ASSET_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx
 const DOCUMENT_PAGE_EXT = new Set(['.html', '.htm', '.shtml', '.xhtml', '.php', '.jsp', '.asp', '.aspx', '.do', '.action', '.cfm', '.cgi']);
 const SAFE_ASSET_MIME_RE = /^(?:text\/css|image\/|font\/|application\/(?:font-|x-font-|vnd\.ms-fontobject)|audio\/|video\/)/i;
 
+const ASSET_SANDBOX_CSP = "default-src 'none'; sandbox";
+
 function sniffSafeAssetMime(buf, ext) {
   if (!buf || !buf.length) return '';
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 && buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) return 'image/png';
@@ -752,7 +897,7 @@ function sniffSafeAssetMime(buf, ext) {
   if (buf.length >= 4 && ((buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00) || buf.toString('ascii', 0, 4) === 'OTTO')) return 'font/ttf';
   if (ext === '.eot' && buf.length >= 36 && buf[34] === 0x4C && buf[35] === 0x50) return 'application/vnd.ms-fontobject';
   const head = buf.subarray(0, Math.min(buf.length, 512)).toString('utf8').trimStart();
-  if ((head.startsWith('<svg') || (head.startsWith('<?xml') && /<svg[\s>]/i.test(head))) && !/<script\b/i.test(buf.toString('utf8'))) {
+  if (isSafeSvgContent(buf)) {
     return 'image/svg+xml';
   }
   if (ext === '.css' && !/^\s*(?:<!doctype|<html|<script|function\b|var\b|const\b|let\b|\{[\s\r\n]*")/i.test(head)) {
@@ -770,6 +915,9 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
   }
   let targetUrl;
   try { targetUrl = isExternal ? new URL(targetUrlStr) : new URL(targetUrlStr, effSite.origin); } catch (e) { res.writeHead(400); return res.end('bad asset url'); }
+  if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+    res.writeHead(403); return res.end('blocked');
+  }
   if (isExternal && isBlockedExternalHost(targetUrl.hostname)) {
     res.writeHead(403); return res.end('blocked');
   }
@@ -793,7 +941,9 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
       'content-type': cached.contentType,
       'content-length': cached.body.length,
       'cache-control': 'public, max-age=3600',
+      'content-security-policy': ASSET_SANDBOX_CSP,
       'x-content-type-options': 'nosniff',
+      'x-frame-options': 'SAMEORIGIN',
     });
     return res.end(cached.body);
   }
@@ -823,6 +973,7 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
     headers: reqHeaders,
     agent: targetUrl.protocol === 'https:' ? (effSite.insecure ? undefined : sharedHttpsAgent) : sharedHttpAgent,
   };
+  if (isExternal) reqOpts.lookup = safeExternalLookup;
   if (targetUrl.protocol === 'https:' && !isExternal) {
     if (effSite.serverName || pinUpstream) reqOpts.servername = effSite.serverName || targetUrl.hostname;
     if (effSite.insecure) reqOpts.rejectUnauthorized = false;
@@ -877,16 +1028,20 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
       }
       chunks.push(c);
     });
-    upRes.on('end', () => {
-      if (tooLarge) return;
+    upRes.on('end', async () => {
+      if (tooLarge || res.headersSent) return;
       let out = Buffer.concat(chunks);
       const ce = String(upRes.headers['content-encoding'] || '').trim().toLowerCase();
       if (ce && out.length) {
         try {
-          if (ce.includes('gzip')) out = zlib.gunzipSync(out);
-          else if (ce.includes('br')) out = zlib.brotliDecompressSync(out);
-          else if (ce.includes('deflate')) out = zlib.inflateSync(out);
-        } catch (e) {}
+          out = await decompressBounded(out, ce, MAX_ASSET_DECOMPRESSED_BYTES);
+        } catch (e) {
+          if (e && e.code === 'ERR_DECOMPRESS_LIMIT') {
+            serverStats.jsBlocked++;
+            if (!res.headersSent) { res.writeHead(413, { 'content-type': 'text/plain' }); res.end('Upstream asset decompressed size exceeded'); }
+            return;
+          }
+        }
       }
       let ct = rawCt;
       let mime = rawMime;
@@ -903,6 +1058,14 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
         }
         ct = sniffed;
         mime = sniffed.split(';')[0].trim().toLowerCase();
+      } else if (mime === 'image/svg+xml' || ext === '.svg') {
+        // SECURITY INVARIANT: Inspect SVG active content EVEN when upstream explicitly declares image/svg+xml!
+        if (!isSafeSvgContent(out)) {
+          serverStats.jsBlocked++;
+          serverStats.unsafeSvgBlocked++;
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          return res.end('Blocked active SVG payload');
+        }
       }
       serverStats.assetsServed++;
       const isCss = mime === 'text/css' || ext === '.css';
@@ -917,7 +1080,8 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
             const resolved = new URL(trimmed, targetUrl.href);
             if (resolved.origin === effSite.originUrl.origin) return `${mPfx}${resolved.pathname}${resolved.search}`;
             if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
-              return `${xPfx}${Buffer.from(resolved.href, 'utf8').toString('base64url')}`;
+              const signedTok = signExternalAssetUrl(resolved.href, COOKIE_SECRET);
+              return signedTok ? `${xPfx}${signedTok}` : trimmed;
             }
           } catch (e) {}
           return trimmed;
@@ -944,13 +1108,23 @@ function proxySafeAsset(req, res, targetUrlStr, isExternal, redirectsLeft = 3, i
         'content-type': ct,
         'content-length': out.length,
         'cache-control': canShareAsset ? 'public, max-age=3600' : 'private, no-store',
+        'content-security-policy': ASSET_SANDBOX_CSP,
         'x-content-type-options': 'nosniff',
+        'x-frame-options': 'SAMEORIGIN',
       });
       res.end(out);
     });
   });
   upReq.setTimeout(10000, () => upReq.destroy());
-  upReq.on('error', () => { if (!res.headersSent) { res.writeHead(isFavicon ? 204 : 502); res.end(isFavicon ? '' : 'upstream error'); } });
+  upReq.on('error', (err) => {
+    if (res.headersSent) return;
+    if (err && (err.code === 'ERR_SSRF_BLOCKED_HOST' || err.code === 'ERR_SSRF_BLOCKED_IP')) {
+      res.writeHead(403, { 'content-type': 'text/plain' });
+      return res.end('blocked private host');
+    }
+    res.writeHead(isFavicon ? 204 : 502);
+    res.end(isFavicon ? '' : 'upstream error');
+  });
   upReq.end();
 }
 
@@ -1055,6 +1229,10 @@ function getStats() {
     sameUserAffinityHits: serverStats.sameUserAffinityHits,
     draftsPreserved: serverStats.draftsPreserved,
     draftsRestored: serverStats.draftsRestored,
+    authPromotions: serverStats.authPromotions,
+    unsignedAssetsBlocked: serverStats.unsignedAssetsBlocked,
+    unsafeSvgBlocked: serverStats.unsafeSvgBlocked,
+    l0QueueRejected: serverStats.l0QueueRejected,
     secretsSeparated: SECRETS_SEPARATED,
     secretsStrong: SECRETS_STRONG,
     dosGuard: dosGuard.stats(),
@@ -1204,6 +1382,11 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/split/static' || p === '/rbi/static') {
+    const allowedStatic = L0_LAZY_PUBLIC || Boolean(site.l0LazyPublic) || checkInternalAccess(req) || canTrustProxyHeaders(req) && String(req.headers['x-waf-action'] || '').toLowerCase() === 'static';
+    if (!allowedStatic) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      return res.end('L0 static endpoint disabled for this site');
+    }
     let sid = parseSid(req.headers.cookie);
     let setCookieVal = '';
     if (!sid) {
@@ -1211,10 +1394,11 @@ const server = http.createServer((req, res) => {
       sid = minted.sid;
       setCookieVal = minted.cookieValue;
     }
+    const clientIpStatic = dosGuard.extractClientIp(req);
     const targetP = u.searchParams.get('path') || '/';
     const lazy = u.searchParams.get('lazy') !== '0';
-    const wsTicketL0 = dosGuard.mintWsTicket(sid, site.id, dosGuard.extractClientIp(req));
-    buildStaticCleanSnapshot(site, targetP, sid, lazy, wsTicketL0).then((htmlBuf) => {
+    const wsTicketL0 = dosGuard.mintWsTicket(sid, site.id, clientIpStatic);
+    buildStaticCleanSnapshot(site, targetP, sid, lazy, wsTicketL0, clientIpStatic).then((htmlBuf) => {
       const hdrs = {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
@@ -1226,7 +1410,10 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
     }).catch((err) => {
-      res.writeHead(502, { 'content-type': 'text/plain' });
+      const code = (err && err.statusCode) || 502;
+      const eh = { 'content-type': 'text/plain; charset=utf-8' };
+      if (err && err.retryAfterSec) eh['retry-after'] = String(err.retryAfterSec);
+      res.writeHead(code, eh);
       res.end('static snapshot error: ' + (err && err.message || err));
     });
     return;
@@ -1235,6 +1422,20 @@ const server = http.createServer((req, res) => {
   if ((p === '/split/upload' || p === '/rbi/upload') && req.method === 'POST') {
     const sid = parseSid(req.headers.cookie);
     if (!sid) { res.writeHead(403); return res.end('unauthorized'); }
+    // Strict CSRF defense: require matching same-site Origin (if present) AND either Origin or X-Requested-With header!
+    const hasXrw = String(req.headers['x-requested-with'] || '').trim().toLowerCase() === 'arche-rbi';
+    if (!isSameSiteOrigin(req, !hasXrw)) {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: 'origin_forbidden' }));
+    }
+    if (inFlightUploads.has(sid)) {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: 'upload_in_flight' }));
+    }
+    inFlightUploads.add(sid);
+    let releasedUpload = false;
+    const releaseUpload = () => { if (!releasedUpload) { releasedUpload = true; inFlightUploads.delete(sid); } };
+    req.on('close', releaseUpload);
     const chunks = [];
     let total = 0;
     let rejected = false;
@@ -1243,6 +1444,7 @@ const server = http.createServer((req, res) => {
       if (total > 20 * 1024 * 1024) {
         if (!rejected) {
           rejected = true;
+          releaseUpload();
           res.writeHead(413, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'payload too large' }));
           req.destroy();
@@ -1275,6 +1477,8 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify({ ok }));
       } catch (e) {
         res.writeHead(400); res.end('bad upload');
+      } finally {
+        releaseUpload();
       }
     });
     return;
@@ -1306,7 +1510,19 @@ const server = http.createServer((req, res) => {
   if (p.startsWith('/x/') || p.startsWith('/rbi/x/')) {
     const rawEnc = p.startsWith('/rbi/x/') ? p.slice(7) : p.slice(3);
     let extUrl = '';
-    try { extUrl = Buffer.from(rawEnc, 'base64url').toString('utf8'); } catch (e) {}
+    if (ASSET_STRICT_SIGN) {
+      const verified = verifySignedExternalAssetToken(rawEnc, COOKIE_SECRET);
+      if (!verified.ok) {
+        serverStats.unsignedAssetsBlocked++;
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        return res.end('Forbidden: unsigned external asset token');
+      }
+      extUrl = verified.url;
+    } else {
+      const dot = rawEnc.lastIndexOf('.');
+      const b64Part = dot > 0 ? rawEnc.slice(0, dot) : rawEnc;
+      try { extUrl = Buffer.from(b64Part, 'base64url').toString('utf8'); } catch (e) {}
+    }
     if (!/^https?:\/\//i.test(extUrl)) { res.writeHead(400); return res.end('bad ext asset'); }
     return proxySafeAsset(req, res, extUrl, true, 3, false, site);
   }
@@ -1326,7 +1542,7 @@ const server = http.createServer((req, res) => {
   let sid = parseSid(req.headers.cookie);
   let setCookieVal = '';
   const clientIp = dosGuard.extractClientIp(req);
-  const { wafAction, wafRiskScore } = parseWafDecision(req, u);
+  const { wafAction, wafRiskScore } = parseWafDecision(req);
   if (wafAction === 'block') {
     res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
     return res.end('Blocked by Xuying WAF + Arche 3.3');
@@ -1341,8 +1557,8 @@ const server = http.createServer((req, res) => {
       sid = minted.sid;
       setCookieVal = minted.cookieValue;
     }
-    const wsTicketL0 = dosGuard.mintWsTicket(sid, site.id, clientIp);
-    buildStaticCleanSnapshot(site, p + u.search, sid, true, wsTicketL0).then((htmlBuf) => {
+    const wsTicketL0 = dosGuard.mintWsTicket(sid, site.id, clientIp, { wafAction, wafRiskScore });
+    buildStaticCleanSnapshot(site, p + u.search, sid, true, wsTicketL0, clientIp).then((htmlBuf) => {
       const hdrs = {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-store',
@@ -1353,8 +1569,12 @@ const server = http.createServer((req, res) => {
       if (setCookieVal) hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
       res.writeHead(200, hdrs);
       res.end(htmlBuf);
-    }).catch(() => {
-      res.writeHead(502); res.end('static snapshot failed');
+    }).catch((err) => {
+      const code = (err && err.statusCode) || 502;
+      const eh = { 'content-type': 'text/plain; charset=utf-8' };
+      if (err && err.retryAfterSec) eh['retry-after'] = String(err.retryAfterSec);
+      res.writeHead(code, eh);
+      res.end('static snapshot failed');
     });
     return;
   }
@@ -1372,14 +1592,14 @@ const server = http.createServer((req, res) => {
     setCookieVal = minted.cookieValue;
     hdrs['set-cookie'] = makeSignedSidCookieHeader(setCookieVal, req);
   }
-  const wsTicket = dosGuard.mintWsTicket(sid, site.id, clientIp);
+  const wsTicket = dosGuard.mintWsTicket(sid, site.id, clientIp, { wafAction, wafRiskScore });
   res.writeHead(200, hdrs);
   res.end(buildShellHtml(sid, wafRiskScore, wafAction, wsTicket));
 });
 
 const wss = new WebSocketServer({
   noServer: true,
-  maxPayload: 2 * 1024 * 1024,
+  maxPayload: WS_MAX_PAYLOAD_BYTES,
   perMessageDeflate: { threshold: 1024, zlibDeflateOptions: { level: 3 } },
 });
 
@@ -1390,6 +1610,15 @@ server.on('upgrade', (req, socket, head) => {
   if (!site) {
     serverStats.sitesMisdirected421++;
     socket.write('HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  // Strict Same-Origin verification on WebSocket upgrade (blocks Cross-Site WebSocket Hijacking / CSWSH!)
+  if (!isSameSiteOrigin(req, false)) {
+    dosGuard.recordOriginRejected();
+    recordSecurityAlert({ type: 'ws_origin_blocked', origin: String(req.headers.origin || ''), site: site.id });
+    socket.write('HTTP/1.1 403 Forbidden\r\nX-RBI-Error: origin_mismatch\r\nConnection: close\r\n\r\n');
     socket.destroy();
     return;
   }
@@ -1443,10 +1672,11 @@ server.on('upgrade', (req, socket, head) => {
   }
 
   // Layer 3 Anti-DoS: Smart Dual-Pool Admission (80% reserved for authenticated users + per-IP anon cap!)
+  // SECURITY INVARIANT: X-RBI-Trust: auth is ONLY trusted when authenticated by INTERNAL_PROXY_SECRET!
   const credLocalSync = stateStore.getSync(site.id, sid);
   const isAuthenticated = Boolean(
     (credLocalSync && (credLocalSync.realToken || (credLocalSync.cookies && credLocalSync.cookies.size > 0)))
-    || String(req.headers['x-rbi-trust'] || '').toLowerCase() === 'auth'
+    || (hasValidInternalProxyAuth(req) && String(req.headers['x-rbi-trust'] || '').toLowerCase() === 'auth')
   );
   const anonSoftLimit = Math.max(4, Math.floor(MAX_ACTIVE_SESSIONS * (1 - dosGuard.authPoolReserveRatio)));
 
@@ -1490,7 +1720,11 @@ server.on('upgrade', (req, socket, head) => {
     }
   }
 
-  let useMux = ISOLATION_MODE === 'iframe-mux' && !muxIncompatibleOrigins.has(site.origin);
+  // Zero-Trust Hybrid Tenant Isolation:
+  //   - In 'hybrid' mode: anonymous visitors use ultra-dense hardened iframe-mux; authenticated users ALWAYS run
+  //     in isolated top-level Pages (shared-shard or strict-process) so origin XSS can NEVER cross tenant DOMs!
+  let useMux = (ISOLATION_MODE === 'iframe-mux' || (ISOLATION_MODE === 'hybrid' && !isAuthenticated))
+    && !muxIncompatibleOrigins.has(site.origin);
   let slot = null;
   let shard = null;
   let muxHost = null;
@@ -1505,7 +1739,8 @@ server.on('upgrade', (req, socket, head) => {
   }
   if (!useMux) {
     if (ISOLATION_MODE === 'iframe-mux') serverStats.muxFallbacks++;
-    const picked = pickShardSlot(sid);
+    const forceStrict = ISOLATION_MODE === 'strict-process' || (ISOLATION_MODE === 'hybrid' && AUTH_ISOLATION_MODE === 'strict-process');
+    const picked = forceStrict ? (() => { const sl = pickBrowserSlot(); return sl ? { slot: sl, shard: null } : null; })() : pickShardSlot(sid);
     if (!picked) { socket.destroy(); return; }
     slot = picked.slot;
     shard = picked.shard;
@@ -1528,13 +1763,32 @@ server.on('upgrade', (req, socket, head) => {
       return;
     }
     const isAuthLoaded = isAuthenticated || Boolean(credStore && (credStore.realToken || (credStore.cookies && credStore.cookies.size > 0)));
+    // If Redis hydrated an authenticated credStore in hybrid mode, immediately switch off iframe-mux BEFORE mount!
+    if (ISOLATION_MODE === 'hybrid' && useMux && isAuthLoaded) {
+      slot.active = Math.max(0, slot.active - 1);
+      useMux = false;
+      muxHost = null;
+      const forceStrict = AUTH_ISOLATION_MODE === 'strict-process';
+      const pickedIso = forceStrict ? (() => { const sl = pickBrowserSlot(); return sl ? { slot: sl, shard: null } : null; })() : pickShardSlot(sid);
+      if (!pickedIso) { ws.close(1013, 'no slot'); return; }
+      slot = pickedIso.slot;
+      shard = pickedIso.shard;
+      slot.active++;
+      if (shard) {
+        shard.active++;
+        if (shard.active > shard.peakActive) shard.peakActive = shard.active;
+      }
+    }
 
     const startPath = u.searchParams.get('path') || '/';
     const w = Number(u.searchParams.get('w')) || 1280;
     const h = Number(u.searchParams.get('h')) || 800;
     const phCipher = PHANTOM_ON ? phantomEngine.getSessionCipher(sid) : null;
     const acceptLanguage = String(req.headers['accept-language'] || 'zh-CN,zh;q=0.9,en;q=0.8');
-    const { wafAction: wsAct, wafRiskScore: wsRisk } = parseWafDecision(req, u);
+    // Combine trusted proxy headers with cryptographically signed ws_ticket WAF metadata (never raw URL ?act=/?risk=!)
+    const hdrDec = parseWafDecision(req);
+    const wsAct = hdrDec.wafAction || auth.wafAction || '';
+    const wsRisk = Math.max(hdrDec.wafRiskScore || 0, auth.wafRiskScore || 0);
     let aiShieldLevel = 0;
     if (PHANTOM_ON) {
       if (wsAct === 'shield' || wsRisk >= WAF_RISK_SHIELD_THRESHOLD) {
@@ -1565,6 +1819,7 @@ server.on('upgrade', (req, socket, head) => {
       isAuthenticated: isAuthLoaded,
       credStore,
       stateStore,
+      assetSignSecret: COOKIE_SECRET,
       phantomCipher: phCipher,
       phantomPerm: phCipher ? phCipher.perm : null,
       phantomFragment: phantomEngine.fragmentTextForAiShield,
@@ -1592,10 +1847,79 @@ server.on('upgrade', (req, socket, head) => {
       },
     };
 
-    let sess;
+    const sessKey = `${site.id}:${sid}`;
+    let sess = null;
+    let curSlot = slot;
+    let curShard = shard;
+    let promoting = false;
+
+    const promoteMuxToIsolated = () => {
+      if (promoting || cleaned || ISOLATION_MODE !== 'hybrid' || !(sess instanceof IframeMuxSession)) return;
+      promoting = true;
+      // Defer slightly so the login XHR response finishes updating the client DOM/route before seamless handoff!
+      setTimeout(async () => {
+        if (cleaned || ws.readyState !== 1 || !(sess instanceof IframeMuxSession)) { promoting = false; return; }
+        const forceStrict = AUTH_ISOLATION_MODE === 'strict-process';
+        const pickedIso = forceStrict ? (() => { const sl = pickBrowserSlot(); return sl ? { slot: sl, shard: null } : null; })() : pickShardSlot(sid);
+        if (!pickedIso) { promoting = false; return; }
+        const oldSess = sess;
+        const oldSlot = curSlot;
+        const newSlot = pickedIso.slot;
+        const newShard = pickedIso.shard;
+        const newSess = new TrueBlinkSession(Object.assign({}, commonOpts, {
+          isAuthenticated: true,
+          origin: site.origin,
+          upstreamHost: site.upstreamHost,
+          upstreamPort: site.upstreamPort,
+          serverName: site.serverName,
+          insecure: site.insecure,
+          assetPrefix: ASSET_PREFIX,
+          browser: newSlot.browser,
+          sharedContext: newShard ? newShard.ctx : null,
+          virtualStorage: Boolean(newShard),
+          useBeginFrameControl: USE_BEGIN_FRAME_CONTROL,
+          authWsRelay,
+        }));
+        newSlot.active++;
+        if (newShard) {
+          newShard.active++;
+          if (newShard.active > newShard.peakActive) newShard.peakActive = newShard.active;
+        }
+        try {
+          const handoffPath = oldSess.lastPath || startPath || '/';
+          await newSess.start(handoffPath);
+          if (cleaned || ws.readyState !== 1) {
+            newSlot.active = Math.max(0, newSlot.active - 1);
+            if (newShard) newShard.active = Math.max(0, newShard.active - 1);
+            await newSess.close().catch(() => {});
+            return;
+          }
+          sess = newSess;
+          curSlot = newSlot;
+          curShard = newShard;
+          activeSessions.delete(oldSess);
+          activeSessions.add(newSess);
+          sessionByTabId.set(tabId, newSess);
+          if (sessionByKey.get(sessKey) === oldSess) sessionByKey.set(sessKey, newSess);
+          oldSlot.active = Math.max(0, oldSlot.active - 1);
+          serverStats.authPromotions++;
+          await oldSess.close().catch(() => {});
+        } catch (e) {
+          newSlot.active = Math.max(0, newSlot.active - 1);
+          if (newShard) newShard.active = Math.max(0, newShard.active - 1);
+          await newSess.close().catch(() => {});
+        } finally {
+          promoting = false;
+        }
+      }, 250);
+    };
+
     if (useMux && muxHost) {
       serverStats.muxSessionsStarted++;
-      sess = new IframeMuxSession(Object.assign({}, commonOpts, { host: muxHost }));
+      sess = new IframeMuxSession(Object.assign({}, commonOpts, {
+        host: muxHost,
+        onAuthAcquired: ISOLATION_MODE === 'hybrid' ? promoteMuxToIsolated : null,
+      }));
     } else {
       sess = new TrueBlinkSession(Object.assign({}, commonOpts, {
         origin: site.origin,
@@ -1612,27 +1936,35 @@ server.on('upgrade', (req, socket, head) => {
       }));
     }
 
-    const sessKey = `${site.id}:${sid}`;
     activeSessions.add(sess);
     sessionByKey.set(sessKey, sess);
     sessionByTabId.set(tabId, sess);
 
+    const wsLimiter = dosGuard.createWsRateLimiter(WS_MSG_BURST, WS_MSG_PER_SEC);
     ws.on('message', (raw) => {
+      const rl = wsLimiter.take();
+      if (!rl.ok) {
+        if (rl.violations >= 25) {
+          recordSecurityAlert({ type: 'ws_message_flood', sid: sid.slice(0, 12), ip: clientIp, site: site.id, violations: rl.violations });
+          try { ws.close(4429, 'ws_rate_limit'); } catch (e) {}
+        }
+        return;
+      }
       let msg = null;
       try { msg = JSON.parse(String(raw)); } catch (e) { return; }
-      sess.handleClientMessage(msg);
+      if (sess) sess.handleClientMessage(msg);
     });
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      slot.active = Math.max(0, slot.active - 1);
-      if (shard) {
-        shard.active = Math.max(0, shard.active - 1);
-        shard.closedSinceGc = (shard.closedSinceGc || 0) + 1;
-        if (shard.closedSinceGc >= 8 && shard.active > 0) {
-          shard.closedSinceGc = 0;
-          const peer = [...activeSessions].find((s) => !s.closed && s !== sess && s.sharedContext === shard.ctx && s.cdp);
+      curSlot.active = Math.max(0, curSlot.active - 1);
+      if (curShard) {
+        curShard.active = Math.max(0, curShard.active - 1);
+        curShard.closedSinceGc = (curShard.closedSinceGc || 0) + 1;
+        if (curShard.closedSinceGc >= 8 && curShard.active > 0) {
+          curShard.closedSinceGc = 0;
+          const peer = [...activeSessions].find((s) => !s.closed && s !== sess && s.sharedContext === curShard.ctx && s.cdp);
           if (peer && peer.cdp) {
             peer.cdp.send('Memory.simulatePressureNotification', { level: 'moderate' }).catch(() => {});
             peer.cdp.send('HeapProfiler.collectGarbage').catch(() => {});
@@ -1647,19 +1979,22 @@ server.on('upgrade', (req, socket, head) => {
         if (sibling) sessionByKey.set(sessKey, sibling);
         else sessionByKey.delete(sessKey);
       }
-      sess.close().then(async () => {
-        if (shard && shard.active === 0 && shard.peakActive >= 4 && !shard.recycling && slot.browser && slot.browser.connected) {
-          shard.recycling = true;
-          const oldCtx = shard.ctx;
+      const closingSess = sess;
+      const closingSlot = curSlot;
+      const closingShard = curShard;
+      closingSess.close().then(async () => {
+        if (closingShard && closingShard.active === 0 && closingShard.peakActive >= 4 && !closingShard.recycling && closingSlot.browser && closingSlot.browser.connected) {
+          closingShard.recycling = true;
+          const oldCtx = closingShard.ctx;
           try {
-            shard.ctx = await slot.browser.createBrowserContext();
-            shard.peakActive = 0;
-            shard.closedSinceGc = 0;
+            closingShard.ctx = await closingSlot.browser.createBrowserContext();
+            closingShard.peakActive = 0;
+            closingShard.closedSinceGc = 0;
             if (oldCtx) await oldCtx.close().catch(() => {});
           } catch (e) {
-            if (!shard.ctx) shard.ctx = oldCtx;
+            if (!closingShard.ctx) closingShard.ctx = oldCtx;
           } finally {
-            shard.recycling = false;
+            closingShard.recycling = false;
           }
         }
       }).catch(() => {});
@@ -1713,7 +2048,7 @@ process.on('unhandledRejection', (err) => {
     pool.push(await launchRasterlessBrowser(i));
   }
   server.listen(PORT, BIND, () => {
-    console.log(`[arche-3.4.1-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, ksm=${Boolean(KSM_PRELOAD_PATH)}, secretsSeparated=${SECRETS_SEPARATED}, secretsStrong=${SECRETS_STRONG})`);
+    console.log(`[arche-3.4.4-true-blink] listening on http://${BIND}:${PORT} (mode=${ISOLATION_MODE}, authIso=${AUTH_ISOLATION_MODE}, defaultOrigin=${DEFAULT_ORIGIN || 'multi-site-strict'}, pool=${BROWSER_POOL_SIZE}, memBudgetMB=${MEM_BUDGET_MB}, containerMemMB=${CONTAINER_MEM_MB}, redis=${Boolean(REDIS_URL)}, l0Lazy=${L0_LAZY_PUBLIC}, assetStrictSign=${ASSET_STRICT_SIGN}, ksm=${Boolean(KSM_PRELOAD_PATH)}, secretsSeparated=${SECRETS_SEPARATED}, secretsStrong=${SECRETS_STRONG})`);
     if (ADMIN_SECRET && !SECRETS_STRONG) {
       console.warn('[arche-security] WARNING: configure 3 distinct >=32-char random secrets via SPLIT_ADMIN_SECRET_FILE, SPLIT_COOKIE_SECRET_FILE, and SPLIT_STATE_ENC_SECRET_FILE');
     }

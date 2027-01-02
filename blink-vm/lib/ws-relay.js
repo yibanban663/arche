@@ -9,7 +9,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const WebSocket = require('ws');
-const { isBlockedExternalHost } = require('./net-guard');
+const { isBlockedExternalHost, safeExternalLookup } = require('./net-guard');
 
 function createAuthWsRelay() {
   const pending = new Map();  // one-time tok -> upgrade spec
@@ -100,6 +100,7 @@ function createAuthWsRelay() {
 
     return {
       targetUrl,
+      sameOrigin,
       origin: sess.origin || tu.origin,
       cookieHeader,
       authorization,
@@ -123,6 +124,7 @@ function createAuthWsRelay() {
     if (spec.authorization) headers.authorization = spec.authorization;
 
     const wsOpts = { headers, handshakeTimeout: 10000 };
+    if (!spec.sameOrigin) wsOpts.lookup = safeExternalLookup;
     if (spec.insecure) wsOpts.rejectUnauthorized = false;
     if (spec.servername) wsOpts.servername = spec.servername;
 
@@ -227,6 +229,7 @@ function createAuthWsRelay() {
       const tok = crypto.randomBytes(16).toString('hex');
       pending.set(tok, {
         targetUrl,
+        sameOrigin: Boolean(opts.sameOrigin),
         origin: opts.origin || u.origin,
         cookieHeader,
         authorization,

@@ -241,7 +241,7 @@
       Promise.all(tasks).then(function (files) {
         fetch('/rbi/upload', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', 'x-requested-with': 'Arche-RBI' },
           body: JSON.stringify({ tabId: currentTabId, inputNid: inputNid, files: files }),
         }).catch(function () {});
       });
@@ -896,15 +896,7 @@
     if (rateLimitedUntil && Date.now() < rateLimitedUntil) return;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    var wafMeta = document.querySelector('meta[name="arche-waf"]');
     var wafQs = '';
-    if (wafMeta) {
-      var c = String(wafMeta.getAttribute('content') || '');
-      var mr = /risk=(\d+)/.exec(c);
-      var ma = /act=([a-z0-9_-]+)/i.exec(c);
-      if (mr) wafQs += '&risk=' + encodeURIComponent(mr[1]);
-      if (ma) wafQs += '&act=' + encodeURIComponent(ma[1]);
-    }
     var ticketMeta = document.querySelector('meta[name="arche-ws-ticket"]');
     if (ticketMeta) {
       var tk = String(ticketMeta.getAttribute('content') || '').trim();

@@ -257,7 +257,7 @@ function connectTab(port, opts = {}) {
       SPLIT_COOKIE_SECRET: COOKIE_SECRET,
       SPLIT_STATE_ENC_SECRET: STATE_ENC_SECRET,
       SPLIT_BG_WARM_MS: '600',
-      SPLIT_BG_COLD_MS: '2200',
+      SPLIT_BG_COLD_MS: '4200',
       SPLIT_IDLE_MUX_HOST_MS: '3000',
       SPLIT_WAKE_BURST_SID: '30',
       SPLIT_WAKE_PER_MIN_SID: '60',
@@ -306,7 +306,7 @@ function connectTab(port, opts = {}) {
     // Bob tries to upload into Alice's tab1 using Alice's tabId -> MUST be rejected (404/403)!
     const spoofUp = await httpReq(archePort, '/rbi/upload', {
       method: 'POST',
-      headers: { Cookie: bobTab.cookie, 'Content-Type': 'application/json' },
+      headers: { Cookie: bobTab.cookie, 'Content-Type': 'application/json', 'X-Requested-With': 'Arche-RBI' },
       body: JSON.stringify({ tabId: tab1.getTabId(), inputNid: tab1.nidById['file-in'], files: [{ name: 'evil.txt', b64: Buffer.from('EVIL').toString('base64') }] }),
     });
     // Alice closes tab2 (which was the latest sessionByKey), then uploads to tab1 using tab1's tabId!
@@ -314,7 +314,7 @@ function connectTab(port, opts = {}) {
     await new Promise((r) => setTimeout(r, 200));
     const realUp = await httpReq(archePort, '/rbi/upload', {
       method: 'POST',
-      headers: { Cookie: tab1.cookie, 'Content-Type': 'application/json' },
+      headers: { Cookie: tab1.cookie, 'Content-Type': 'application/json', 'X-Requested-With': 'Arche-RBI' },
       body: JSON.stringify({ tabId: tab1.getTabId(), inputNid: tab1.nidById['file-in'], files: [{ name: 'tab1-doc.txt', b64: Buffer.from('HELLO_TAB1').toString('base64') }] }),
     });
     await new Promise((r) => setTimeout(r, 500));

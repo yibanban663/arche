@@ -56,13 +56,19 @@ function createDosGuard(opts = {}) {
   const authPoolReserveRatio = Math.min(0.95, Math.max(0.5, Number(opts.authPoolReserveRatio || 0.80)));
   const maxAnonHotPerIp = Math.max(1, Number(opts.maxAnonHotPerIp || 8));
 
-  const sidBuckets = new Map(); // sid -> TokenBucket
-  const ipBuckets = new Map();  // ip -> TokenBucket
-  const coldSids = new Map();   // sid -> lastColdEvictionMs
+  const sidBuckets = new Map();       // sid -> TokenBucket
+  const ipBuckets = new Map();        // ip -> TokenBucket
+  const l0MissIpBuckets = new Map();  // ip -> TokenBucket (L0 snapshot cache-miss throttle!)
+  const coldSids = new Map();         // sid -> lastColdEvictionMs
+  const consumedTickets = new Map();  // jti -> expMs (one-time ws_ticket replay protection!)
 
   const stats = {
     wsRejectedUnauth: 0,
     wsRejectedBadTicket: 0,
+    wsRejectedReplayedTicket: 0,
+    wsRejectedOrigin: 0,
+    wsFloodBlocked: 0,
+    l0MissRateLimited: 0,
     wakeStormBlockedSid: 0,
     wakeStormBlockedIp: 0,
     anonPoolEvictions: 0,
@@ -120,20 +126,28 @@ function createDosGuard(opts = {}) {
     return { sid: '', signed: false, raw: '', tampered: true };
   }
 
-  // Short-lived WS admission ticket: "<b64url(json)>.<16hex>"
-  function mintWsTicket(sid, siteId, clientIp) {
+  // Short-lived ONE-TIME WS admission ticket: "<b64url(json)>.<16hex>"
+  // Cryptographically binds sid + siteId + clientIp + exp + unique jti + signed WAF decision (act/risk)!
+  function mintWsTicket(sid, siteId, clientIp, wafMeta) {
     const exp = Math.floor(Date.now() / 1000) + wsTicketTtlSec;
-    const payload = Buffer.from(JSON.stringify({
+    const obj = {
       s: String(sid || ''),
       st: String(siteId || 'default'),
       ip: normalizeIp(clientIp),
       e: exp,
-    }), 'utf8').toString('base64url');
+      j: crypto.randomBytes(8).toString('hex'),
+    };
+    if (wafMeta && typeof wafMeta === 'object') {
+      if (wafMeta.wafAction) obj.a = String(wafMeta.wafAction).slice(0, 24);
+      if (Number(wafMeta.wafRiskScore) > 0) obj.r = Number(wafMeta.wafRiskScore);
+    }
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
     const sig = hmacHex('ws', payload, 16);
     return `${payload}.${sig}`;
   }
 
-  function verifyWsTicket(token, expectedSiteId, clientIp) {
+  function verifyWsTicket(token, expectedSiteId, clientIp, optsVerify) {
+    const consume = !(optsVerify && optsVerify.consume === false);
     const raw = String(token || '').trim();
     const dot = raw.lastIndexOf('.');
     if (dot <= 0) return { ok: false, reason: 'malformed' };
@@ -148,18 +162,37 @@ function createDosGuard(opts = {}) {
       return { ok: false, reason: 'bad_json' };
     }
     if (!data || !data.s || !data.e) return { ok: false, reason: 'missing_fields' };
-    if (Number(data.e) < Math.floor(Date.now() / 1000)) return { ok: false, reason: 'expired' };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (Number(data.e) < nowSec) return { ok: false, reason: 'expired' };
     if (expectedSiteId && data.st && data.st !== expectedSiteId) return { ok: false, reason: 'site_mismatch' };
     const normIp = normalizeIp(clientIp);
     if (data.ip && data.ip !== 'unknown' && normIp !== 'unknown' && data.ip !== normIp) {
       return { ok: false, reason: 'ip_mismatch' };
     }
-    return { ok: true, sid: String(data.s) };
+    const jti = String(data.j || '');
+    if (consume && jti) {
+      if (consumedTickets.has(jti)) {
+        stats.wsRejectedReplayedTicket++;
+        return { ok: false, reason: 'replayed' };
+      }
+      if (consumedTickets.size >= 50000) {
+        const oldest = consumedTickets.keys().next().value;
+        if (oldest !== undefined) consumedTickets.delete(oldest);
+      }
+      consumedTickets.set(jti, Number(data.e) * 1000 + 5000);
+    }
+    return {
+      ok: true,
+      sid: String(data.s),
+      wafAction: String(data.a || ''),
+      wafRiskScore: Number(data.r || 0) || 0,
+    };
   }
 
   // Authorize a /rbi/ws WebSocket upgrade:
-  //   - In strict mode (default): MUST present EITHER a valid HMAC-signed split_sid cookie OR a valid ws_ticket!
-  //   - Prevents raw ws://target/rbi/ws bypass of Xuying PoW/captcha AND blocks forged split_sid rotation!
+  //   - In strict mode (default): MUST present EITHER a valid HMAC-signed split_sid cookie OR a valid one-time ws_ticket!
+  //   - When both signed_cookie and ws_ticket are presented, verifies & consumes the ticket to extract cryptographically
+  //     signed WAF risk/action metadata (eliminating untrusted ?act=/?risk= URL query spoofing!).
   function authorizeWsUpgrade(req, urlObj, siteId) {
     const clientIp = extractClientIp(req);
     const cookieRes = parseSignedSidCookie(req && req.headers ? req.headers.cookie : '');
@@ -170,22 +203,63 @@ function createDosGuard(opts = {}) {
       return { ok: false, status: 403, reason: 'tampered_sid', clientIp };
     }
     if (cookieRes.signed && cookieRes.sid) {
-      return { ok: true, sid: cookieRes.sid, via: 'signed_cookie', clientIp };
+      let wafAction = '';
+      let wafRiskScore = 0;
+      if (ticketParam) {
+        const vt = verifyWsTicket(ticketParam, siteId, clientIp, { consume: true });
+        if (vt.ok && vt.sid === cookieRes.sid) {
+          wafAction = vt.wafAction;
+          wafRiskScore = vt.wafRiskScore;
+        }
+      }
+      return { ok: true, sid: cookieRes.sid, via: 'signed_cookie', clientIp, wafAction, wafRiskScore };
     }
     if (ticketParam) {
-      const vt = verifyWsTicket(ticketParam, siteId, clientIp);
+      const vt = verifyWsTicket(ticketParam, siteId, clientIp, { consume: true });
       if (vt.ok) {
-        return { ok: true, sid: vt.sid, via: 'ws_ticket', clientIp };
+        return { ok: true, sid: vt.sid, via: 'ws_ticket', clientIp, wafAction: vt.wafAction, wafRiskScore: vt.wafRiskScore };
       }
       stats.wsRejectedBadTicket++;
       return { ok: false, status: 403, reason: 'invalid_ticket_' + vt.reason, clientIp };
     }
     if (!wsStrictAuth) {
       const fallbackSid = cookieRes.sid || crypto.randomBytes(16).toString('hex');
-      return { ok: true, sid: fallbackSid, via: 'legacy_open', clientIp };
+      return { ok: true, sid: fallbackSid, via: 'legacy_open', clientIp, wafAction: '', wafRiskScore: 0 };
     }
     stats.wsRejectedUnauth++;
     return { ok: false, status: 403, reason: 'ws_unauth', clientIp };
+  }
+
+  function consumeL0Miss(clientIp) {
+    const now = Date.now();
+    const ipKey = normalizeIp(clientIp);
+    let b = l0MissIpBuckets.get(ipKey);
+    if (!b) {
+      b = new TokenBucket(6, 12); // max 6 burst L0 cache-miss renders, 12/min per IP
+      l0MissIpBuckets.set(ipKey, b);
+    }
+    const r = b.take(1, now);
+    if (!r.ok) {
+      stats.l0MissRateLimited++;
+      return { ok: false, retryAfterSec: r.retryAfterSec };
+    }
+    return { ok: true };
+  }
+
+  function createWsRateLimiter(burst = 240, perSec = 150) {
+    const b = new TokenBucket(burst, perSec * 60);
+    let violations = 0;
+    return {
+      take() {
+        const r = b.take(1);
+        if (!r.ok) {
+          violations++;
+          stats.wsFloodBlocked++;
+          return { ok: false, violations };
+        }
+        return { ok: true, violations };
+      },
+    };
   }
 
   function markColdEviction(sid) {
@@ -241,8 +315,14 @@ function createDosGuard(opts = {}) {
     for (const [k, b] of ipBuckets.entries()) {
       if (now - b.lastTouch > 600000) ipBuckets.delete(k);
     }
+    for (const [k, b] of l0MissIpBuckets.entries()) {
+      if (now - b.lastTouch > 600000) l0MissIpBuckets.delete(k);
+    }
     for (const [k, at] of coldSids.entries()) {
       if (now - at > coldWindowMs) coldSids.delete(k);
+    }
+    for (const [jti, expMs] of consumedTickets.entries()) {
+      if (now > expMs) consumedTickets.delete(jti);
     }
   }
 
@@ -264,15 +344,19 @@ function createDosGuard(opts = {}) {
     markColdEviction,
     hasRecentColdEviction,
     consumeColdWake,
+    consumeL0Miss,
+    createWsRateLimiter,
     prune,
     recordAnonEviction: () => { stats.anonPoolEvictions++; },
     recordAnonRejected: () => { stats.anonPoolRejected++; },
     recordAnonIpCap: () => { stats.anonIpCapRejected++; },
+    recordOriginRejected: () => { stats.wsRejectedOrigin++; },
     stats: () => Object.assign({}, stats, {
       wsStrictAuth,
       trackedSidBuckets: sidBuckets.size,
       trackedIpBuckets: ipBuckets.size,
       recentColdSids: coldSids.size,
+      consumedTickets: consumedTickets.size,
     }),
   };
 }

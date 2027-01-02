@@ -9,7 +9,6 @@
 
 const http = require('node:http');
 const https = require('node:https');
-const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
@@ -17,7 +16,19 @@ const os = require('node:os');
 const { OP, encodePacket } = require('./protocol');
 const { parseImageDimensions, makeStubSvg } = require('./img-header');
 const { buildBlinkBridgeScript } = require('./blink-bridge');
-const { sharedHttpAgent, sharedHttpsAgent, MAX_UPSTREAM_BODY_BYTES, isBlockedExternalHost, lruSet, isCacheableStaticResponse } = require('./net-guard');
+const {
+  sharedHttpAgent,
+  sharedHttpsAgent,
+  MAX_UPSTREAM_BODY_BYTES,
+  isBlockedExternalHost,
+  safeExternalLookup,
+  decompressBounded,
+  signExternalAssetUrlsInOps,
+  lruSet,
+  isCacheableStaticResponse,
+} = require('./net-guard');
+
+const MAX_CLIENT_TEXT_LEN = 65536;
 
 // Shared cross-session static asset & image dimension caches (zero redundant origin traffic!)
 const sharedImageStubCache = new Map(); // url -> { w, h, svgBuf }
@@ -82,7 +93,9 @@ class TrueBlinkSession {
     this.serverName = String(opts.serverName || '');
     this.insecure = Boolean(opts.insecure);
     this.assetPrefix = String(opts.assetPrefix || '/rbi');
+    this.assetSignSecret = String(opts.assetSignSecret || '');
     this.authWsRelay = opts.authWsRelay || null;
+    this.bridgeKey = '__ab_' + randomHex(12);
     this.browser = opts.browser;
     this.sharedContext = opts.sharedContext || null; // non-null in Arche 3.2 shared-shard reuse mode!
     this.virtualStorage = Boolean(opts.virtualStorage || opts.sharedContext);
@@ -219,6 +232,7 @@ class TrueBlinkSession {
       else if (op[0] === OP.META && op[1] && op[1].path) this.lastPath = op[1].path;
     }
     this.applyPhantomToOps(ops);
+    if (this.assetSignSecret) signExternalAssetUrlsInOps(ops, this.assetPrefix, this.assetSignSecret);
     const buf = encodePacket(ops);
     this.stats.batches++;
     this.stats.bytesSent += buf.length;
@@ -247,8 +261,11 @@ class TrueBlinkSession {
     return new Promise((resolve, reject) => {
       let u;
       try { u = new URL(urlStr, this.origin); } catch (e) { return reject(e); }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        return resolve({ status: 403, headers: { 'content-type': 'text/plain' }, body: Buffer.from('blocked protocol') });
+      }
       const sameOrigin = u.origin === this.originObj.origin;
-      // SSRF guard: never let third-party cross-origin fetches hit loopback/RFC1918/link-local
+      // SSRF guard: never let third-party cross-origin fetches hit loopback/RFC1918/link-local/Docker services
       if (!sameOrigin && isBlockedExternalHost(u.hostname)) {
         return resolve({ status: 403, headers: { 'content-type': 'text/plain' }, body: Buffer.from('blocked private host') });
       }
@@ -295,6 +312,7 @@ class TrueBlinkSession {
         headers: h,
         agent: u.protocol === 'https:' ? (sameOrigin && this.insecure ? undefined : sharedHttpsAgent) : sharedHttpAgent,
       };
+      if (!sameOrigin) reqOpts.lookup = safeExternalLookup;
       if (u.protocol === 'https:') {
         if (sameOrigin && (this.serverName || pinUpstream)) reqOpts.servername = this.serverName || u.hostname;
         if (sameOrigin && this.insecure) reqOpts.rejectUnauthorized = false;
@@ -321,16 +339,18 @@ class TrueBlinkSession {
           }
           chunks.push(c);
         });
-        res.on('end', () => {
+        res.on('end', async () => {
           if (overflow || settled) return;
           let rawBody = Buffer.concat(chunks);
           const ce = String(res.headers['content-encoding'] || '').trim().toLowerCase();
           if (ce && rawBody.length) {
             try {
-              if (ce.includes('gzip')) rawBody = zlib.gunzipSync(rawBody);
-              else if (ce.includes('br')) rawBody = zlib.brotliDecompressSync(rawBody);
-              else if (ce.includes('deflate')) rawBody = zlib.inflateSync(rawBody);
-            } catch (e) {}
+              rawBody = await decompressBounded(rawBody, ce, MAX_UPSTREAM_BODY_BYTES);
+            } catch (e) {
+              if (e && e.code === 'ERR_DECOMPRESS_LIMIT') {
+                return finish({ status: 502, headers: { 'content-type': 'text/plain' }, body: Buffer.from('decompressed body too large') });
+              }
+            }
           }
           if (sameOrigin) {
             const sc = res.headers['set-cookie'];
@@ -500,6 +520,7 @@ class TrueBlinkSession {
       assetPrefix: this.assetPrefix,
       wsRelayPort,
       wsRelayKey: this.wsRelayKey || '',
+      bridgeKey: this.bridgeKey,
     });
     await this.cdp.send('Page.enable');
     await this.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: bridgeSrc });
@@ -602,9 +623,10 @@ class TrueBlinkSession {
       const pageRef = this.page;
       this._waitSmartSettle(pageRef, 220).then(() => {
         if (this.closed || this.state !== 'hot' || this.page !== pageRef || this._navGen !== gen) return;
-        return pageRef.evaluate(() => {
-          if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
-        });
+        return pageRef.evaluate((bKey) => {
+          const api = window[bKey];
+          if (api && typeof api.startSnapshot === 'function') api.startSnapshot();
+        }, this.bridgeKey);
       }).catch(() => {});
     });
 
@@ -617,16 +639,20 @@ class TrueBlinkSession {
     // Restore any dehydrated form drafts & scroll position for this path before taking snapshot!
     const savedDraft = this.credStore && this.credStore.drafts ? this.credStore.drafts[startPath] : null;
     if (savedDraft) {
-      const ok = await this.page.evaluate((d) => (typeof window.__archeRestoreDraft === 'function' ? window.__archeRestoreDraft(d) : false), savedDraft).catch(() => false);
+      const ok = await this.page.evaluate((bKey, d) => {
+        const api = window[bKey];
+        return api && typeof api.restoreDraft === 'function' ? api.restoreDraft(d) : false;
+      }, this.bridgeKey, savedDraft).catch(() => false);
       if (ok && this.onDraftEvent) { try { this.onDraftEvent('restored'); } catch (e) {} }
     }
 
     // Emit initial DOM + ShadowDOM + CSS-in-JS snapshot & start live MutationObserver
     this._initialStarted = true;
     this.sendOps([[OP.META, { tabId: this.tabId }]]);
-    await this.page.evaluate(() => {
-      if (typeof window.__archeStartSnapshot === 'function') window.__archeStartSnapshot();
-    });
+    await this.page.evaluate((bKey) => {
+      const api = window[bKey];
+      if (api && typeof api.startSnapshot === 'function') api.startSnapshot();
+    }, this.bridgeKey);
     // Claim newly spawned dedicated Linux OS Renderer PID (strict-process mode only; never SIGSTOP a shared shard!)
     if (!this.sharedContext && pidsBefore) {
       const newPids = listLinuxRendererPids().filter((pid) => !pidsBefore.has(pid) && !claimedRendererPids.has(pid));
@@ -709,7 +735,10 @@ class TrueBlinkSession {
     this.state = 'cold';
     if (this.page) {
       try {
-        const draft = await this.page.evaluate(() => (typeof window.__archeCaptureDraft === 'function' ? window.__archeCaptureDraft() : null)).catch(() => null);
+        const draft = await this.page.evaluate((bKey) => {
+          const api = window[bKey];
+          return api && typeof api.captureDraft === 'function' ? api.captureDraft() : null;
+        }, this.bridgeKey).catch(() => null);
         if (draft && this.credStore) {
           if (!this.credStore.drafts) this.credStore.drafts = {};
           const keys = Object.keys(this.credStore.drafts);
@@ -773,8 +802,9 @@ class TrueBlinkSession {
     this._tempFiles.push(upDir);
     try {
       await this.cdp.send('DOM.enable');
+      const bKeyLit = JSON.stringify(this.bridgeKey);
       const evalRes = await this.cdp.send('Runtime.evaluate', {
-        expression: `window.__archeGetNode && window.__archeGetNode(${Number(inputNid)})`,
+        expression: `(function(){var api=window[${bKeyLit}];return api&&api.getNode?api.getNode(${Number(inputNid)}):null;})()`,
         returnByValue: false,
       });
       if (evalRes && evalRes.result && evalRes.result.objectId) {
@@ -871,26 +901,40 @@ class TrueBlinkSession {
         this.viewport.h = Math.max(240, Math.min(1600, Number(msg.h) || 800));
         await this.page.setViewport({ width: this.viewport.w, height: this.viewport.h });
       } else if (msg.t === 'scroll') {
-        await this.page.evaluate((nid, st, sl) => {
-          if (window.__archeSyncScroll) window.__archeSyncScroll(nid, st, sl);
-        }, Number(msg.nid) || 1, Number(msg.st) || 0, Number(msg.sl) || 0);
+        await this.page.evaluate((bKey, nid, st, sl) => {
+          const api = window[bKey];
+          if (api && api.syncScroll) api.syncScroll(nid, st, sl);
+        }, this.bridgeKey, Number(msg.nid) || 1, Number(msg.st) || 0, Number(msg.sl) || 0);
       } else if (msg.t === 'input') {
-        await this.page.evaluate((nid, v, chg) => {
-          if (window.__archeSetInput) window.__archeSetInput(nid, v, false, chg);
-        }, Number(msg.nid), String(msg.v !== undefined ? msg.v : ''), Boolean(msg.change));
+        const rawV = String(msg.v !== undefined ? msg.v : '');
+        const safeV = rawV.length > MAX_CLIENT_TEXT_LEN ? rawV.slice(0, MAX_CLIENT_TEXT_LEN) : rawV;
+        await this.page.evaluate((bKey, nid, v, chg) => {
+          const api = window[bKey];
+          if (api && api.setInput) api.setInput(nid, v, false, chg);
+        }, this.bridgeKey, Number(msg.nid), safeV, Boolean(msg.change));
       } else if (msg.t === 'check') {
-        await this.page.evaluate((nid, chk) => {
-          if (window.__archeSetInput) window.__archeSetInput(nid, chk, true, true);
-        }, Number(msg.nid), Boolean(msg.checked));
+        await this.page.evaluate((bKey, nid, chk) => {
+          const api = window[bKey];
+          if (api && api.setInput) api.setInput(nid, chk, true, true);
+        }, this.bridgeKey, Number(msg.nid), Boolean(msg.checked));
       } else if (msg.t === 'mouse' || msg.t === 'wheel' || msg.t === 'key' || msg.t === 'paste' || msg.t === 'dnd') {
-        await this.page.evaluate((m) => { if (window.__archeDispatch) window.__archeDispatch(m); }, msg);
+        if (msg.t === 'paste' && typeof msg.text === 'string' && msg.text.length > MAX_CLIENT_TEXT_LEN) {
+          msg = Object.assign({}, msg, { text: msg.text.slice(0, MAX_CLIENT_TEXT_LEN) });
+        }
+        await this.page.evaluate((bKey, m) => {
+          const api = window[bKey];
+          if (api && api.dispatch) api.dispatch(m);
+        }, this.bridgeKey, msg);
       } else if (msg.t === 'nav') {
         const targetPath = String(msg.path || '/');
         if (targetPath.startsWith('/') && !targetPath.startsWith('//')) {
           if (this._hadFullDocNav) {
             await this.page.goto(this.origin + targetPath, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
           } else {
-            await this.page.evaluate((p) => { if (window.__archeNav) window.__archeNav(p); }, targetPath);
+            await this.page.evaluate((bKey, p) => {
+              const api = window[bKey];
+              if (api && api.nav) api.nav(p);
+            }, this.bridgeKey, targetPath);
           }
         }
       }

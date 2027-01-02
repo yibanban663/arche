@@ -20,6 +20,7 @@ function buildBlinkBridgeScript(opts) {
   const assetPrefix = JSON.stringify(String(opts.assetPrefix || '/rbi')); // '/rbi' -> /rbi/m, /rbi/x (100% Xuying rbiArchePath compatible!)
   const wsRelayPort = Number(opts.wsRelayPort) || 0;
   const wsRelayKey = JSON.stringify(String(opts.wsRelayKey || ''));
+  const bridgeKey = JSON.stringify(String(opts.bridgeKey || '__archeBridgeApi'));
 
   return `(function () {
   'use strict';
@@ -28,11 +29,13 @@ function buildBlinkBridgeScript(opts) {
   var ASSET_X_PFX = ${assetPrefix} + '/x/';
   var WS_RELAY_PORT = ${wsRelayPort};
   var WS_RELAY_KEY = ${wsRelayKey};
+  var BRIDGE_KEY = ${bridgeKey};
 
-  // In Arche 3.3 Iframe-Mux mode:
-  //   - Top host window installs a lightweight slot registry (__archeMuxFrames) and exits early
-  //   - Each subframe reads its synchronous bootstrap payload from window.name (__arche_mux__:{slotId,sid,seedStorage})
-  //     and immediately clears window.name so origin JS never sees it!
+  // In Arche 3.4.4 hardened Iframe-Mux mode:
+  //   - ZERO cross-tenant state or keys are ever stored on window.top (__archeMuxFrames/Seeds/WsKeys removed!)
+  //   - Each subframe reads its one-time bootstrap payload from window.name (__arche_mux__:{slotId,sid,seedStorage,wsRelayKey})
+  //     BEFORE any origin HTML/JS parses, then immediately clears window.name = ''!
+  //   - Subsequent MPA navigations inside a mux iframe receive fresh one-time window.name right before Fetch.fulfillRequest!
   var MUX_SLOT_ID = '';
   var ORIGIN = ${origin};
   var USE_RAF_POLY = ${useRafPolyfill ? 'true' : 'false'};
@@ -42,9 +45,6 @@ function buildBlinkBridgeScript(opts) {
 
   if (MUX_MODE) {
     if (window === window.top) {
-      if (!window.__archeMuxFrames) window.__archeMuxFrames = new Map();
-      if (!window.__archeMuxSeeds) window.__archeMuxSeeds = new Map();
-      if (!window.__archeMuxWsKeys) window.__archeMuxWsKeys = new Map();
       return;
     }
     if (location.href === 'about:blank') return;
@@ -58,34 +58,34 @@ function buildBlinkBridgeScript(opts) {
         if (boot.wsRelayKey) WS_RELAY_KEY = String(boot.wsRelayKey);
         VIRTUAL_STORAGE = true;
         window.name = '';
-        if (MUX_SLOT_ID && window.top && window.top.__archeMuxFrames) {
-          window.top.__archeMuxFrames.set(MUX_SLOT_ID, window);
-        }
       } else {
-        // Subsequent MPA navigation inside the same mux iframe: inherit slotId & seedStorage from host!
+        // Subsequent MPA navigation inside the same mux iframe: consume one-time non-enumerable mailbox
+        // keyed by unguessable per-host BRIDGE_KEY + slotId and immediately delete it BEFORE origin JS parses!
         var fe = window.frameElement;
-        if (fe && fe.dataset && fe.dataset.archeSlot) {
-          MUX_SLOT_ID = String(fe.dataset.archeSlot);
-          if (fe.dataset.archeSid) SID_PREFIX = '__xy_' + String(fe.dataset.archeSid).slice(0, 12) + '_';
-          if (window.top && window.top.__archeMuxSeeds && window.top.__archeMuxSeeds.has(MUX_SLOT_ID)) {
-            SEED_STORAGE = window.top.__archeMuxSeeds.get(MUX_SLOT_ID) || {};
-          }
-          if (window.top && window.top.__archeMuxWsKeys && window.top.__archeMuxWsKeys.has(MUX_SLOT_ID)) {
-            WS_RELAY_KEY = String(window.top.__archeMuxWsKeys.get(MUX_SLOT_ID) || '');
-          }
+        var slotFromId = (fe && fe.id && fe.id.indexOf('arche_slot_') === 0) ? fe.id.slice(11) : '';
+        var mailKey = slotFromId ? (BRIDGE_KEY + '_' + slotFromId) : '';
+        var rawMail = (mailKey && window.top && typeof window.top[mailKey] === 'string') ? window.top[mailKey] : '';
+        if (mailKey && window.top) { try { delete window.top[mailKey]; } catch (e) {} }
+        if (rawMail.indexOf('__arche_mux__:') === 0) {
+          var mboot = JSON.parse(rawMail.slice(14));
+          MUX_SLOT_ID = String(mboot.slotId || slotFromId);
+          if (mboot.sid) SID_PREFIX = '__xy_' + String(mboot.sid).slice(0, 12) + '_';
+          if (mboot.seedStorage && typeof mboot.seedStorage === 'object') SEED_STORAGE = mboot.seedStorage;
+          if (mboot.wsRelayKey) WS_RELAY_KEY = String(mboot.wsRelayKey);
           VIRTUAL_STORAGE = true;
-          if (window.top && window.top.__archeMuxFrames) {
-            window.top.__archeMuxFrames.set(MUX_SLOT_ID, window);
-          }
         } else {
           return; // Untracked nested subframe
         }
       }
-    } catch (e) { return; }
+    } catch (e) { window.name = ''; return; }
   }
 
-  if (window.__archeBridgeInstalled) return;
-  window.__archeBridgeInstalled = true;
+  if (Object.prototype.hasOwnProperty.call(window, BRIDGE_KEY)) return;
+
+  // Capture CDP binding callables into private closure immediately (never rely on mutable globals!)
+  var _cdpEmit = MUX_MODE ? (window.__archeMuxEmit || null) : (window.__archeEmit || null);
+  var _cdpStorage = MUX_MODE ? (window.__archeMuxStorage || null) : (window.__archeStorage || null);
+  var _cdpDownload = MUX_MODE ? (window.__archeMuxDownload || null) : (window.__archeDownload || null);
 
   // 0. Authenticated WebSocket Relay (per-session isolated HttpOnly Cookie & Bearer injection + SSRF block)
   if (WS_RELAY_PORT > 0 && WS_RELAY_KEY && typeof window.WebSocket === 'function') {
@@ -122,7 +122,7 @@ function buildBlinkBridgeScript(opts) {
   //    Plus real CPU pause (__archeSetFrozen) for Iframe-Mux warmFreeze() without losing JS state or form drafts!
   var __archeFrozen = false;
   var __archeDeferredRafs = [];
-  window.__archeSetFrozen = function (v) {
+  function archeSetFrozen(v) {
     var next = Boolean(v);
     if (__archeFrozen === next) return;
     __archeFrozen = next;
@@ -133,7 +133,7 @@ function buildBlinkBridgeScript(opts) {
         try { pending[i](performance.now()); } catch (e) {}
       }
     }
-  };
+  }
   if (MUX_MODE && typeof window.setInterval === 'function') {
     var _origSetInterval = window.setInterval.bind(window);
     window.setInterval = function (fn, delay) {
@@ -261,25 +261,29 @@ function buildBlinkBridgeScript(opts) {
   }
 
   function emitStorage(payloadObj) {
-    if (MUX_MODE && MUX_SLOT_ID && window.top) {
-      if (window.top.__archeMuxSeeds) {
-        var seed = window.top.__archeMuxSeeds.get(MUX_SLOT_ID);
-        if (!seed) { seed = {}; window.top.__archeMuxSeeds.set(MUX_SLOT_ID, seed); }
-        if (payloadObj && payloadObj.op === 'set') seed[payloadObj.k] = payloadObj.v;
-        else if (payloadObj && payloadObj.op === 'del') delete seed[payloadObj.k];
+    if (MUX_MODE && MUX_SLOT_ID) {
+      var fn = _cdpStorage || window.__archeMuxStorage;
+      if (typeof fn === 'function') {
+        try { fn(JSON.stringify([MUX_SLOT_ID, payloadObj])); } catch (e) {}
       }
-      if (typeof window.top.__archeMuxStorage === 'function') {
-        try { window.top.__archeMuxStorage(JSON.stringify([MUX_SLOT_ID, payloadObj])); } catch (e) {}
+    } else {
+      var sfn = _cdpStorage || window.__archeStorage;
+      if (typeof sfn === 'function') {
+        try { sfn(JSON.stringify(payloadObj)); } catch (e) {}
       }
-    } else if (typeof window.__archeStorage === 'function') {
-      try { window.__archeStorage(JSON.stringify(payloadObj)); } catch (e) {}
     }
   }
   function emitDownload(payloadObj) {
-    if (MUX_MODE && MUX_SLOT_ID && window.top && typeof window.top.__archeMuxDownload === 'function') {
-      try { window.top.__archeMuxDownload(JSON.stringify([MUX_SLOT_ID, payloadObj])); } catch (e) {}
-    } else if (typeof window.__archeDownload === 'function') {
-      try { window.__archeDownload(JSON.stringify(payloadObj)); } catch (e) {}
+    if (MUX_MODE && MUX_SLOT_ID) {
+      var fn = _cdpDownload || window.__archeMuxDownload;
+      if (typeof fn === 'function') {
+        try { fn(JSON.stringify([MUX_SLOT_ID, payloadObj])); } catch (e) {}
+      }
+    } else {
+      var dfn = _cdpDownload || window.__archeDownload;
+      if (typeof dfn === 'function') {
+        try { dfn(JSON.stringify(payloadObj)); } catch (e) {}
+      }
     }
   }
 
@@ -339,10 +343,10 @@ function buildBlinkBridgeScript(opts) {
       };
       var vLocal = makeVirtualStorage(SEED_STORAGE, true);
       var vSession = makeVirtualStorage({}, false);
-      Object.defineProperty(window, 'localStorage', { get: function () { return vLocal; }, configurable: true });
-      Object.defineProperty(window, 'sessionStorage', { get: function () { return vSession; }, configurable: true });
+      Object.defineProperty(window, 'localStorage', { get: function () { return vLocal; }, configurable: false });
+      Object.defineProperty(window, 'sessionStorage', { get: function () { return vSession; }, configurable: false });
 
-      // Isolate document.cookie strictly per page and sync JS-written cookies to this session's isolated credStore!
+      // Isolate document.cookie strictly per page (non-configurable so XSS cannot delete descriptor to reach shared cookie jar!)
       var vCookies = Object.create(null);
       Object.defineProperty(Document.prototype, 'cookie', {
         get: function () {
@@ -364,26 +368,55 @@ function buildBlinkBridgeScript(opts) {
             emitStorage({ op: 'cookie_set', k: ck, v: cv });
           }
         },
-        configurable: true,
+        configurable: false,
       });
 
-      // Namespace BroadcastChannel & IndexedDB by SID_PREFIX so User A NEVER talks to User B!
+      // Namespace BroadcastChannel & IndexedDB by SID_PREFIX (locked non-configurable!) so User A NEVER talks to User B!
       if (typeof window.BroadcastChannel === 'function') {
         var OrigBC = window.BroadcastChannel;
-        window.BroadcastChannel = function (name) { return new OrigBC(SID_PREFIX + String(name || '')); };
-        window.BroadcastChannel.prototype = OrigBC.prototype;
+        var IsolatedBC = function (name) { return new OrigBC(SID_PREFIX + String(name || '')); };
+        IsolatedBC.prototype = OrigBC.prototype;
+        try { Object.defineProperty(window, 'BroadcastChannel', { value: IsolatedBC, writable: false, configurable: false }); } catch (e) { window.BroadcastChannel = IsolatedBC; }
       }
       if (window.indexedDB && typeof window.indexedDB.open === 'function') {
         var origIdbOpen = window.indexedDB.open.bind(window.indexedDB);
         var origIdbDel = window.indexedDB.deleteDatabase.bind(window.indexedDB);
-        window.indexedDB.open = function (name, ver) { return ver !== undefined ? origIdbOpen(SID_PREFIX + String(name), ver) : origIdbOpen(SID_PREFIX + String(name)); };
-        window.indexedDB.deleteDatabase = function (name) { return origIdbDel(SID_PREFIX + String(name)); };
+        try {
+          Object.defineProperty(window.indexedDB, 'open', { value: function (name, ver) { return ver !== undefined ? origIdbOpen(SID_PREFIX + String(name), ver) : origIdbOpen(SID_PREFIX + String(name)); }, writable: false, configurable: false });
+          Object.defineProperty(window.indexedDB, 'deleteDatabase', { value: function (name) { return origIdbDel(SID_PREFIX + String(name)); }, writable: false, configurable: false });
+          if (typeof window.indexedDB.databases === 'function') {
+            Object.defineProperty(window.indexedDB, 'databases', { value: function () { return Promise.resolve([]); }, writable: false, configurable: false });
+          }
+        } catch (e) {
+          window.indexedDB.open = function (name, ver) { return ver !== undefined ? origIdbOpen(SID_PREFIX + String(name), ver) : origIdbOpen(SID_PREFIX + String(name)); };
+          window.indexedDB.deleteDatabase = function (name) { return origIdbDel(SID_PREFIX + String(name)); };
+        }
       }
-      if (window.caches) {
-        try { Object.defineProperty(window, 'caches', { get: function () { return undefined; }, configurable: true }); } catch (e) {}
+      // Lock down CacheStorage, ServiceWorker, SharedWorker & named window.open to eliminate BrowserContext side-channels!
+      try { Object.defineProperty(window, 'caches', { get: function () { return undefined; }, configurable: false }); } catch (e) {}
+      if (typeof window.SharedWorker !== 'undefined') {
+        var BlockedSW = function () { throw new DOMException('SharedWorker disabled in Arche RBI', 'SecurityError'); };
+        try { Object.defineProperty(window, 'SharedWorker', { value: BlockedSW, writable: false, configurable: false }); } catch (e) {}
       }
-      if (navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
-        navigator.serviceWorker.register = function () { return Promise.reject(new Error('disabled in Arche RBI')); };
+      if (navigator.serviceWorker) {
+        try {
+          Object.defineProperty(navigator.serviceWorker, 'register', { value: function () { return Promise.reject(new DOMException('ServiceWorker disabled in Arche RBI', 'SecurityError')); }, writable: false, configurable: false });
+          Object.defineProperty(navigator.serviceWorker, 'getRegistration', { value: function () { return Promise.resolve(undefined); }, writable: false, configurable: false });
+          Object.defineProperty(navigator.serviceWorker, 'getRegistrations', { value: function () { return Promise.resolve([]); }, writable: false, configurable: false });
+        } catch (e) {}
+      }
+      if (typeof window.open === 'function') {
+        var _origOpen = window.open.bind(window);
+        var SafeOpen = function (url) {
+          if (url && typeof url === 'string' && !/^\s*(?:javascript|vbscript):/i.test(url)) {
+            try {
+              var ou = new URL(url, location.href);
+              if (ou.origin === new URL(ORIGIN).origin) { location.assign(ou.href); return window; }
+            } catch (e) {}
+          }
+          return null;
+        };
+        try { Object.defineProperty(window, 'open', { value: SafeOpen, writable: false, configurable: false }); } catch (e) { void _origOpen; }
       }
     } else {
       for (var sk in SEED_STORAGE) {
@@ -423,12 +456,16 @@ function buildBlinkBridgeScript(opts) {
 
   function emitNow(ops) {
     if (!ops || !ops.length) return;
-    if (MUX_MODE && MUX_SLOT_ID && window.top && typeof window.top.__archeMuxEmit === 'function') {
-      try { window.top.__archeMuxEmit(JSON.stringify([MUX_SLOT_ID, ops])); } catch (e) {}
+    if (MUX_MODE && MUX_SLOT_ID) {
+      var mfn = _cdpEmit || window.__archeMuxEmit;
+      if (typeof mfn === 'function') {
+        try { mfn(JSON.stringify([MUX_SLOT_ID, ops])); } catch (e) {}
+      }
       return;
     }
-    if (typeof window.__archeEmit === 'function') {
-      try { window.__archeEmit(JSON.stringify(ops)); } catch (e) {}
+    var fn = _cdpEmit || window.__archeEmit;
+    if (typeof fn === 'function') {
+      try { fn(JSON.stringify(ops)); } catch (e) {}
     }
   }
   function queueOp(op) {
@@ -1054,10 +1091,10 @@ function buildBlinkBridgeScript(opts) {
     mo.observe(rootNode, { subtree: true, childList: true, attributes: true, characterData: true });
   }
 
-  // 11. Exposed helpers called by Node Edge over CDP
+  // 11. Internal bridge helpers exposed ONLY under unguessable non-enumerable BRIDGE_KEY (never predictable globals!)
   var lastTitle = '';
   var lastPath = '';
-  window.__archeStartSnapshot = function () {
+  function archeStartSnapshot() {
     nextNid = 4;
     nodeToId = new WeakMap();
     idToNode.clear();
@@ -1092,11 +1129,11 @@ function buildBlinkBridgeScript(opts) {
     }, 150);
   };
 
-  window.__archeGetNode = function (nid) {
+  function archeGetNode(nid) {
     return idToNode.get(nid) || null;
-  };
+  }
 
-  window.__archeResolvePoint = function (nid, rx, ry, fx, fy) {
+  function archeResolvePoint(nid, rx, ry, fx, fy) {
     var el = idToNode.get(nid);
     if (el && el.nodeType === 1 && el.getBoundingClientRect) {
       var r = el.getBoundingClientRect();
@@ -1108,9 +1145,9 @@ function buildBlinkBridgeScript(opts) {
       }
     }
     return { x: fx || 0, y: fy || 0 };
-  };
+  }
 
-  window.__archeSetInput = function (nid, val, isCheck, triggerChange) {
+  function archeSetInput(nid, val, isCheck, triggerChange) {
     var el = idToNode.get(nid);
     if (!el || el.nodeType !== 1) return false;
     if (el.isContentEditable) {
@@ -1136,7 +1173,7 @@ function buildBlinkBridgeScript(opts) {
     return true;
   };
 
-  window.__archeSyncScroll = function (nid, st, sl) {
+  function archeSyncScroll(nid, st, sl) {
     if (nid === 1 || nid === 3) {
       window.scrollTo(sl || 0, st || 0);
       if (window.__archeTickIO) window.__archeTickIO();
@@ -1148,20 +1185,20 @@ function buildBlinkBridgeScript(opts) {
       el.scrollLeft = sl || 0;
       if (window.__archeTickIO) window.__archeTickIO();
     }
-  };
+  }
 
-  window.__archeNav = function (p) {
+  function archeNav(p) {
     if (typeof p === 'string' && p[0] === '/' && p[1] !== '/') {
       try {
         history.pushState({}, '', p);
         window.dispatchEvent(new PopStateEvent('popstate'));
       } catch (e) {}
     }
-  };
+  }
 
   // Lightweight Form-Draft & Scroll-Position Capture/Restore for 0-MB Cold Dehydration Reuse!
   // Never captures password fields. Allows 1 user to open dozens of tabs with 0 lost drafts!
-  window.__archeCaptureDraft = function () {
+  function archeCaptureDraft() {
     var fields = [];
     try {
       var list = document.querySelectorAll('input, textarea, select');
@@ -1189,7 +1226,7 @@ function buildBlinkBridgeScript(opts) {
     return { sx: sx, sy: sy, fields: fields, at: Date.now() };
   };
 
-  window.__archeRestoreDraft = function (draft) {
+  function archeRestoreDraft(draft) {
     if (!draft || typeof draft !== 'object') return false;
     var restored = false;
     try {
@@ -1234,7 +1271,7 @@ function buildBlinkBridgeScript(opts) {
 
   // Ultra-fast (<500us) direct Blink DOM event dispatch (zero InputRouter BeginFrame-ACK 5s stall!)
   var dragAnchor = null;
-  window.__archeDispatch = function (msg) {
+  function archeDispatch(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.t === 'mouse') {
       var e = String(msg.e || '');
@@ -1376,7 +1413,7 @@ function buildBlinkBridgeScript(opts) {
             var s0 = typeof pel.selectionStart === 'number' ? pel.selectionStart : pel.value.length;
             var s1 = typeof pel.selectionEnd === 'number' ? pel.selectionEnd : pel.value.length;
             var nextVal = pel.value.slice(0, s0) + pText + pel.value.slice(s1);
-            window.__archeSetInput(msg.nid, nextVal, false, false);
+            archeSetInput(msg.nid, nextVal, false, false);
           }
         }
       } catch (ex) {}
@@ -1395,7 +1432,27 @@ function buildBlinkBridgeScript(opts) {
         } catch (ex) {}
       }
     }
-  };
+  }
+
+  try {
+    Object.defineProperty(window, BRIDGE_KEY, {
+      value: Object.freeze({
+        startSnapshot: archeStartSnapshot,
+        setFrozen: archeSetFrozen,
+        getNode: archeGetNode,
+        resolvePoint: archeResolvePoint,
+        setInput: archeSetInput,
+        syncScroll: archeSyncScroll,
+        nav: archeNav,
+        captureDraft: archeCaptureDraft,
+        restoreDraft: archeRestoreDraft,
+        dispatch: archeDispatch,
+      }),
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+  } catch (e) {}
 })();`;
 }
 

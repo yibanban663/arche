@@ -179,9 +179,12 @@ function encryptPayload(plainStr, key) {
   return 'enc1.' + iv.toString('base64url') + '.' + tag.toString('base64url') + '.' + ct.toString('base64url');
 }
 
-function decryptPayload(rawStr, key) {
+function decryptPayload(rawStr, key, strictEncrypted = false) {
   if (!rawStr || typeof rawStr !== 'string') return '';
-  if (!rawStr.startsWith('enc1.')) return rawStr; // backward-compatible plaintext fallback
+  if (!rawStr.startsWith('enc1.')) {
+    if (strictEncrypted && key) throw new Error('plaintext state rejected when strict encryption is enabled');
+    return rawStr;
+  }
   if (!key) throw new Error('encrypted state payload requires encSecret');
   const parts = rawStr.split('.');
   if (parts.length !== 4) throw new Error('malformed encrypted state payload');
@@ -199,12 +202,13 @@ function createStateStore(opts) {
   const ttlSec = Math.max(60, Number(o.ttlSec) || 7200);
   const keyPrefix = String(o.keyPrefix || 'arche:sess:');
   const encKey = deriveEncKey(o.encSecret || '');
+  const strictEncrypted = Boolean(encKey) && (o.strictEncrypted !== false);
   const localMap = new Map();
   let redis = null;
   if (redisUrl) {
     try { redis = new MiniRedisClient(redisUrl); } catch (e) {}
   }
-  const stats = { backend: redis ? 'redis' : 'memory', encrypted: Boolean(encKey), redisHits: 0, redisSaves: 0, redisErrors: 0 };
+  const stats = { backend: redis ? 'redis' : 'memory', encrypted: Boolean(encKey), strictEncrypted, redisHits: 0, redisSaves: 0, redisErrors: 0 };
 
   function makeKey(siteId, sid) {
     return `${keyPrefix}${siteId || 'default'}:${sid}`;
@@ -229,8 +233,8 @@ function createStateStore(opts) {
       try {
         const raw = await redis.cmd(['GET', k]);
         if (raw) {
+          const plain = decryptPayload(raw, encKey, strictEncrypted);
           stats.redisHits++;
-          const plain = decryptPayload(raw, encKey);
           const hydrated = hydrateCred(plain);
           if (existing) {
             // Merge IN-PLACE so multiple live tabs of the same (siteId, sid) share ONE canonical credStore reference!
@@ -291,4 +295,4 @@ function createStateStore(opts) {
   };
 }
 
-module.exports = { createStateStore, MiniRedisClient, parseRespReply, encodeRespCommandBuf };
+module.exports = { createStateStore, MiniRedisClient, parseRespReply, encodeRespCommandBuf, encryptPayload, decryptPayload, deriveEncKey };
